@@ -1,0 +1,645 @@
+Date: 2026-11-28T20:55:30Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +25 / -2
+Analysis notes: Shared/Core changes across 1 file(s) (+25/−2).
+Modified files: common/src/util/log-data.ts
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports added: modelSelectorForLog
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "redacts requested model selectors from structured logs"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/util/log-data.ts`:
+```
+/**
+ * Shared pieces of the Axiom log-row pipeline used by every producer that
+ * ingests rows — the long-lived sink (packages/logging/src/sink.ts) and the
+ * Convex direct-ingest helper (freebuff/web/convex/lib/axiom_log.ts). Living
+ * here keeps the serialized `data` contract and level ordering identical
+ * across producers, so APL queries behave the same regardless of which
+ * service emitted a row. Deliberately light on imports (the schemas module
+ * pulls only zod) so it stays safe for the Convex bundle.
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/util/log-data.ts` (253 lines):
+```
+import { MAX_LOG_DATA_BYTES } from '../schemas/logs'
+import { isFreebuffModelHandle } from '../types/freebuff-model-catalog'
+import { redactErrorFieldForLog, redactQueryErrorForLog } from './log-redaction'
+
+import type { LogLevel } from '../types/contracts/logs'
+
+/**
+ * Shared pieces of the Axiom log-row pipeline used by every producer that
+ * ingests rows — the long-lived sink (packages/logging/src/sink.ts) and the
+ * Convex direct-ingest helper (freebuff/web/convex/lib/axiom_log.ts). Living
+ * here keeps the serialized `data` contract and level ordering identical
+ * across producers, so APL queries behave the same regardless of which
+ * service emitted a row. Deliberately light on imports (the schemas module
+ * pulls only zod) so it stays safe for the Convex bundle.
+ */
+
+/** Numeric severity order for LogLevel, used for min-level gating. */
+export const LOG_LEVEL_ORDER: Record<LogLevel, number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+  fatal: 50,
+}
+
+/** Stack traces cost ingest on every error row; the top frames carry it. */
+const MAX_ERROR_STACK_CHARS = 2_000
+/** An error message or SQL statement longer than this is a payload, not a reason. */
+const MAX_ERROR_MESSAGE_CHARS = 2_000
+const MAX_ERROR_QUERY_CHARS = 500
+
+function clip(text: string, max: number): string {
+  return text.length > max
+    ? `${text.slice(0, max)}… [${text.length - max} chars omitted]`
+    : text
+}
+
+/**
+ * An Error as plain JSON. `name`, `message` and `stack` are non-enumerable, so
+ * `JSON.stringify(error)` is `{}`: every `logger.error({ error }, ...)` whose
+ * error reached this serializer arrived in Axiom with no reason attached (on
+ * 2026-09-27, 119 error/warn rows a day on freebuff-web alone, and the
+ * Imprezia ingest's refusals for nine days). Enumerable fields a library adds
+ * (`code`, `status`, a driver's `query`) are kept, and `cause` is walked by the
+ * same replacer.
+ */
+function errorToJson(original: Error): Record<string, unknown> {
+  // A drizzle `DrizzleQueryError` carries the whole statement as `query`, and
+  // every bound value as `params` and again in `message` and `stack`. The
+  // values can be credentials (OAuth tokens on an auth insert), so they are
+  // never logged; for a bulk insert they were also hundreds of KB: the
+  // ad-revenue rollup's 2026-10-02 failure logged 522 KB, the row was cut at
+  // MAX_LOG_DATA_BYTES, and the `cause` holding the Postgres reason came after
+  // the cut. Keep the head of the statement and the cause.
+  const error = redactQueryErrorForLog(original)
+  const fields: Record<string, unknown> = { ...error }
+  if (typeof fields.query === 'string') {
+    fields.query = clip(fields.query, MAX_ERROR_QUERY_CHARS)
+  }
+  // An AI SDK `APICallError` carries the whole LLM request (every message),
+  // both header sets and the URL, and Bun's fetch errors the URL as `path`:
+  // keep their shape, never the prompt or a key. The same function redacts
+  // `getErrorObject`'s raw dump, so the two paths cannot drift apart.
+  for (const key of Object.keys(fields)) {
+    fields[key] = redactErrorFieldForLog(key, fields[key])
+  }
+  return {
+    ...fields,
+    name: error.name,
+    message: clip(error.message, MAX_ERROR_MESSAGE_CHARS),
+    ...(error.stack
+      ? { stack: error.stack.slice(0, MAX_ERROR_STACK_CHARS) }
+      : {}),
+    ...(error.cause !== undefined ? { cause: error.cause } : {}),
+  }
+}
+
+export function modelSelectorForLog<T extends string | null | undefined>(
+  value: T,
+): T | 'catalog' {
+  return isFreebuffModelHandle(value) ? 'catalog' : value
+}
+
+function redactModelSelector(key: string, value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  if (
+    key === 'model' ||
+    key === 'requestedModel' ||
+    key === 'compaction_root_model'
+  ) {
+    return modelSelectorForLog(value)
+  }
+  if (key === 'requestBodyValues') {
+    return value.replace(/("model"\s*:\s*")fbm1\.[\w-]*/g, '$1catalog')
+  }
+  return value
+}
+
+/** Stringify a log payload, tolerating circular refs and unwrapping Errors. */
+export function stringifyLogData(data: unknown): string | undefined {
+  try {
+    const seen = new WeakSet()
+    return JSON.stringify(data, (key, v) => {
+      if (typeof v === 'object' && v !== null) {
+        if (seen.has(v)) return '[Circular]'
+        seen.add(v)
+        if (v instanceof Error) return errorToJson(v)
+      }
+      return redactModelSelector(key, v)
+    })
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Fit an oversized log payload inside MAX_LOG_DATA_BYTES **without losing the
+ * fields that identify it.**
+ *
+ * The whole payload used to be replaced by one `preview` string, so a single
+ * oversized field took every small field beside it down with it. Measured on
+ * 2026-10-14 against one hour of production: **171 of 281 `Agent execution
+ * failed` rows (61%, 149 distinct users) carried no queryable `error`,
+ * `agentType`, `agentId` or `runId`** — the CLI's failure line logs
+ * `messageHistory` and `systemPrompt`, which alone run past the cap (121 KB in
+ * the sampled row), so every row of the busiest error line in the dataset was
+ * unattributable. `errorToJson`'s comment above records the same accident
+ * happening to a drizzle `cause` on 2026-10-02 and fixes it for that one
+ * shape; this fixes it for every shape.
+ *
+ * Keeps fields smallest-first until the budget is spent, so the scalars that
+ * identify a row (ids, counts, status codes) survive by construction and only
+ * the payloads are dropped. `_omitted` names each dropped field and its size,
+ * because "this row had no error" and "this row's error did not fit" are
+ * different facts and the old shape could not tell them apart. The byte cap is
+ * unchanged, so ingest cost is unchanged.
+ */
+function fitLogDataToCap(data: unknown, originalBytes: number): string {
+  const wholePayloadPreview = (serialized: string) =>
+    JSON.stringify({
+      _truncated: true,
+      original_bytes: originalBytes,
+      preview: serialized.slice(0, MAX_LOG_DATA_BYTES),
+    })
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return wholePayloadPreview(stringifyLogData(data) ?? '')
+  }
+
+  const sized: { key: string; value: unknown; bytes: number }[] = []
+  for (const [key, value] of Object.entries(data)) {
+    if (value === undefined) continue
+    const serialized = stringifyLogData(redactModelSelector(key, value))
+    if (serialized === undefined) continue
+    // `"key":` plus a separator, so the budget counts what the row will cost.
+    sized.push({ key, value, bytes: serialized.length + key.length + 4 })
+  }
+  sized.sort((a, b) => a.bytes - b.bytes)
+
+  const kept: Record<string, unknown> = {}
+  const omitted: Record<string, number> = {}
+  // Headroom for the `_truncated` / `original_bytes` / `_omitted` markers.
+  let budget = MAX_LOG_DATA_BYTES - 256
+  for (const field of sized) {
+    if (field.bytes <= budget) {
+      kept[field.key] = field.value
+      budget -= field.bytes
+    } else {
+      omitted[field.key] = field.bytes
+      // A dropped field still costs its name in `_omitted`.
+      budget -= field.key.length + 12
+    }
+  }
+
+  // Nothing fit: fall back to a preview, so a single enormous field still
+  // leaves a readable head rather than only its byte count.
+  if (Object.keys(kept).length === 0) {
+    return wholePayloadPreview(stringifyLogData(data) ?? '')
+  }
+
+  const fitted = stringifyLogData({
+    ...kept,
+    _truncated: true,
+    original_bytes: originalBytes,
+    _omitted: omitted,
+  })
+  // The budget arithmetic should make this unreachable; a payload whose
+  // serialization grew anyway falls back rather than breaking the cap.
+  if (fitted === undefined || fitted.length > MAX_LOG_DATA_BYTES) {
+    return wholePayloadPreview(stringifyLogData(data) ?? '')
+  }
+  return fitted
+}
+
+/**
+ * Serialize a log payload to a single string field, tolerating circular refs
+ * and capping size. The cap applies to ALL sources so a large `data` payload
+ * can't inflate Axiom ingest cost. The truncated form is still valid JSON so
+ * query scripts can `parse_json(data)`.
+ *
+ * An oversized object keeps the fields that fit (see {@link fitLogDataToCap});
+ * only an oversized string or array collapses to a `preview`.
+ */
+export function serializeLogData(data: unknown): string | null {
+  if (data == null) return null
+  let serialized: string
+  if (typeof data === 'string') {
+    serialized = data
+  } else {
+    const stringified = stringifyLogData(data)
+    if (stringified === undefined) return null
+    serialized = stringified
+  }
+  if (serialized.length > MAX_LOG_DATA_BYTES) {
+    return typeof data === 'string'
+      ? JSON.stringify({
+          _truncated: true,
+          original_bytes: serialized.length,
+          preview: serialized.slice(0, MAX_LOG_DATA_BYTES),
+        })
+      : fitLogDataToCap(data, serialized.length)
+  }
+  return serialized
+}
+
+/**
+ * The same payload with every `Error` replaced by its JSON form, as plain
+ * JSON values rather than a string.
+ *
+ * For producers that hand their payload to ANOTHER process before it reaches
+ * {@link serializeLogData}: the CLI POSTs each log row to `/api/logs`, and
+ * that hop's `JSON.stringify` drops `name`, `message` and `stack` (they are
+ * non-enumerable), so the sink on the far side receives an error that has
+ * already lost its reason and cannot restore it. Measured on 2026-10-14, one
+ * hour of production CLI rows for `[ads] Failed to fetch ad`: 49 of 205
+ * carried `err: {}` — nothing at all — and the other 156 carried only Bun's
+ * enumerable `code`/`errno`/`path`, never the message.
+ *
+ * Unwrapping here also applies the redaction in `redactErrorFieldForLog` on
+ * the client, so a URL, header set or request body hanging off an error is
+ * trimmed before it leaves the machine instead of after.
+ */
+export function toJsonSafeLogData(data: unknown): unknown {
+  if (data == null || typeof data !== 'object') return data
+  const serialized = stringifyLogData(data)
+  if (serialized === undefined) return data
+  try {
+    return JSON.parse(serialized)
+  } catch {
+    return data
+  }
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/ads/sponsored-run-funnel-metadata.test.ts` (9 matching lines):
+```
+['turn completed; HEAD is still the base commit', 'no_commit'],
+    [
+      'turn error: Could not start a Freebuff session; the turn recorded no file edits of its own',
+      'turn_error',
+    ],
+    [
+      'turn error: Could not start a Freebuff session; HEAD moved',
+      'turn_error',
+    ],
+    ['something we never wrote', 'unclassified'],
+    ['', 'unclassified'],
+  ]
+  for (const [diagnostic, code] of cases) {
+    test(`${JSON.stringify(diagnostic.slice(0, 40))} is ${code}`, () => {
+      expect(sponsoredRunFailureCode({ diagnosticReason: diagnostic })).toBe(
+        code as never,
+      )
+    })
+  }
+
+  test('every code it can return is in the closed list', () => {
+    for (const [diagnostic] of cases) {
+      expect(SPONSORED_RUN_FAILURE_CODES).toContain(
+        sponsoredRunFailureCode({ diagnosticReason: diagnostic }),
+      )
+    }
+  })
+})
+
+describe('scrubSponsoredDiagnostic', () => {
+  test('keeps our own shape and drops what could be the user’s', () => {
+    expect(
+      scrubSponsoredDiagnostic(
+        "turn error: EACCES: permission denied, open '/Users/jane/acme/.env'; HEAD is still the base commit",
+```
+- File `common/src/ads/sponsored-run-funnel-builder.ts` (6 matching lines):
+```
+* run failed was `failure_reason` / `diagnostic_reason` on the Convex
+ * proposal row -- so the Postgres funnel could count failures and say nothing
+ * about them, and every "why did these runs fail" question was a Convex
+ * export joined by hand. This is the smallest closed shape that answers it from
+ * Postgres alone.
+ *
+ * TELEMETRY, NEVER MONEY. Nothing reads this to bill, refund or settle: the
+ * `accepted` row is the one billable stage and it has its own producer. A
+ * test asserts this module imports nothing from billing, and the
+ * never-started refund path does not read the stored metadata either.
+ *
+ * CLOSED AND BOUNDED ON PURPOSE. Scalar facts are enums or booleans; structured
+ * check evidence has bounded IDs, step numbers and categories. The diagnostic
+ * is SCRUBBED (`scrubSponsoredDiagnostic`)
+ * and capped at `SPONSORED_FUNNEL_DIAGNOSTIC_MAX` characters. The full,
+ * unscrubbed text stays on the Convex row, which is joined by `proposal_id`
+ * when an operator needs it; the funnel is for counting, and a counting table
+ * is not a place for a user's paths, prompts or repository text.
+ *
+ * ONE BUILDER FOR EVERY PRODUCER. The funnel row is insert-once per
+ * `(campaign, <type>:<proposalId>)`, so whichever producer wins the race is
+ * the row analytics reads. Both producers of these three events -- the
+ * Convex outbox and the off-Cloud state route -- take the metadata from
+ * `buildSponsoredRunFunnelMetadata`, computed ONCE inside the Convex
+ * transition and handed to the route, so the winner is the same row either way.
+…
+/** The state a failure moved the row OUT of: `accepted` = it never ran. */
+export const SPONSORED_RUN_FROM_STATES = ['accepted', 'running'] as const
+
+/**
+ * Why a run failed, as a CLOSED code.
+ *
+ * Cloud failures already carry a machine refusal (`failSponsoredExecution`'s
+ * `refusal`); off-Cloud ones carry only the surface's `diagnostic_reason`,
+ * whose leading clause is authored by our own client code
+ * (`freebuff-desktop/.../sponsored-run.ts`, `cli/src/utils/sponsored-run.ts`)
+ * and is therefore stable enough to classify. Anything this list does not
+ * name is `other` (a Cloud refusal) or `unclassified` (a surface diagnostic),
+ * never passed through: a code that reaches Postgres verbatim is a code whose
+ * vocabulary Postgres no longer controls.
+ */
+export const SPONSORED_RUN_FAILURE_CODES = [
+  // Surface diagnostics (Desktop / CLI), classified by their leading clause.
+  'accept_failed',
+  'accept_identity_changed',
+  'containment_mismatch',
+  'resume_declined',
+  'app_quit',
+  'interrupted',
+  'grant_expired',
+…
+] as const
+export type SponsoredRunFailureCode =
+  (typeof SPONSORED_RUN_FAILURE_CODES)[number]
+
+/**
+ * The leading clause of every never-started diagnostic: an accepted run whose
+ * turn never began, so no model was called and nothing in the project moved.
+ * The reason token after it is one of {@link SPONSORED_NEVER_STARTED_REASONS}.
+ */
+export const SPONSORED_NEVER_STARTED_PREFIX = 'never-started'
+
+/**
+ * The machine reason a never-started diagnostic carries after the prefix. The
+ * first three are the strings Desktop has written since COD-665; the funnel
+ * maps each to its own `never_started_*` code.
+ */
+export const SPONSORED_NEVER_STARTED_REASONS = {
+  dismissed: 'dismissed_while_queued',
+  queueExpired: 'queue_wait_expired',
+  connectDismissed: 'dismissed_during_connect',
+  appQuit: 'app_quit',
+  inputsDropped: 'inputs_dropped',
+} as const
+export type SponsoredNeverStartedReason =
+  keyof typeof SPONSORED_NEVER_STARTED_REASONS
+```
+- File `cli/src/hooks/use-freebuff-session.ts` (3 matching lines):
+```
+//
+          // A WITHDRAWN model gets one too, and for a stronger reason: the
+          // flip below is permanent for that pick, so silence would leave the
+          // user's picker row looking fine forever while every session quietly
+          // started somewhere else.
+          if (next.withdrawn) {
+            useChatStore
+              .getState()
+              .setMessages((prev) => [
+                ...prev,
+                getSystemMessage(
+                  getFreebuffModelDirectory().withdrawnMessage(
+                    next.requestedModel,
+                  ),
+                ),
+              ])
+          } else if (
+            getFreebuffModelDirectory().isLimitedOffer(next.requestedModel)
+          ) {
+            const requested = getFreebuffModelDirectory().get(
+              next.requestedModel,
+            ).displayName
+            useChatStore
+              .getState()
+              .setMessages((prev) => [
+                ...prev,
+                getSystemMessage(
+                  next.limitedOfferReason === 'used'
+                    ? `You've used your one ${requested} trial session. Switching to another model.`
+                    : `${requested}'s trial is currently unavailable. Switching to another model.`,
+                ),
+              ])
+          }
+```
+- File `cli/src/__tests__/launcher-disconnect.test.ts` (2 matching lines):
+```
+child.stderr.on('data', (chunk) => {
+      output += chunk
+    })
+    child.stdout.once('end', onStreamEnd)
+    child.stderr.once('end', onStreamEnd)
+    child.once('error', reject)
+
+    // Wait on 'exit', not 'close'. The fixture spawns both the launcher and the
+    // CLI with stdio:'inherit', so those grandchildren hold these pipes open. A
+    // CLI that outlives its launcher — the exact failure this test exists to
+    // catch — keeps them open forever, so 'close' never fires and the run died
+    // on the 15s timeout instead, throwing away the fixture's exit code and its
+    // "CLI survived after its launcher exited" diagnostic.
+    child.once('exit', (code, signal) => {
+      exit = { code, signal }
+      if (openStreams === 0) {
+        settle()
+        return
+      }
+      drain = setTimeout(settle, OUTPUT_DRAIN_MS)
+    })
+  })
+
+  if (result.code !== 0) {
+    console.error(
+      result.output ||
+        '(fixture exited without any captured output — it writes its diagnostic ' +
+          'immediately before process.exit, which can truncate a piped write)',
+    )
+  }
+  expect(result.code).toBe(0)
+  expect(result.signal).toBeNull()
+  expect(result.output).toContain('CLEAN_EXIT_VISIBLE')
+  expect(result.output).toContain('CLI_EXITED_AFTER_LAUNCHER')
+  expect(result.output).not.toContain('CLI survived after its launcher exited')
+}, 90_000)
+```
+- File `cli/src/utils/run-state-storage.ts` (2 matching lines):
+```
+if (fromStringify) return fromStringify
+  const msg = error instanceof Error ? error.message : String(error)
+  // Environmental filesystem failures: retrying won't help and there is
+  // nothing to fix server-side (full disk, AV holding a rename lock, etc.).
+  if (/ENOSPC|EDQUOT|EROFS|EPERM|EACCES|EBUSY|EMFILE|ENFILE/.test(msg)) {
+    return 'disk'
+  }
+  return 'other'
+}
+
+/** Cheap shape summary so a failure log says what the payload looked like.
+ *  Tolerates a non-array `messages`: this runs only when the state is already
+ *  suspect, and a diagnostic that throws on the shape it exists to describe
+ *  just replaces the real failure with its own. */
+function chatShapeSummary(runState: RunState, messages: ChatMessage[]) {
+  const list = Array.isArray(messages) ? messages : []
+  let blockCount = 0
+  for (const message of list) {
+    blockCount += message?.blocks?.length ?? 0
+  }
+  return {
+    messageCount: Array.isArray(messages) ? messages.length : null,
+    blockCount,
+    runStateKeys:
+      runState && typeof runState === 'object'
+…
+try {
+      const { json, fallback } = serializeForPersistence(value)
+      if (!isPersistableJson(json, part)) {
+        // Rate-limited like every other save issue, but logged at error level:
+        // this is a bug in whatever handed us the state, and until ticket #180
+        // nothing reported it.
+        if (shouldLogSaveIssue(`${chatDir}|nonpersistable|${part}`)) {
+          bestEffortLog(
+            'error',
+            {
+              part,
+              // The first character and the length only. Anything more could
+              // be the user's prompt text, and this is a diagnostic.
+              jsonType: typeof json,
+              jsonPrefix: typeof json === 'string' ? json.slice(0, 1) : null,
+              jsonBytes: typeof json === 'string' ? json.length : null,
+              ...chatShapeSummary(runState, messages),
+            },
+            'Refusing to persist non-document chat state (keeping the file on disk)',
+          )
+        }
+        continue
+      }
+      if (part === 'runState') {
+        result.runStateJson = json
+```
+- File `common/src/__tests__/freebuff-placements.test.ts` (2 matching lines):
+```
+// so the difference between these two figures has to show up in the rate.
+    const value = ctr(
+      totals({
+        impressionsServed: 2_000,
+        impressionsViewed: 1_000,
+        clicks: 10,
+      }),
+    )
+
+    expect(value).toBe(0.01)
+  })
+
+  it('keeps CTR diagnostic and counts raw clicks, not only billed clicks', () => {
+    // CPA does not bill a click. CTR must remain a diagnostic of actual click
+    // behaviour across both billing models rather than a disguised invoice rate.
+    const value = ctr(
+      totals({ impressionsViewed: 1_000, clicks: 20, billableClicks: 10 }),
+    )
+
+    expect(value).toBe(0.02)
+  })
+
+  it('computes CPA, CPC and eCPM in dollars', () => {
+    const measured = totals({
+      activations: 4,
+      impressionsViewed: 10_000,
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/util/__tests__/log-data.test.ts`: "redacts requested model selectors from structured logs"
+```
+  test('redacts requested model selectors from structured logs', () => {
+    const requestedModel = 'fbm1.synthetic-catalog-handle'
+    const nested = { diagnostic: { requestedModel } }
+    const expected = { diagnostic: { requestedModel: 'catalog' } }
+    expect(toJsonSafeLogData(nested)).toEqual(expected)
+    expect(parse({ ...nested, blob: 'x'.repeat(200_000) })).toMatchObject(
+      expected,
+    )
+    expect(parse({ requestedModel: 'openrouter/example' })).toEqual({
+      requestedModel: 'openrouter/example',
+    })
+  })
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/util/log-data.ts b/common/src/util/log-data.ts
+index a466e5118..e15b7a0f9 100644
+--- a/common/src/util/log-data.ts
++++ b/common/src/util/log-data.ts
+@@ -53,54 +53,64 @@ function errorToJson(original: Error): Record<string, unknown> {
+   // MAX_LOG_DATA_BYTES, and the `cause` holding the Postgres reason came after
+   // the cut. Keep the head of the statement and the cause.
+   const error = redactQueryErrorForLog(original)
+   const fields: Record<string, unknown> = { ...error }
+   if (typeof fields.query === 'string') {
+     fields.query = clip(fields.query, MAX_ERROR_QUERY_CHARS)
+   }
+   // An AI SDK `APICallError` carries the whole LLM request (every message),
+   // both header sets and the URL, and Bun's fetch errors the URL as `path`:
+   // keep their shape, never the prompt or a key. The same function redacts
+   // `getErrorObject`'s raw dump, so the two paths cannot drift apart.
+   for (const key of Object.keys(fields)) {
+     fields[key] = redactErrorFieldForLog(key, fields[key])
+   }
+   return {
+     ...fields,
+     name: error.name,
+     message: clip(error.message, MAX_ERROR_MESSAGE_CHARS),
+     ...(error.stack
+       ? { stack: error.stack.slice(0, MAX_ERROR_STACK_CHARS) }
+       : {}),
+     ...(error.cause !== undefined ? { cause: error.cause } : {}),
+   }
+ }
+ 
++export function modelSelectorForLog<T extends string | null | undefined>(
++  value: T,
++): T | 'catalog' {
++  return isFreebuffModelHandle(value) ? 'catalog' : value
++}
++
+ function redactModelSelector(key: string, value: unknown): unknown {
+   if (typeof value !== 'string') return value
+-  if (key === 'model' || key === 'compaction_root_model') {
+-    return isFreebuffModelHandle(value) ? 'catalog' : value
++  if (
++    key === 'model' ||
++    key === 'requestedModel' ||
++    key === 'compaction_root_model'
++  ) {
++    return modelSelectorForLog(value)
+   }
+   if (key === 'requestBodyValues') {
+     return value.replace(/("model"\s*:\s*")fbm1\.[\w-]*/g, '$1catalog')
+   }
+   return value
+ }
+ 
+ /** Stringify a log payload, tolerating circular refs and unwrapping Errors. */
+ export function stringifyLogData(data: unknown): string | undefined {
+   try {
+     const seen = new WeakSet()
+     return JSON.stringify(data, (key, v) => {
+       if (typeof v === 'object' && v !== null) {
+         if (seen.has(v)) return '[Circular]'
+         seen.add(v)
+         if (v instanceof Error) return errorToJson(v)
+       }
+       return redactModelSelector(key, v)
+     })
+   } catch {
+     return undefined
+   }
+ }
+ 
+ /**
+
+```
