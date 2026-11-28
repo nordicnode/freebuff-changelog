@@ -1,0 +1,1274 @@
+diff --git a/common/src/project-file-tree.ts b/common/src/project-file-tree.ts
+index a694b6978..8567a3c0f 100644
+--- a/common/src/project-file-tree.ts
++++ b/common/src/project-file-tree.ts
+@@ -1,38 +1,39 @@
+ import path from 'path'
+ 
+ import * as ignore from 'ignore'
+ import { sortBy } from 'lodash'
+ 
+ import { DEFAULT_IGNORED_PATHS } from './constants/paths'
+ import { isEnvTemplateFilePath } from './util/env-file-path'
+ import { fileExists, isValidProjectRoot } from './util/file'
+ import { isPathInside } from './util/path'
+ import {
+   addIgnoreFileContents,
+   isIgnoredByIgnoreChain,
+   PROJECT_IGNORE_FILES,
++  testChain,
+ } from './util/project-ignore'
+ 
+ import type { CodebuffFileSystem } from './types/filesystem'
+ import type { DirectoryNode, FileTreeNode } from './util/file'
+ import type { DirIgnore } from './util/project-ignore'
+ 
+ /**
+  * Logs file tree errors in debug mode only.
+  * Errors are logged but not thrown to preserve tree-building behavior.
+  *
+  * File tree operations commonly encounter expected errors (permissions,
+  * deleted files) that are not fatal. We only log in debug mode to avoid
+  * noisy output during normal operation.
+  */
+ function logFileTreeError(
+   operation: string,
+   filePath: string,
+   error: unknown,
+ ): void {
+   // Only log in debug mode to avoid noisy output
+   if (!process.env.DEBUG && !process.env.CODEBUFF_DEBUG) {
+     return
+   }
+ 
+   const err = error as { code?: string } | undefined
+@@ -227,50 +228,115 @@ async function parseGitignoreWithMode(params: {
+     let ignoreContent: string
+     try {
+       ignoreContent = await fs.readFile(ignoreFilePath, 'utf8')
+     } catch (error: unknown) {
+       // Resilient file-tree callers continue without unreadable rules. Access
+       // checks can opt into throwing so their caller can fail closed.
+       logFileTreeError('fs.readFile (ignore file)', ignoreFilePath, error)
+       if (throwOnReadError) throw error
+       continue
+     }
+     addIgnoreFileContents(ig, ignoreContent, (pattern, error) =>
+       logFileTreeError('ignore.add (pattern)', pattern, error),
+     )
+   }
+ 
+   return ig
+ }
+ 
+ export async function parseGitignore(params: {
+   fullDirPath: string
+   fs: CodebuffFileSystem
+ }): Promise<ignore.Ignore> {
+   return parseGitignoreWithMode({ ...params, throwOnReadError: false })
+ }
+ 
++/**
++ * `getProjectFileTree`'s ignore decision for a flat list of files that another
++ * lister found (the SDK's ripgrep listing), built from the same rules in the
++ * same order: the defaults, then each directory's ignore files from the root
++ * down. `ignoreFileDirs` names every directory (POSIX, relative, `''` for the
++ * root) holding one of PROJECT_IGNORE_FILES; any other directory adds no rules.
++ * Returns whether a file is ignored.
++ */
++export async function createProjectIgnoreFilter(params: {
++  projectRoot: string
++  fs: CodebuffFileSystem
++  ignoreFileDirs: Iterable<string>
++}): Promise<(relativeFilePath: string) => boolean> {
++  const { projectRoot, fs } = params
++  const rulesByDir = new Map<string, ignore.Ignore>()
++  await Promise.all(
++    [...new Set(params.ignoreFileDirs)].map(async (dir) => {
++      const fullDirPath = path.join(projectRoot, dir)
++      rulesByDir.set(dir, await parseGitignore({ fullDirPath, fs }))
++    }),
++  )
++
++  const chainByDir = new Map<string, DirIgnore[]>()
++  const chainFor = (dir: string): DirIgnore[] => {
++    const cached = chainByDir.get(dir)
++    if (cached) return cached
++    const inherited =
++      dir === ''
++        ? [{ base: '', ig: createDefaultIgnore() }]
++        : chainFor(parentDir(dir))
++    const own = rulesByDir.get(dir)
++    const chain = own ? [...inherited, { base: dir, ig: own }] : inherited
++    chainByDir.set(dir, chain)
++    return chain
++  }
++
++  // What the walk decides for a directory, decided once instead of once per
++  // file under it. The walk prunes it when its parent's chain ignores either
++  // its bare name, tested before it descends, or its `dir/` form, tested for
++  // each file inside; a `!` that matches only one form does not save it.
++  const dirIgnored = new Map<string, boolean>()
++  const isDirIgnored = (dir: string): boolean => {
++    if (dir === '') return false
++    const cached = dirIgnored.get(dir)
++    if (cached !== undefined) return cached
++    const parent = parentDir(dir)
++    const chain = chainFor(parent)
++    const ignored =
++      isDirIgnored(parent) ||
++      testChain(chain, dir) ||
++      testChain(chain, `${dir}/`)
++    dirIgnored.set(dir, ignored)
++    return ignored
++  }
++
++  return (relativeFilePath) => {
++    const dir = parentDir(relativeFilePath)
++    return isDirIgnored(dir) || testChain(chainFor(dir), relativeFilePath)
++  }
++}
++
++function parentDir(posixPath: string): string {
++  return posixPath.slice(0, Math.max(posixPath.lastIndexOf('/'), 0))
++}
++
+ export function getAllFilePaths(
+   nodes: FileTreeNode[],
+   basePath: string = '',
+ ): string[] {
+   return nodes.flatMap((node) => {
+     if (node.type === 'file') {
+       return [path.join(basePath, node.name)]
+     }
+     return getAllFilePaths(node.children || [], path.join(basePath, node.name))
+   })
+ }
+ 
+ export interface PathInfo {
+   path: string
+   isDirectory: boolean
+ }
+ 
+ export function getAllPathsWithDirectories(
+   nodes: FileTreeNode[],
+   basePath: string = '',
+ ): PathInfo[] {
+   return nodes.flatMap((node) => {
+     const nodePath = basePath ? path.join(basePath, node.name) : node.name
+     if (node.type === 'file') {
+       return [{ path: nodePath, isDirectory: false }]
+diff --git a/common/src/util/project-ignore.ts b/common/src/util/project-ignore.ts
+index 0b55e8c5e..4133d8be6 100644
+--- a/common/src/util/project-ignore.ts
++++ b/common/src/util/project-ignore.ts
+@@ -1,50 +1,54 @@
+ import * as ignore from 'ignore'
+ 
+ export const PROJECT_IGNORE_FILES = [
+   '.gitignore',
+   '.codebuffignore',
+   '.manicodeignore',
+ ] as const
+ 
+ export type DirIgnore = { base: string; ig: ignore.Ignore }
+ 
+ function normalizeRelativePath(filePath: string): string | null {
+   const segments: string[] = []
+   for (const segment of filePath.replaceAll('\\', '/').split('/')) {
+     if (!segment || segment === '.') continue
+     if (segment === '..') {
+       if (segments.length === 0) return null
+       segments.pop()
+       continue
+     }
+     segments.push(segment)
+   }
+   return segments.join('/') || null
+ }
+ 
+-function testChain(chain: DirIgnore[], candidate: string): boolean {
++/**
++ * Whether the chain's last matching rule ignores exactly `candidate`, without
++ * looking at its parent directories (`isIgnoredByIgnoreChain` does both).
++ */
++export function testChain(chain: DirIgnore[], candidate: string): boolean {
+   let ignored = false
+   for (const { base, ig } of chain) {
+     if (base && !candidate.startsWith(`${base}/`)) continue
+     const scoped = base ? candidate.slice(base.length + 1) : candidate
+     if (!scoped) continue
+     const result = ig.test(scoped)
+     if (result.ignored) ignored = true
+     else if (result.unignored) ignored = false
+   }
+   return ignored
+ }
+ 
+ export function isIgnoredByIgnoreChain(
+   chain: DirIgnore[],
+   filePath: string,
+ ): boolean {
+   const segments = filePath.split('/')
+   for (let i = 0; i < segments.length - 1; i++) {
+     if (testChain(chain, `${segments.slice(0, i + 1).join('/')}/`)) {
+       return true
+     }
+   }
+   return testChain(chain, filePath)
+ }
+ 
+diff --git a/sdk/src/__tests__/glob.test.ts b/sdk/src/__tests__/glob.test.ts
+index fdf73c5a3..0180881d6 100644
+--- a/sdk/src/__tests__/glob.test.ts
++++ b/sdk/src/__tests__/glob.test.ts
+@@ -1,28 +1,32 @@
++import { mkdirSync, mkdtempSync, promises, rmSync, writeFileSync } from 'fs'
++import os from 'os'
++import path from 'path'
++
+ import { DEFAULT_MAX_FILES } from '@codebuff/common/project-file-tree'
+ import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
+-import { describe, expect, it } from 'bun:test'
++import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+ 
+ import { glob } from '../tools/glob'
+ 
+ const ROOT = '/proj'
+ 
+ /** Mock fs from relative paths under ROOT, inferring intermediate directories. */
+ function fsWithFiles(files: string[]) {
+   const fileRecords: Record<string, string> = {}
+   const dirChildren: Record<string, Set<string>> = { [ROOT]: new Set() }
+   for (const file of files) {
+     fileRecords[`${ROOT}/${file}`] = ''
+     const segments = file.split('/')
+     let dir = ROOT
+     for (const [i, segment] of segments.entries()) {
+       ;(dirChildren[dir] ??= new Set()).add(segment)
+       if (i === segments.length - 1) break
+       dir = `${dir}/${segment}`
+     }
+   }
+   return createMockFs({
+     files: fileRecords,
+     directories: Object.fromEntries(
+       Object.entries(dirChildren).map(([dir, names]) => [dir, [...names]]),
+     ),
+   })
+@@ -32,50 +36,101 @@ async function globCount(fs: ReturnType<typeof fsWithFiles>, pattern: string) {
+   const [output] = await glob({ pattern, projectPath: ROOT, fs })
+   return output.value as { count: number; files: string[]; message: string }
+ }
+ 
+ describe('glob', () => {
+   it('says the result is partial when the project scan hits its file cap', async () => {
+     // The scan is breadth-first and stops dead at DEFAULT_MAX_FILES, so a deep
+     // file past the cut-off is simply absent from the tree. Reporting that as a
+     // flat "Found 0 file(s)" reads as proof the file does not exist — which is
+     // exactly how a user ended up believing glob could not see .kt files.
+     const junk = Array.from(
+       { length: DEFAULT_MAX_FILES + 500 },
+       (_, i) => `app/build/chunk${Math.floor(i / 500)}/f${i}.class`,
+     )
+     const fs = fsWithFiles([
+       ...junk,
+       'app/src/main/java/com/example/ui/Inventory.kt',
+     ])
+ 
+     const result = await globCount(fs, '**/*.kt')
+ 
+     expect(result.count).toBe(0)
+     expect(result.message).toContain(`${DEFAULT_MAX_FILES}-file limit`)
+   })
+ 
++  describe('on the local disk, past that cap', () => {
++    let root: string
++    const kotlin = 'app/src/main/java/com/example/ui/Inventory.kt'
++    const classFiles = DEFAULT_MAX_FILES + 50
++    beforeAll(() => {
++      root = mkdtempSync(path.join(os.tmpdir(), 'codebuff-glob-'))
++      for (let i = 0; i < classFiles; i++) {
++        const dir = path.join(root, 'app/build', `chunk${Math.floor(i / 500)}`)
++        if (i % 500 === 0) mkdirSync(dir, { recursive: true })
++        writeFileSync(path.join(dir, `f${i}.class`), '')
++      }
++      mkdirSync(path.join(root, path.dirname(kotlin)), { recursive: true })
++      writeFileSync(path.join(root, kotlin), '')
++    })
++    afterAll(() => rmSync(root, { recursive: true, force: true }))
++
++    const globDisk = async (pattern: string, maxResults?: number) => {
++      const [output] = await glob({
++        pattern,
++        projectPath: root,
++        maxResults,
++        fs: promises,
++        useRipgrep: true,
++      })
++      return output.value as { count: number; files: string[]; message: string }
++    }
++
++    it('finds the file the walk never reached', async () => {
++      const result = await globDisk('**/*.kt')
++
++      expect(result).toMatchObject({ files: [kotlin], count: 1 })
++      expect(result.message).not.toContain('limit')
++    })
++
++    it('returns at most 10,000 paths when no maxResults is given', async () => {
++      // A Desktop result over its transport limit fails the whole call.
++      const result = await globDisk('**/*.class')
++
++      expect(result.count).toBe(classFiles)
++      expect(result.files.length).toBe(10_000)
++      expect(result.message).toContain('Showing the first 10000')
++    })
++
++    it('returns past 10,000 paths when maxResults asks for them', async () => {
++      const result = await globDisk('**/*.class', classFiles)
++
++      expect(result.files.length).toBe(classFiles)
++      expect(result.message).not.toContain('Showing the first')
++    })
++  })
++
+   it('does not warn when the whole project was scanned', async () => {
+     const fs = fsWithFiles([
+       'app/src/main/java/com/example/ui/Inventory.kt',
+       'docs/guide.md',
+     ])
+ 
+     const result = await globCount(fs, '**/*.kt')
+ 
+     expect(result.count).toBe(1)
+     expect(result.message).not.toContain('limit')
+   })
+ 
+   it('matches deeply nested files against a recursive pattern', async () => {
+     const fs = fsWithFiles([
+       'app/src/main/java/com/example/ui/Inventory.kt',
+       'app/src/main/java/com/example/BackendCapabilities.kt',
+       'app/src/main/res/values/strings.xml',
+       'docs/guide.md',
+     ])
+ 
+     expect((await globCount(fs, '**/*.kt')).count).toBe(2)
+     expect((await globCount(fs, '**/BackendCapabilities*')).count).toBe(1)
+     expect((await globCount(fs, '**/*.xml')).count).toBe(1)
+   })
+ 
+diff --git a/sdk/src/__tests__/list-project-files.test.ts b/sdk/src/__tests__/list-project-files.test.ts
+new file mode 100644
+index 000000000..9fa6a6f36
+--- /dev/null
++++ b/sdk/src/__tests__/list-project-files.test.ts
+@@ -0,0 +1,301 @@
++import {
++  existsSync,
++  mkdirSync,
++  mkdtempSync,
++  promises,
++  readFileSync,
++  rmSync,
++  symlinkSync,
++  writeFileSync,
++} from 'fs'
++import os from 'os'
++import path from 'path'
++
++import {
++  flattenTree,
++  getProjectFileTree,
++} from '@codebuff/common/project-file-tree'
++import { afterEach, describe, expect, it } from 'bun:test'
++
++import { getBundledRgPath } from '../native/ripgrep'
++import { listProjectFilesWithRipgrep } from '../tools/list-project-files'
++
++const roots: string[] = []
++const realRg = getBundledRgPath()
++const rgPathBefore = process.env.CODEBUFF_RG_PATH
++afterEach(() => {
++  for (const root of roots.splice(0)) {
++    rmSync(root, { recursive: true, force: true })
++  }
++  if (rgPathBefore === undefined) delete process.env.CODEBUFF_RG_PATH
++  else process.env.CODEBUFF_RG_PATH = rgPathBefore
++})
++
++/** Runs `script` (POSIX sh) as ripgrep; returns the directory holding it. */
++function fakeRipgrep(script: string): string {
++  const dir = mkdtempSync(path.join(os.tmpdir(), 'codebuff-fake-rg-'))
++  roots.push(dir)
++  writeFileSync(path.join(dir, 'rg'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
++  process.env.CODEBUFF_RG_PATH = path.join(dir, 'rg')
++  return dir
++}
++
++async function waitForPid(pidFile: string): Promise<number> {
++  for (let i = 0; i < 200; i++) {
++    const pid = existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8'))
++    if (pid) return pid
++    await Bun.sleep(10)
++  }
++  throw new Error('ripgrep never started')
++}
++
++async function exits(pid: number): Promise<boolean> {
++  for (let i = 0; i < 200; i++) {
++    try {
++      process.kill(pid, 0)
++    } catch {
++      return true
++    }
++    await Bun.sleep(10)
++  }
++  return false
++}
++
++function project(files: Record<string, string>): string {
++  const root = mkdtempSync(path.join(os.tmpdir(), 'codebuff-list-files-'))
++  roots.push(root)
++  for (const [file, contents] of Object.entries(files)) {
++    mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
++    writeFileSync(path.join(root, file), contents)
++  }
++  return root
++}
++
++async function walkEverything(root: string): Promise<string[]> {
++  const tree = await getProjectFileTree({
++    projectRoot: root,
++    fs: promises,
++    maxFiles: Infinity,
++  })
++  return flattenTree(tree)
++    .map((node) => node.filePath)
++    .sort()
++}
++
++async function listWithRipgrep(root: string): Promise<string[]> {
++  const listing = await listProjectFilesWithRipgrep({ projectRoot: root })
++  // Undefined would mean the caller silently walked instead.
++  expect(listing).toBeDefined()
++  expect(listing!.scanLimit).toBeUndefined()
++  return [...listing!.files].sort()
++}
++
++describe('listProjectFilesWithRipgrep', () => {
++  it('lists exactly the files the uncapped walk lists', async () => {
++    const root = project({
++      '.gitignore': 'dist/\n*.log\n.env*\n!.env.example\n.codebuffignore\n',
++      '.env.example': '',
++      '.env.local': '',
++      'dist/bundle.js': '',
++      'debug.log': '',
++      'Crash.LOG': '',
++      // Itself gitignored, and still applied.
++      '.codebuffignore': 'generated/\n',
++      'generated/types.ts': '',
++      'packages/app/.codebuffignore': 'fixtures/\n*.snap\n',
++      'packages/app/.gitignore': 'out/\n',
++      'packages/app/src/index.ts': '',
++      'packages/app/src/index.snap': '',
++      'packages/app/fixtures/big.json': '',
++      'packages/app/out/main.js': '',
++      'docs/.manicodeignore': 'drafts/\n',
++      'docs/guide.md': '',
++      'docs/drafts/wip.md': '',
++      'node_modules/pkg/index.js': '',
++      '.git/HEAD': '',
++      '.venv/lib/site.py': '',
++      'app.min.js': '',
++      'package-lock.json': '',
++      'pkg.egg-info/PKG-INFO': '',
++      '.DS_Store': '',
++      '.github/workflows/ci.yml': '',
++      '.config/tool.json': '',
++      // ripgrep stops applying the outer .gitignore inside a nested
++      // repository; the walker does not.
++      'vendor/lib/.git/HEAD': '',
++      'vendor/lib/trace.log': '',
++      'vendor/lib/lib.ts': '',
++    })
++    symlinkSync('packages/app/src', path.join(root, 'linked-src'))
++    symlinkSync('docs/guide.md', path.join(root, 'guide-link.md'))
++    symlinkSync('nowhere', path.join(root, 'broken-link'))
++
++    const walked = await walkEverything(root)
++    // Each rule above decides at least one file.
++    expect(walked).toEqual(
++      expect.arrayContaining([
++        '.env.example',
++        '.github/workflows/ci.yml',
++        'docs/.manicodeignore',
++        'guide-link.md',
++        'linked-src/index.ts',
++        'packages/app/src/index.ts',
++        'vendor/lib/lib.ts',
++      ]),
++    )
++    for (const hidden of [
++      '.codebuffignore',
++      '.env.local',
++      'Crash.LOG',
++      'app.min.js',
++      'dist/bundle.js',
++      'docs/drafts/wip.md',
++      'generated/types.ts',
++      'node_modules/pkg/index.js',
++      'packages/app/fixtures/big.json',
++      'packages/app/out/main.js',
++      'packages/app/src/index.snap',
++      'vendor/lib/trace.log',
++    ]) {
++      expect(walked).not.toContain(hidden)
++    }
++
++    expect(await listWithRipgrep(root)).toEqual(walked)
++  })
++
++  for (const agentDir of ['', 'packages/web/']) {
++    it(`re-includes what .gitignore excluded when ${agentDir || 'the root'}'s .codebuffignore says so`, async () => {
++      const root = project({
++        '.gitignore': 'dist/\n*.log\n',
++        [`${agentDir}.codebuffignore`]: '!dist/\n!keep.log\n',
++        'packages/web/dist/app.js': '',
++        'packages/web/keep.log': '',
++        'packages/web/other.log': '',
++        'packages/web/index.ts': '',
++      })
++
++      const walked = await walkEverything(root)
++      expect(walked).toContain('packages/web/keep.log')
++      expect(walked).not.toContain('packages/web/other.log')
++
++      expect(await listWithRipgrep(root)).toEqual(walked)
++    })
++  }
++
++  // The walker tests a directory's bare name against its parent's rules
++  // before it descends, then its `dir/` form for each file inside. A `!` that
++  // matches only the `dir/` form still leaves the directory pruned.
++  for (const [name, files, walkerLists] of [
++    [
++      'keeps a directory pruned when only `!*/` re-includes it',
++      { '.gitignore': '*\n!*/\n!*.ts\n', 'a.ts': '', 'src/x.ts': '' },
++      ['a.ts'],
++    ],
++    [
++      'keeps a default directory pruned when only `!.next/` re-includes it',
++      {
++        '.gitignore': '!.next/\n!.next/**\n',
++        'index.ts': '',
++        '.next/a.js': '',
++      },
++      ['.gitignore', 'index.ts'],
++    ],
++  ] as const) {
++    it(name, async () => {
++      const root = project(files)
++      const walked = await walkEverything(root)
++      expect(walked).toEqual([...walkerLists])
++      expect(await listWithRipgrep(root)).toEqual(walked)
++    })
++  }
++
++  it.skipIf(process.platform === 'win32')(
++    'hands ripgrep its ignore file in a new directory only this user can open',
++    async () => {
++      // On a shared /tmp another account can create or swap any name directly
++      // in it, between this process checking the file and ripgrep reading it.
++      const scratch = fakeRipgrep(
++        [
++          'for arg; do',
++          '  if [ "$prev" = --ignore-file ]; then',
++          '    ls -ldn "$(dirname "$arg")" > "$(dirname "$0")/seen"',
++          '    echo "$arg" >> "$(dirname "$0")/seen"',
++          '  fi',
++          '  prev=$arg',
++          'done',
++          `exec '${realRg}' "$@"`,
++        ].join('\n'),
++      )
++      const root = project({ 'src/a.ts': '' })
++
++      expect(await listWithRipgrep(root)).toEqual(['src/a.ts'])
++
++      const [dirListing, ignoreFile] = readFileSync(
++        path.join(scratch, 'seen'),
++        'utf8',
++      )
++        .trim()
++        .split('\n')
++      const ignoreDir = path.dirname(ignoreFile!)
++      expect(ignoreDir).not.toBe(path.resolve(os.tmpdir()))
++      const [mode, , owner] = dirListing!.split(/\s+/)
++      expect(mode).toMatch(/^drwx------/)
++      expect(Number(owner)).toBe(process.getuid!())
++      // Removed once the listing is done.
++      expect(existsSync(ignoreDir)).toBe(false)
++    },
++  )
++
++  it.skipIf(process.platform === 'win32')(
++    'kills its ripgrep when cancelled',
++    async () => {
++      const scratch = fakeRipgrep(
++        'echo $$ > "$(dirname "$0")/pid"\nexec sleep 30',
++      )
++      const abort = new AbortController()
++      const listing = listProjectFilesWithRipgrep({
++        projectRoot: project({ 'a.ts': '' }),
++        signal: abort.signal,
++      }).then(
++        () => 'listed',
++        () => 'cancelled',
++      )
++      const pid = await waitForPid(path.join(scratch, 'pid'))
++
++      abort.abort()
++
++      expect(await listing).toBe('cancelled')
++      expect(await exits(pid)).toBe(true)
++    },
++    5000,
++  )
++
++  it.skipIf(process.platform === 'win32')(
++    'still lists for one caller when another sharing its ripgrep is cancelled',
++    async () => {
++      const scratch = fakeRipgrep(
++        `echo $$ > "$(dirname "$0")/pid"\nsleep 1\nexec '${realRg}' "$@"`,
++      )
++      const root = project({ 'a.ts': '' })
++      const abort = new AbortController()
++      const cancelled = listProjectFilesWithRipgrep({
++        projectRoot: root,
++        signal: abort.signal,
++      }).then(
++        () => 'listed',
++        () => 'cancelled',
++      )
++      const kept = listProjectFilesWithRipgrep({
++        projectRoot: root,
++        signal: new AbortController().signal,
++      })
++      await waitForPid(path.join(scratch, 'pid'))
++
++      abort.abort()
++
++      expect(await cancelled).toBe('cancelled')
++      expect((await kept)?.files).toEqual(['a.ts'])
++    },
++    5000,
++  )
++})
+diff --git a/sdk/src/run.ts b/sdk/src/run.ts
+index 23eb5eefd..4d63976b6 100644
+--- a/sdk/src/run.ts
++++ b/sdk/src/run.ts
+@@ -1,25 +1,26 @@
++import { promises as diskFs } from 'fs'
+ import path from 'path'
+ 
+ import { callWebFetchAPI } from '@codebuff/agent-runtime/llm-api/codebuff-web-api'
+ import { callMainPrompt } from '@codebuff/agent-runtime/main-prompt'
+ import { adjustContextTokenCountForHistoryEdit } from '@codebuff/agent-runtime/util/context-token-count'
+ import {
+   buildUserMessageContent,
+   USER_INTERRUPTED_MESSAGE,
+   withSystemTags,
+ } from '@codebuff/agent-runtime/util/messages'
+ import { MAX_AGENT_STEPS_DEFAULT } from '@codebuff/common/constants/agents'
+ import { BYOK_LOCAL_USER_ID } from '@codebuff/common/constants/byok'
+ import { toRepoSnapshot } from '@codebuff/common/util/file'
+ import { dropUnansweredToolCalls } from '@codebuff/common/util/messages'
+ import {
+   FILE_READ_STATUS,
+   toOptionalFile,
+ } from '@codebuff/common/constants/paths'
+ import {
+   getMCPClient,
+   listMCPTools,
+   callMCPTool,
+ } from '@codebuff/common/mcp/client'
+ import { toolNames } from '@codebuff/common/tools/constants'
+ import { clientToolCallSchema, type CodebuffToolCall } from '@codebuff/common/tools/list'
+@@ -1669,50 +1670,52 @@ async function handleToolCall({
+         directoryPath: (input as { path: string }).path,
+         projectPath: requireCwd(cwd, 'list_directory'),
+         fs,
+       })
+     } else if (toolName === 'glob') {
+       const globInput = input as {
+         pattern: string
+         cwd?: string
+         max_results?: number
+       }
+       if (
+         projectFence &&
+         globInput.cwd !== undefined &&
+         !(await projectFence.resolve(globInput.cwd, { allowRoot: true }))
+       ) {
+         result = confinedToolError(
+           `Failed to search for files: cwd ${globInput.cwd} is outside the project. Only the project directory can be searched.`,
+         )
+       } else {
+         result = await glob({
+           pattern: globInput.pattern,
+           projectPath: requireCwd(cwd, 'glob'),
+           cwd: globInput.cwd,
+           maxResults: globInput.max_results,
+           fs,
++          useRipgrep: !projectFence && fs === diskFs,
++          signal,
+         })
+         if (projectFence) {
+           result = await dropMatchesOutsideProject(result, projectFence)
+         }
+       }
+     } else if (toolName === 'run_file_change_hooks') {
+       // No-op: SDK doesn't run file change hooks
+       result = [
+         {
+           type: 'json',
+           value: {
+             message: 'File change hooks are not supported in SDK mode',
+           },
+         },
+       ]
+     } else {
+       throw new Error(
+         `Tool not implemented in SDK. Please provide an override or modify your agent to not use this tool: ${toolName}`,
+       )
+     }
+   } catch (error) {
+     if (isRunPauseError(error)) {
+       throw error
+     }
+ 
+diff --git a/sdk/src/tools/glob.ts b/sdk/src/tools/glob.ts
+index 9a5c8050b..d176eb800 100644
+--- a/sdk/src/tools/glob.ts
++++ b/sdk/src/tools/glob.ts
+@@ -1,78 +1,90 @@
+-import {
+-  DEFAULT_MAX_FILES,
+-  flattenTree,
+-  getProjectFileTree,
+-} from '@codebuff/common/project-file-tree'
+ import micromatch from 'micromatch'
+ 
++import { listProjectFiles } from './list-project-files'
++
+ import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
+ import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
+ 
++/**
++ * The paths returned when the call sets no `max_results`: about what the
++ * 10,000-file walk could ever return. ripgrep lists far more, and a result
++ * past a host's transport limit (24 MB on Desktop) fails the whole call.
++ */
++const DEFAULT_MAX_RESULTS = 10_000
++
+ export async function glob(params: {
+   pattern: string
+   projectPath: string
+   cwd?: string
+   maxResults?: number
+   fs: CodebuffFileSystem
++  /**
++   * List the project with the bundled ripgrep, which reads the disk directly
++   * and has no file cap. Only for `fs` that is the real local disk: a host's
++   * injected or fenced filesystem leaves this off and gets the capped walk.
++   */
++  useRipgrep?: boolean
++  /** Cancels the ripgrep listing, such as on a user interrupt. */
++  signal?: AbortSignal
+ }): Promise<CodebuffToolOutput<'glob'>> {
+-  const { pattern, projectPath, cwd, maxResults, fs } = params
++  const {
++    pattern,
++    projectPath,
++    cwd,
++    maxResults = DEFAULT_MAX_RESULTS,
++    fs,
++    useRipgrep,
++    signal,
++  } = params
+ 
+   try {
+-    const fileTree = await getProjectFileTree({ projectRoot: projectPath, fs })
+-    const flattenedNodes = flattenTree(fileTree)
+-    let allFilePaths = flattenedNodes
+-      .filter((node) => node.type === 'file')
+-      .map((node) => node.filePath)
+-
+-    if (cwd) {
++    const inCwd = (filePath: string) => {
++      if (!cwd) return true
+       const cwdPrefix = cwd.endsWith('/') ? cwd : `${cwd}/`
+-      allFilePaths = allFilePaths.filter(
+-        (filePath) =>
+-          filePath === cwd ||
+-          filePath.startsWith(cwdPrefix) ||
+-          filePath === cwd.replace(/\/$/, ''),
++      return (
++        filePath === cwd ||
++        filePath.startsWith(cwdPrefix) ||
++        filePath === cwd.replace(/\/$/, '')
+       )
+     }
+-
+-    const allMatchingFiles = micromatch(allFilePaths, pattern)
+-    const matchingFiles =
+-      maxResults === undefined
+-        ? allMatchingFiles
+-        : allMatchingFiles.slice(0, maxResults)
++    const listing = await listProjectFiles({
++      projectRoot: projectPath,
++      fs,
++      useRipgrep,
++      signal,
++      select: (files) => micromatch(files.filter(inCwd), pattern),
++    })
++    const allMatchingFiles = listing.files
++    const matchingFiles = allMatchingFiles.slice(0, maxResults)
+     const resultsCapped = matchingFiles.length < allMatchingFiles.length
+ 
+-    // The scan behind this stops silently at DEFAULT_MAX_FILES, breadth-first,
+-    // so on a large project the deepest directories are never visited and every
+-    // pattern below the cut-off answers "0 files". Say the scan was partial
+-    // instead of letting the agent read that as proof the files don't exist.
+-    const truncated = flattenedNodes.length >= DEFAULT_MAX_FILES
+-
+     return [
+       {
+         type: 'json',
+         value: {
+           files: matchingFiles,
+           count: allMatchingFiles.length,
+           message:
+             `Found ${allMatchingFiles.length} file(s) matching pattern "${pattern}"${cwd ? ` in directory "${cwd}"` : ''}` +
+             (resultsCapped
+               ? `. Showing the first ${matchingFiles.length}; narrow the pattern or set cwd to see the rest.`
+               : '') +
+-            (truncated
+-              ? `. Warning: the project scan hit its ${DEFAULT_MAX_FILES}-file limit, so the deepest directories were not searched and this result may be incomplete. Narrow the search with cwd, or use run_terminal_command (find/dir) to check.`
++            // A partial scan must not read as proof the files don't exist.
++            (listing.scanLimit
++              ? `. Warning: the project scan hit its ${listing.scanLimit}, so some directories were not searched and this result may be incomplete. Narrow the search with cwd, or use run_terminal_command (find/dir) to check.`
+               : ''),
+         },
+       },
+     ]
+   } catch (error) {
+     const errorMessage = error instanceof Error ? error.message : String(error)
+     return [
+       {
+         type: 'json',
+         value: {
+           errorMessage: `Failed to search for files: ${errorMessage}`,
+         },
+       },
+     ]
+   }
+ }
+diff --git a/sdk/src/tools/list-project-files.ts b/sdk/src/tools/list-project-files.ts
+new file mode 100644
+index 000000000..642f0ee57
+--- /dev/null
++++ b/sdk/src/tools/list-project-files.ts
+@@ -0,0 +1,390 @@
++import { spawn } from 'child_process'
++import { promises as fsPromises } from 'fs'
++import os from 'os'
++import path from 'path'
++
++import { DEFAULT_IGNORED_PATHS } from '@codebuff/common/constants/paths'
++import {
++  createProjectIgnoreFilter,
++  DEFAULT_MAX_FILES,
++  flattenTree,
++  getProjectFileTree,
++  isShallowScanRoot,
++} from '@codebuff/common/project-file-tree'
++import { PROJECT_IGNORE_FILES } from '@codebuff/common/util/project-ignore'
++
++import { getBundledRgPath } from '../native/ripgrep'
++
++import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
++import type { ChildProcessByStdio } from 'child_process'
++import type { Readable } from 'stream'
++
++export type ProjectFileListing = {
++  /** POSIX paths relative to the project root. */
++  files: string[]
++  /** The limit the scan hit, such as "10000-file limit"; unset when complete. */
++  scanLimit?: string
++}
++
++const RIPGREP_TIMEOUT_SECONDS = 20
++const RIPGREP_MAX_FILES = 500_000
++/** The ignore files ripgrep cannot read. */
++const AGENT_IGNORE_FILES: readonly string[] = PROJECT_IGNORE_FILES.filter(
++  (name) => name !== '.gitignore',
++)
++
++/** Keeps or drops each path on its own, such as a glob or a directory prefix. */
++type SelectFiles = (files: readonly string[]) => string[]
++
++const selectAll: SelectFiles = (files) => [...files]
++
++/**
++ * Every file `getProjectFileTree` would list, narrowed by `select`. On the
++ * real local disk (`useRipgrep`) the bundled ripgrep lists them with no file
++ * cap; an injected filesystem, a shallow-scanned root or a ripgrep that cannot
++ * run gets the capped walk.
++ */
++export async function listProjectFiles(params: {
++  projectRoot: string
++  fs: CodebuffFileSystem
++  useRipgrep?: boolean
++  select?: SelectFiles
++  signal?: AbortSignal
++}): Promise<ProjectFileListing> {
++  const { projectRoot, fs, select = selectAll, signal } = params
++  const listed = params.useRipgrep
++    ? await listProjectFilesWithRipgrep({ projectRoot, select, signal })
++    : undefined
++  if (listed) return listed
++
++  const files = flattenTree(await getProjectFileTree({ projectRoot, fs })).map(
++    (node) => node.filePath,
++  )
++  return files.length >= DEFAULT_MAX_FILES
++    ? { files: select(files), scanLimit: `${DEFAULT_MAX_FILES}-file limit` }
++    : { files: select(files) }
++}
++
++/**
++ * ripgrep only prunes. Every path it lists then goes through the walker's own
++ * ignore chain (`createProjectIgnoreFilter`), which has the final word, so the
++ * result is exact as long as ripgrep never drops a file the walker keeps:
++ * - It prunes by the defaults only as directories, so a default file rule
++ *   (`.env.*`) is left to the chain, and below every `.gitignore`, so a
++ *   `!.env.example` there still re-includes, as in the walker.
++ * - It cannot read `.codebuffignore` or `.manicodeignore`. When one of those
++ *   re-includes with `!`, possibly something `.gitignore` excluded, the
++ *   listing is redone without `.gitignore` pruning. Such a file is found only
++ *   where something else is listed beside or below it.
++ * The chain is per path, so it runs after `select`: a narrow glob pays for
++ * its matches, not for the whole project. Undefined when ripgrep cannot run;
++ * the caller then walks. A cancelled `signal` rejects with its reason instead,
++ * so a cancelled call never falls back to the walk.
++ */
++export async function listProjectFilesWithRipgrep(params: {
++  projectRoot: string
++  select?: SelectFiles
++  signal?: AbortSignal
++}): Promise<ProjectFileListing | undefined> {
++  const { select = selectAll, signal } = params
++  const projectRoot = path.resolve(params.projectRoot)
++  if (isShallowScanRoot(projectRoot)) return undefined
++
++  signal?.throwIfAborted()
++  const candidates = await waitForCandidates(projectRoot, signal)
++  if (!candidates) return undefined
++
++  const selected = select(candidates.files)
++  const isIgnored = await createProjectIgnoreFilter({
++    projectRoot,
++    fs: fsPromises,
++    ignoreFileDirs: (
++      candidates.ignoreFiles ?? (await findIgnoreFiles(projectRoot, selected))
++    ).map(parentDir),
++  })
++  // Depth-first with each directory's entries in name order, like the tree:
++  // with `/` as `\0`, `a/b` sorts before `a.ts`. A path never holds a NUL.
++  const files = selected
++    .filter((file) => !isIgnored(file))
++    .map((file) => file.replaceAll('/', '\0'))
++    .sort()
++    .map((key) => key.replaceAll('\0', '/'))
++  return candidates.scanLimit
++    ? { files, scanLimit: candidates.scanLimit }
++    : { files }
++}
++
++/** ripgrep's listing before the ignore chain, and its ignore files if known. */
++type Candidates = {
++  files: readonly string[]
++  scanLimit?: string
++  ignoreFiles?: string[]
++}
++
++/**
++ * One ripgrep listing of a root at a time, shared by every caller: the
++ * harness runs up to 8 read tools at once, and concurrent ripgrep walks of one
++ * tree each take about as long as all of them in a row. A cancelled caller
++ * stops waiting at once; ripgrep is killed when no caller is left waiting.
++ */
++type SharedListing = {
++  candidates: Promise<Candidates | undefined>
++  stop: AbortController
++  waiting: number
++}
++
++const listingsInFlight = new Map<string, SharedListing>()
++
++function waitForCandidates(
++  projectRoot: string,
++  signal: AbortSignal | undefined,
++): Promise<Candidates | undefined> {
++  let listing = listingsInFlight.get(projectRoot)
++  if (!listing) {
++    const stop = new AbortController()
++    const started: SharedListing = {
++      stop,
++      waiting: 0,
++      candidates: listCandidates(projectRoot, stop.signal).finally(() => {
++        if (listingsInFlight.get(projectRoot) === started) {
++          listingsInFlight.delete(projectRoot)
++        }
++      }),
++    }
++    listingsInFlight.set(projectRoot, (listing = started))
++  }
++  const shared = listing
++  // A caller with no signal can never leave, so it keeps ripgrep running.
++  shared.waiting++
++  if (!signal) return shared.candidates
++  return new Promise((resolve, reject) => {
++    const onAbort = () => {
++      if (--shared.waiting === 0) {
++        if (listingsInFlight.get(projectRoot) === shared) {
++          listingsInFlight.delete(projectRoot)
++        }
++        shared.stop.abort()
++      }
++      reject(signal.reason)
++    }
++    signal.addEventListener('abort', onAbort, { once: true })
++    shared.candidates
++      .finally(() => signal.removeEventListener('abort', onAbort))
++      .then(resolve, reject)
++  })
++}
++
++async function listCandidates(
++  projectRoot: string,
++  signal: AbortSignal,
++): Promise<Candidates | undefined> {
++  let rgPath: string
++  try {
++    rgPath = getBundledRgPath(import.meta.url)
++  } catch {
++    return undefined
++  }
++  return withDefaultDirectoriesIgnoreFile(async (defaultsFile) => {
++    // The walker follows symlinks (it stats, never lstats), reads
++    // `.gitignore` outside a git repository, and reads nothing above the root
++    // or outside the project's own ignore files.
++    const args = [
++      '--files',
++      '--null',
++      '--path-separator',
++      '/',
++      '--hidden',
++      '--follow',
++      '--no-config',
++      '--no-require-git',
++      '--no-ignore-dot',
++      '--no-ignore-exclude',
++      '--no-ignore-global',
++      '--no-ignore-parent',
++      // `ignore` matches case-insensitively by default.
++      '--ignore-file-case-insensitive',
++      // Lowest precedence, below every .gitignore, as the walker's defaults
++      // are.
++      ...(defaultsFile ? ['--ignore-file', defaultsFile] : []),
++    ]
++    const unpruned = [...args, '--no-ignore-vcs']
++    const run = (rgArgs: string[]) =>
++      runRipgrepFiles(rgPath, rgArgs, projectRoot, signal)
++
++    // The root's own agent ignore files, the usual place for a `!`, are read
++    // first, so that case costs no second pass.
++    const reincludesAtRoot = await agentIgnoreFilesReinclude(projectRoot, [
++      ...AGENT_IGNORE_FILES,
++    ])
++    if (reincludesAtRoot) return run(unpruned)
++    const listing = await run(args)
++    if (!listing) return undefined
++    // Whether a nested agent ignore file re-includes needs every ignore file,
++    // not just those above the paths a caller selects.
++    const ignoreFiles = await findIgnoreFiles(projectRoot, listing.files)
++    return (await agentIgnoreFilesReinclude(projectRoot, ignoreFiles))
++      ? run(unpruned)
++      : { ...listing, ignoreFiles }
++  })
++}
++
++/**
++ * The ignore files in every directory above a listed file, ignored or not:
++ * the walker reads them in each directory it enters. A directory with nothing
++ * listed under it has no file for its rules to drop.
++ */
++async function findIgnoreFiles(
++  projectRoot: string,
++  files: readonly string[],
++): Promise<string[]> {
++  const dirs = new Set([''])
++  for (const file of files) {
++    for (
++      let dir = parentDir(file);
++      dir && !dirs.has(dir);
++      dir = parentDir(dir)
++    ) {
++      dirs.add(dir)
++    }
++  }
++  const candidates = [...dirs].flatMap((dir) =>
++    PROJECT_IGNORE_FILES.map((name) => (dir ? `${dir}/${name}` : name)),
++  )
++  // In batches: a 500,000-file listing can hold 100,000 directories.
++  const found: string[] = []
++  for (let i = 0; i < candidates.length; i += 1000) {
++    const batch = candidates.slice(i, i + 1000)
++    const exists = await Promise.all(
++      batch.map((file) =>
++        fsPromises.access(path.join(projectRoot, file)).then(
++          () => true,
++          () => false,
++        ),
++      ),
++    )
++    found.push(...batch.filter((_, j) => exists[j]))
++  }
++  return found
++}
++
++function parentDir(posixPath: string): string {
++  return posixPath.slice(0, Math.max(posixPath.lastIndexOf('/'), 0))
++}
++
++async function agentIgnoreFilesReinclude(
++  projectRoot: string,
++  ignoreFiles: string[],
++): Promise<boolean> {
++  const agentIgnoreFiles = ignoreFiles.filter((file) =>
++    AGENT_IGNORE_FILES.includes(path.posix.basename(file)),
++  )
++  const contents = await Promise.all(
++    agentIgnoreFiles.map((file) =>
++      fsPromises.readFile(path.join(projectRoot, file), 'utf8').catch(() => ''),
++    ),
++  )
++  return contents.some((text) =>
++    text.split('\n').some((line) => line.trim().startsWith('!')),
++  )
++}
++
++/**
++ * ripgrep takes extra ignore rules only from a file. It goes in a new
++ * directory only this user can open (`mkdtemp` makes it 0700), not at a fixed
++ * name in a shared temp directory, where another account could create or swap
++ * it and so prune what the walker keeps, which the filter cannot undo. It is
++ * removed once `use` settles. A file that cannot be written costs only speed:
++ * ripgrep then descends into `node_modules`, and the filter drops it.
++ */
++async function withDefaultDirectoriesIgnoreFile<T>(
++  use: (file: string | undefined) => Promise<T>,
++): Promise<T> {
++  const contents = DEFAULT_IGNORED_PATHS.map((pattern) =>
++    pattern.endsWith('/') ? `${pattern}\n` : `${pattern}/\n`,
++  ).join('')
++  const dir = await fsPromises
++    .mkdtemp(path.join(os.tmpdir(), 'codebuff-rg-'))
++    .catch(() => undefined)
++  try {
++    const file = dir && path.join(dir, 'default-ignore')
++    const written =
++      file &&
++      (await fsPromises.writeFile(file, contents, { flag: 'wx' }).then(
++        () => true,
++        () => false,
++      ))
++    return await use(written ? file : undefined)
++  } finally {
++    if (dir)
++      await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => {})
++  }
++}
++
++/**
++ * `rg --files` output as paths. Exit 2 means some paths could not be read (a
++ * broken symlink, an unreadable folder) and the rest were listed, which is
++ * what the walker does with them too.
++ */
++function runRipgrepFiles(
++  rgPath: string,
++  args: string[],
++  cwd: string,
++  signal: AbortSignal,
++): Promise<ProjectFileListing | undefined> {
++  return new Promise((resolve) => {
++    if (signal.aborted) {
++      resolve(undefined)
++      return
++    }
++    let child: ChildProcessByStdio<null, Readable, null>
++    try {
++      child = spawn(rgPath, args, { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
++    } catch {
++      resolve(undefined)
++      return
++    }
++
++    const chunks: Buffer[] = []
++    let count = 0
++    let scanLimit: string | undefined
++    const stop = (limit: string) => {
++      scanLimit ??= limit
++      child.kill('SIGKILL')
++    }
++    const timer = setTimeout(
++      () => stop(`${RIPGREP_TIMEOUT_SECONDS}-second time limit`),
++      RIPGREP_TIMEOUT_SECONDS * 1000,
++    )
++    const onAbort = () => child.kill('SIGKILL')
++    signal.addEventListener('abort', onAbort, { once: true })
++    const settle = (listing: ProjectFileListing | undefined) => {
++      clearTimeout(timer)
++      signal.removeEventListener('abort', onAbort)
++      resolve(signal.aborted ? undefined : listing)
++    }
++
++    child.stdout.on('data', (chunk: Buffer) => {
++      if (scanLimit) return
++      chunks.push(chunk)
++      for (let i = chunk.indexOf(0); i !== -1; i = chunk.indexOf(0, i + 1)) {
++        count++
++      }
++      if (count >= RIPGREP_MAX_FILES) stop(`${RIPGREP_MAX_FILES}-file limit`)
++    })
++    child.once('error', () => settle(undefined))
++    child.once('close', (code) => {
++      // Text after the last NUL is a record cut off by a kill, or nothing.
++      const files = Buffer.concat(chunks)
++        .toString('utf8')
++        .split('\0')
++        .slice(0, -1)
++      if (scanLimit) {
++        settle({ files: files.slice(0, RIPGREP_MAX_FILES), scanLimit })
++      } else if (code === 0 || code === 1 || (code === 2 && files.length > 0)) {
++        settle({ files })
++      } else {
++        settle(undefined)
++      }
++    })
++  })
++}
