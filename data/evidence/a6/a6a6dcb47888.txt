@@ -1,0 +1,4062 @@
+Date: 2026-11-28T19:14:58Z
+Category: SDK
+Areas: Code Map, SDK
+Commit nature: production
+Stats: +597 / -33
+Analysis notes: New files: `sdk/src/symbol-index-cache.ts`.
+Added files: sdk/src/symbol-index-cache.ts
+Modified files: packages/code-map/src/languages.ts, packages/code-map/src/parse.ts, sdk/src/run-state.ts
+Key facts (ground the WHY and DETAIL sentences in these): - When loaded with bun, the query is a path to the file, not its content. - One file's parse. It depends only on the file's text and its grammar. - The text's length as the parse byte limits count it. - Parses kept from an earlier build, so a build re-parses only the files that changed. `get` is asked before a file is read and answers only while the file is unchanged since its parse was stored; `set` receives each successful parse of a file this build read. - Bump when the same text would parse to different tokens. - The grammar packages in package.json, which a test keeps in step.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Constants newly defined: PARSE_FORMAT = 1 ; MAX_CACHED_PROJECTS = 20 ; MAX_CACHE_DIR_BYTES = 200_000_000 ; RACY_WINDOW_MS = 2_000 ; STALE_TEMP_MS = 60 * 60 * 1000 ; CACHE_FILE_NAME = /^[0-9a-f]{32}\.json$/ ; TEMP_FILE_NAME = /^[0-9a-f]{32}\.json\.[0-9a-f-]{36}\.tmp$/ (a definition alone changes nothing at runtime; if the diff shows no reader, say it is in place and does nothing yet)
+- Exports added: loadQueryText, ParsedSource, ParseCache, GRAMMAR_PACKAGES, getParseCacheVersion, SymbolIndexCache, defaultSymbolIndexCacheDir, openSymbolIndexCache
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "keys the parse cache on the installed grammar packages" ; "symbol index cache" ; "a warm build reuses every parse and matches a cold build" ; "after edits, a delete and an add, only those files are parsed again" ; "a same-size edit with its old mtime restored is still parsed again" ; "a corrupt cache file is ignored, then rewritten" ; "an injected fs never writes the cache to this disk" ; "a write keeps the 20 newest caches and never deletes a file it did not write"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `packages/code-map/src/languages.ts`:
+```
+// Import some types for wasm & .scm files
+```
+- File `sdk/src/run-state.ts`:
+```
+// Re-export for SDK consumers
+```
+- File `sdk/src/symbol-index-cache.ts`:
+```
+/** Projects whose parse caches are kept. The least recently used go first. */
+```
+Subsystem Architecture Documentation (from nearby package guides):
+- From `sdk/README.md`:
+```markdown
+# @codebuff/sdk
+
+Official SDK for Codebuff - AI coding agent and framework
+
+## Installation
+
+```bash
+npm install @codebuff/sdk
+```
+
+## Prerequisites
+
+- Create a Codebuff account and get your [Codebuff API key here](https://www.codebuff.com/api-keys).
+
+## Usage
+
+### Basic Example
+
+```typescript
+import { CodebuffClient } from '@codebuff/sdk'
+
+async function main() {
+  const client = new CodebuffClient({
+    //[freebuff product prompt text omitted]
+    // Get one here: https://www.codebuff.com/api-keys
+    apiKey: process.env.CODEBUFF_API_KEY,
+    cwd: process.cwd(),
+  })
+
+  // First run
+  const runState1 = await client.run({
+    // The agent id. Any agent on the store (https://codebuff.com/store)
+    agent: 'codebuff/base@0.0.16',
+    prompt: 'Create a simple calculator class',
+    handleEvent: (event) => {
+      // All events that happen during the run: agent start/finish, tool calls/results, text responses, errors.
+      console.log('Codebuff Event', JSON.stringify(event))
+    },
+  })
+
+  // Continue the same session with a follow-up
+  const runOrError2 = await client.run({
+    agent: 'codebuff/base@0.0.16',
+    prompt: 'Add unit tests for the calculator',
+    previousRun: runState1, // <-- this is where your next run differs from the previous run
+    handleEvent: (event) => {
+      console.log('Codebuff Event', JSON.stringify(event))
+    },
+  })
+}
+
+main()
+```
+
+### Example 2: Custom Agents and Tools
+
+Here, we create a full agent and custom tools that can be reused between runs.
+
+```typescript
+import { z } from 'zod/v4'
+
+import { CodebuffClient, getCustomToolDefinition } from '@codebuff/sdk'
+
+import type { AgentDefinition } from '@codebuff/sdk'
+
+async function main() {
+  const client = new CodebuffClient({
+    //[freebuff product prompt text omitted]
+    // Get it here: https://www.codebuff.com/profile?tab=api-keys
+    apiKey: process.env.CODEBUFF_API_KEY,
+    // Optional directory agent runs from (if applicable).
+    cwd: process.cwd(),
+  })
+
+  // Define your own custom agents!
+  const myCustomAgent: AgentDefinition = {
+    id: 'my-custom-agent',
+    model: 'google/gemini-3.1-flash-lite',
+    displayName: 'Sentiment analyzer',
+    toolNames: ['fetch_api_data'], // Defined below!
+```
+Complete Source of Modified Files (for complete module context):
+- File `packages/code-map/src/languages.ts` (312 lines):
+```
+import * as fs from 'fs'
+import * as path from 'path'
+
+// Import some types for wasm & .scm files
+import './types'
+
+import { Language, Parser, Query } from 'web-tree-sitter'
+
+import { initTreeSitterForNode } from './init-node'
+import { DEBUG_PARSING } from './parse'
+
+/* ------------------------------------------------------------------ */
+/* 1. Query imports (these work in all bundled environments)         */
+/* ------------------------------------------------------------------ */
+import csharpQuery from './tree-sitter-queries/tree-sitter-c_sharp-tags.scm'
+import cppQuery from './tree-sitter-queries/tree-sitter-cpp-tags.scm'
+import goQuery from './tree-sitter-queries/tree-sitter-go-tags.scm'
+import javaQuery from './tree-sitter-queries/tree-sitter-java-tags.scm'
+import javascriptQuery from './tree-sitter-queries/tree-sitter-javascript-tags.scm'
+import pythonQuery from './tree-sitter-queries/tree-sitter-python-tags.scm'
+import rubyQuery from './tree-sitter-queries/tree-sitter-ruby-tags.scm'
+import rustQuery from './tree-sitter-queries/tree-sitter-rust-tags.scm'
+import typescriptQuery from './tree-sitter-queries/tree-sitter-typescript-tags.scm'
+import { getDirnameDynamically } from './utils'
+
+/* ------------------------------------------------------------------ */
+/* 2. Types and interfaces                                           */
+/* ------------------------------------------------------------------ */
+export interface LanguageConfig {
+  extensions: string[]
+  wasmFile: string
+  queryPathOrContent: string
+
+  /* Loaded lazily ↓ */
+  parser?: Parser
+  query?: Query
+  language?: Language
+}
+
+export interface RuntimeLanguageLoader {
+  loadLanguage(wasmFile: string): Promise<Language>
+  initParser(): Promise<void>
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. WASM file manifest                                             */
+/* ------------------------------------------------------------------ */
+export const WASM_FILES = {
+  'tree-sitter-c-sharp.wasm': 'tree-sitter-c-sharp.wasm',
+  'tree-sitter-cpp.wasm': 'tree-sitter-cpp.wasm',
+  'tree-sitter-go.wasm': 'tree-sitter-go.wasm',
+  'tree-sitter-java.wasm': 'tree-sitter-java.wasm',
+  'tree-sitter-javascript.wasm': 'tree-sitter-javascript.wasm',
+  'tree-sitter-python.wasm': 'tree-sitter-python.wasm',
+  'tree-sitter-ruby.wasm': 'tree-sitter-ruby.wasm',
+  'tree-sitter-rust.wasm': 'tree-sitter-rust.wasm',
+  'tree-sitter-tsx.wasm': 'tree-sitter-tsx.wasm',
+  'tree-sitter-typescript.wasm': 'tree-sitter-typescript.wasm',
+} as const
+
+/* ------------------------------------------------------------------ */
+/* 4. Language table                                                 */
+/* ------------------------------------------------------------------ */
+export const languageTable: LanguageConfig[] = [
+  {
+    extensions: ['.ts'],
+    wasmFile: WASM_FILES['tree-sitter-typescript.wasm'],
+    queryPathOrContent: typescriptQuery,
+  },
+  {
+    extensions: ['.tsx'],
+    wasmFile: WASM_FILES['tree-sitter-tsx.wasm'],
+    queryPathOrContent: typescriptQuery,
+  },
+  {
+    extensions: ['.js', '.jsx'],
+    wasmFile: WASM_FILES['tree-sitter-javascript.wasm'],
+    queryPathOrContent: javascriptQuery,
+  },
+  {
+    extensions: ['.py'],
+    wasmFile: WASM_FILES['tree-sitter-python.wasm'],
+    queryPathOrContent: pythonQuery,
+  },
+  {
+    extensions: ['.java'],
+    wasmFile: WASM_FILES['tree-sitter-java.wasm'],
+    queryPathOrContent: javaQuery,
+  },
+  {
+    extensions: ['.cs'],
+    wasmFile: WASM_FILES['tree-sitter-c-sharp.wasm'],
+    queryPathOrContent: csharpQuery,
+  },
+  {
+    extensions: ['.cpp', '.hpp'],
+    wasmFile: WASM_FILES['tree-sitter-cpp.wasm'],
+    queryPathOrContent: cppQuery,
+  },
+  {
+    extensions: ['.rs'],
+    wasmFile: WASM_FILES['tree-sitter-rust.wasm'],
+    queryPathOrContent: rustQuery,
+  },
+  {
+    extensions: ['.rb'],
+    wasmFile: WASM_FILES['tree-sitter-ruby.wasm'],
+    queryPathOrContent: rubyQuery,
+  },
+  {
+    extensions: ['.go'],
+    wasmFile: WASM_FILES['tree-sitter-go.wasm'],
+    queryPathOrContent: goQuery,
+  },
+]
+
+/* ------------------------------------------------------------------ */
+/* 5. WASM directory management                                      */
+/* ------------------------------------------------------------------ */
+let customWasmDir: string | undefined
+
+/**
+ * Set a custom WASM directory for loading tree-sitter WASM files.
+ * This can be useful for custom packaging or deployment scenarios.
+ */
+export function setWasmDir(dir: string): void {
+  customWasmDir = dir
+}
+
+export function getWasmDir(): string | undefined {
+  return customWasmDir
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. WASM path resolver                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Resolve the path to a WASM file in a Node.js or Bun environment.
+ * Works for both ESM and CJS builds of the SDK.
+ */
+function resolveWasmPath(wasmFileName: string): string {
+  const customWasmDirPath = getWasmDir()
+  if (customWasmDirPath) {
+    return path.join(customWasmDirPath, wasmFileName)
+  }
+
+  // Try environment variable override
+  const envWasmDir = process.env.CODEBUFF_WASM_DIR
+  if (envWasmDir) {
+    return path.join(envWasmDir, wasmFileName)
+  }
+
+  // Get the directory of this module
+  const moduleDir = (() => {
+    const dirname = getDirnameDynamically()
+    if (typeof dirname !== 'undefined') {
+      return dirname
+    }
+    // For ESM builds, we can't reliably get the module directory in all environments
+    // So we fall back to process.cwd() which works for our use case
+    return process.cwd()
+  })()
+
+  // For bundled SDK: WASM files are in a shared wasm directory
+  const possiblePaths = [
+    // Shared WASM directory (new approach to avoid duplication)
+    path.join(moduleDir, '..', 'wasm', wasmFileName),
+    // WASM files in the same directory as this module (for bundled builds)
+    path.join(moduleDir, 'wasm', wasmFileName),
+    // Development scenario - shared wasm directory in SDK dist
+    path.join(process.cwd(), 'dist', 'wasm', wasmFileName),
+  ]
+
+  // Try each path and return the first one that exists (we'll fallback to package resolution if none work)
+  for (const wasmPath of possiblePaths) {
+    try {
+      // Don't actually check file existence here, let the Language.load() call handle it
+      // and fall back to package resolution if it fails
+      return wasmPath
+    } catch {
+      continue
+    }
+  }
+
+  // Default fallback
+  return possiblePaths[0]
+}
+
+/**
+ * Fallback: try to resolve from the original package for development
+ */
+function tryResolveFromPackage(wasmFileName: string): string | null {
+  try {
+    // This works in development/monorepo scenarios
+    return require.resolve(`@vscode/tree-sitter-wasm/wasm/${wasmFileName}`)
+  } catch {
+    return null
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 7. One-time library init                                          */
+/* ------------------------------------------------------------------ */
+// Initialize tree-sitter with Node.js-specific configuration
+
+/* ------------------------------------------------------------------ */
+/* 8. Unified runtime loader                                         */
+/* ------------------------------------------------------------------ */
+class UnifiedLanguageLoader implements RuntimeLanguageLoader {
+  private parserReady: Promise<void>
+
+  constructor() {
+    this.parserReady = initTreeSitterForNode()
+  }
+
+  async initParser(): Promise<void> {
+    await this.parserReady
+  }
+
+  async loadLanguage(wasmFile: string): Promise<Language> {
+    // Resolve WASM file path
+    let wasmPath = resolveWasmPath(wasmFile)
+
+    // Try to load the language using Node.js-specific method if available
+    let lang: Language
+    try {
+      lang = await Language.load(wasmPath)
+    } catch (err) {
+      // Fallback: try resolving from the original package (development)
+      const fallbackPath = tryResolveFromPackage(wasmFile)
+      if (fallbackPath) {
+        lang = await Language.load(fallbackPath)
+      } else {
+        throw err
+      }
+    }
+
+    return lang
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 9. Helper functions                                               */
+/* ------------------------------------------------------------------ */
+export function findLanguageConfigByExtension(
+  filePath: string,
+): LanguageConfig | undefined {
+  const ext = path.extname(filePath)
+  return languageTable.find((c) => c.extensions.includes(ext))
+}
+
+/** When loaded with bun, the query is a path to the file, not its content. */
+export function loadQueryText(cfg: LanguageConfig): string {
+  return path.isAbsolute(cfg.queryPathOrContent)
+    ? fs.readFileSync(cfg.queryPathOrContent, 'utf8')
+    : cfg.queryPathOrContent
+}
+
+/* ------------------------------------------------------------------ */
+/* 10. Language configuration loader                                 */
+/* ------------------------------------------------------------------ */
+export async function createLanguageConfig(
+  filePath: string,
+  runtimeLoader: RuntimeLanguageLoader,
+): Promise<LanguageConfig | undefined> {
+  const cfg = findLanguageConfigByExtension(filePath)
+  if (!cfg) {
+    return undefined
+  }
+
+  if (!cfg.parser) {
+    try {
+      await runtimeLoader.initParser()
+
+      // Load the language using the runtime-specific loader
+      const lang = await runtimeLoader.loadLanguage(cfg.wasmFile)
+
+      // Create parser and query
+      const parser = new Parser()
+      parser.setLanguage(lang)
+
+      cfg.language = lang
+      cfg.parser = parser
+      cfg.query = new Query(lang, loadQueryText(cfg))
+    } catch (err) {
+      // Let the runtime-specific implementation handle error logging
+      throw err
+    }
+  }
+
+  return cfg
+}
+
+/* ------------------------------------------------------------------ */
+/* 11. Public API                                                    */
+/* ------------------------------------------------------------------ */
+const unifiedLoader = new UnifiedLanguageLoader()
+
+export async function getLanguageConfig(
+  filePath: string,
+): Promise<LanguageConfig | undefined> {
+  try {
+    return await createLanguageConfig(filePath, unifiedLoader)
+  } catch (err) {
+    if (DEBUG_PARSING) {
+      console.error('[tree-sitter] Load error for', filePath, err)
+    }
+    return undefined
+  }
+}
+```
+- File `packages/code-map/src/parse.ts` (457 lines):
+```
+import { createHash } from 'crypto'
+import * as fs from 'fs'
+import * as path from 'path'
+
+import {
+  findLanguageConfigByExtension,
+  getLanguageConfig,
+  languageTable,
+  loadQueryText,
+} from './languages'
+
+import type { LanguageConfig } from './languages'
+import type { Parser, Query } from 'web-tree-sitter'
+
+export const DEBUG_PARSING = false
+const IGNORE_TOKENS = ['__init__', '__post_init__', '__call__', 'constructor']
+const MAX_CALLERS = 25
+const DEFAULT_MAX_PARSE_FILES = 10_000
+const DEFAULT_MAX_PARSE_FILE_BYTES = 1_000_000
+const DEFAULT_MAX_TOTAL_PARSE_BYTES = 500_000_000
+
+const MAX_PARSE_FILES = getPositiveIntegerEnv(
+  'CODEBUFF_MAX_PARSE_FILES',
+  DEFAULT_MAX_PARSE_FILES,
+)
+const MAX_PARSE_FILE_BYTES = getPositiveIntegerEnv(
+  'CODEBUFF_MAX_PARSE_FILE_BYTES',
+  DEFAULT_MAX_PARSE_FILE_BYTES,
+)
+const MAX_TOTAL_PARSE_BYTES = getPositiveIntegerEnv(
+  'CODEBUFF_MAX_TOTAL_PARSE_BYTES',
+  DEFAULT_MAX_TOTAL_PARSE_BYTES,
+)
+
+type ParseTokensOptions = {
+  maxBytes?: number
+  remainingBytes?: number
+}
+
+type ParsedTokens = {
+  numLines: number
+  identifiers: string[]
+  calls: string[]
+}
+
+/** One file's parse. It depends only on the file's text and its grammar. */
+export type ParsedSource = ParsedTokens & {
+  /** The text's length as the parse byte limits count it. */
+  bytes: number
+}
+
+/** `failed` (the read or parse threw) still counts as a parsed file with no
+ *  tokens; `skipped` (over a limit, or no text) does not count at all. */
+type ParsedTokensForScoring = ParsedSource & {
+  status: 'parsed' | 'failed' | 'skipped'
+}
+
+/** Parses kept from an earlier build, so a build re-parses only the files that
+ *  changed. `get` is asked before a file is read and answers only while the
+ *  file is unchanged since its parse was stored; `set` receives each
+ *  successful parse of a file this build read. */
+export interface ParseCache {
+  get(filePath: string): Promise<ParsedSource | undefined>
+  set(filePath: string, parsed: ParsedSource): void
+}
+
+/** Bump when the same text would parse to different tokens. */
+const PARSE_FORMAT = 1
+/** The grammar packages in package.json, which a test keeps in step. */
+export const GRAMMAR_PACKAGES =
+  'web-tree-sitter@0.25.10 @vscode/tree-sitter-wasm@0.1.4'
+
+let parseCacheVersion: string | undefined
+
+/** Names everything a stored parse depends on besides the file's text: the
+ *  parse format, the grammars and every language's query. A cache stored under
+ *  another version must be discarded. */
+export function getParseCacheVersion(): string {
+  if (parseCacheVersion) return parseCacheVersion
+  const hash = createHash('sha256').update(
+    `${PARSE_FORMAT}\n${GRAMMAR_PACKAGES}`,
+  )
+  for (const language of languageTable) {
+    hash.update(
+      `\n${language.extensions.join(',')}\n${language.wasmFile}\n${loadQueryText(language)}`,
+    )
+  }
+  parseCacheVersion = hash.digest('hex')
+  return parseCacheVersion
+}
+
+type SourceReader = (filePath: string) => string | null | Promise<string | null>
+
+type FileCallData = {
+  calls: string[]
+  scores: Record<string, number>
+}
+
+export interface TokenCallerMap {
+  [filePath: string]: {
+    [token: string]: string[] // Array of files that call this token
+  }
+}
+
+export interface FileTokenData {
+  tokenScores: { [filePath: string]: { [token: string]: number } }
+  tokenCallers: TokenCallerMap
+}
+
+export async function getFileTokenScores(
+  projectRoot: string,
+  filePaths: string[],
+  readFile?: SourceReader,
+  cache?: ParseCache,
+): Promise<FileTokenData> {
+  const startTime = Date.now()
+  const tokenScores: Record<string, Record<string, number>> = {}
+  const externalCalls: Record<string, number> = {}
+  const fileCallsMap = new Map<string, string[]>()
+  let parsedFiles = 0
+  let totalParsedBytes = 0
+
+  for (const filePath of filePaths) {
+    if (
+      parsedFiles >= MAX_PARSE_FILES ||
+      totalParsedBytes >= MAX_TOTAL_PARSE_BYTES
+    ) {
+      break
+    }
+
+    const fullPath = path.join(projectRoot, filePath)
+    if (!findLanguageConfigByExtension(fullPath)) continue
+
+    const remainingBytes = MAX_TOTAL_PARSE_BYTES - totalParsedBytes
+    const cached = await cache?.get(filePath)
+    let parsed: ParsedTokensForScoring
+    if (cached) {
+      parsed = fitsParseLimits(
+        cached.bytes,
+        MAX_PARSE_FILE_BYTES,
+        remainingBytes,
+      )
+        ? { ...cached, status: 'parsed' }
+        : emptyParsedTokens('skipped')
+    } else {
+      const languageConfig = await getLanguageConfig(fullPath)
+      if (!languageConfig) continue
+
+      parsed = await parseTokensForScoring({
+        filePath,
+        fullPath,
+        languageConfig,
+        readFile,
+        remainingBytes,
+      })
+      if (parsed.status === 'parsed') {
+        const { numLines, identifiers, calls, bytes } = parsed
+        cache?.set(filePath, { numLines, identifiers, calls, bytes })
+      }
+    }
+    if (parsed.status === 'skipped') continue
+
+    parsedFiles++
+    totalParsedBytes += parsed.bytes
+
+    const { scores, calls } = scoreFileTokens(fullPath, parsed)
+    tokenScores[filePath] = scores
+    fileCallsMap.set(filePath, calls)
+
+    for (const call of calls) {
+      if (!scores[call]) {
+        externalCalls[call] = (externalCalls[call] ?? 0) + 1
+      }
+    }
+  }
+
+  const tokenCallers = buildTokenCallers(tokenScores, fileCallsMap)
+  boostScoresByExternalCalls(tokenScores, externalCalls)
+
+  if (DEBUG_PARSING) {
+    const endTime = Date.now()
+    console.log(`Parsed ${filePaths.length} files in ${endTime - startTime}ms`)
+
+    try {
+      fs.writeFileSync(
+        '../debug/debug-parse.json',
+        JSON.stringify({
+          tokenCallers,
+          tokenScores,
+          fileCallsMap,
+          externalCalls,
+        }),
+      )
+    } catch {
+      // Silently ignore debug file write errors in test environments
+    }
+  }
+
+  return { tokenScores, tokenCallers }
+}
+
+export function parseTokens(
+  filePath: string,
+  languageConfig: LanguageConfig,
+  readFile?: (filePath: string) => string | null,
+  options: ParseTokensOptions = {},
+): ParsedTokens {
+  const { numLines, identifiers, calls } = parseTokensWithLimits(
+    filePath,
+    languageConfig,
+    readFile,
+    options,
+  )
+  return { numLines, identifiers, calls }
+}
+
+async function parseTokensForScoring(params: {
+  filePath: string
+  fullPath: string
+  languageConfig: LanguageConfig
+  readFile?: SourceReader
+  remainingBytes: number
+}): Promise<ParsedTokensForScoring> {
+  const { filePath, fullPath, languageConfig, readFile, remainingBytes } =
+    params
+
+  if (!readFile) {
+    return parseTokensWithLimits(fullPath, languageConfig, undefined, {
+      maxBytes: MAX_PARSE_FILE_BYTES,
+      remainingBytes,
+    })
+  }
+
+  try {
+    const source = await readFile(filePath)
+    return parseTokensWithLimits(filePath, languageConfig, () => source, {
+      maxBytes: MAX_PARSE_FILE_BYTES,
+      remainingBytes,
+    })
+  } catch (e) {
+    if (DEBUG_PARSING) {
+      console.error(`Error reading source: ${e}`)
+      console.log(filePath)
+    }
+    return emptyParsedTokens('failed')
+  }
+}
+
+function parseTokensWithLimits(
+  filePath: string,
+  languageConfig: LanguageConfig,
+  readFile: ((filePath: string) => string | null) | undefined,
+  options: ParseTokensOptions,
+): ParsedTokensForScoring {
+  const { parser, query } = languageConfig
+
+  try {
+    const maxBytes = options.maxBytes ?? MAX_PARSE_FILE_BYTES
+    const remainingBytes = options.remainingBytes ?? MAX_TOTAL_PARSE_BYTES
+    if (remainingBytes <= 0) {
+      return emptyParsedTokens('skipped')
+    }
+
+    const source = loadSourceWithinLimits({
+      filePath,
+      readFile,
+      maxBytes,
+      remainingBytes,
+    })
+    if (!source) {
+      return emptyParsedTokens('skipped')
+    }
+
+    if (!parser || !query) {
+      throw new Error('Parser or query not found')
+    }
+
+    const parseResults = parseFile(parser, query, source.code)
+    const identifiers = Array.from(new Set(parseResults.identifier))
+    const calls = Array.from(new Set(parseResults['call.identifier']))
+
+    if (DEBUG_PARSING) {
+      console.log(`\nParsing ${filePath}:`)
+      console.log('Identifiers:', identifiers)
+      console.log('Calls:', calls)
+    }
+
+    return {
+      numLines: countLines(source.code),
+      identifiers: identifiers ?? [],
+      calls: calls ?? [],
+      bytes: source.bytes,
+      status: 'parsed',
+    }
+  } catch (e) {
+    if (DEBUG_PARSING) {
+      console.error(`Error parsing query: ${e}`)
+      console.log(filePath)
+    }
+    return emptyParsedTokens('failed')
+  }
+}
+
+function loadSourceWithinLimits(params: {
+  filePath: string
+  readFile?: (filePath: string) => string | null
+  maxBytes: number
+  remainingBytes: number
+}): { code: string; bytes: number } | null {
+  const { filePath, readFile, maxBytes, remainingBytes } = params
+
+  if (!readFile) {
+    const bytes = fs.statSync(filePath).size
+    if (!fitsParseLimits(bytes, maxBytes, remainingBytes)) return null
+
+    return {
+      code: fs.readFileSync(filePath, 'utf8'),
+      bytes,
+    }
+  }
+
+  const code = readFile(filePath)
+  if (code === null) return null
+
+  const bytes = Buffer.byteLength(code, 'utf8')
+  if (!fitsParseLimits(bytes, maxBytes, remainingBytes)) return null
+
+  return { code, bytes }
+}
+
+function fitsParseLimits(
+  bytes: number,
+  maxBytes: number,
+  remainingBytes: number,
+): boolean {
+  return bytes <= maxBytes && bytes <= remainingBytes
+}
+
+function scoreFileTokens(fullPath: string, parsed: ParsedTokens): FileCallData {
+  const scores: Record<string, number> = {}
+  const dirs = path.dirname(fullPath).split(path.sep)
+  const depth = dirs.length
+  const tokenBaseScore =
+    0.8 ** depth * Math.sqrt(parsed.numLines / (parsed.identifiers.length + 1))
+
+  for (const identifier of parsed.identifiers) {
+    if (!IGNORE_TOKENS.includes(identifier)) {
+      scores[identifier] = tokenBaseScore
+    }
+  }
+
+  return { scores, calls: parsed.calls }
+}
+
+function buildTokenCallers(
+  tokenScores: Record<string, Record<string, number>>,
+  fileCallsMap: Map<string, string[]>,
+): TokenCallerMap {
+  const tokenDefinitionMap = new Map<string, string>()
+  const highestScores = new Map<string, number>()
+
+  for (const [filePath, scores] of Object.entries(tokenScores)) {
+    for (const [token, score] of Object.entries(scores)) {
+      const currentHighestScore = highestScores.get(token) ?? -Infinity
+      if (score > currentHighestScore) {
+        highestScores.set(token, score)
+        tokenDefinitionMap.set(token, filePath)
+      }
+    }
+  }
+
+  const tokenCallers: TokenCallerMap = {}
+  for (const [callingFile, calls] of fileCallsMap.entries()) {
+    for (const call of calls) {
+      const definingFile = tokenDefinitionMap.get(call)
+      if (!definingFile || callingFile === definingFile || call in {}) {
+        continue
+      }
+
+      const callersByToken = (tokenCallers[definingFile] ??= {})
+      const callerFiles = (callersByToken[call] ??= [])
+      if (
+        callerFiles.length < MAX_CALLERS &&
+        !callerFiles.includes(callingFile)
+      ) {
+        callerFiles.push(callingFile)
+      }
+    }
+  }
+
+  return tokenCallers
+}
+
+function boostScoresByExternalCalls(
+  tokenScores: Record<string, Record<string, number>>,
+  externalCalls: Record<string, number>,
+): void {
+  for (const scores of Object.values(tokenScores)) {
+    for (const token of Object.keys(scores)) {
+      const numCalls = externalCalls[token] ?? 0
+      scores[token] *= 1 + Math.log(1 + numCalls)
+      scores[token] = Math.round(scores[token] * 1000) / 1000
+    }
+  }
+}
+
+function emptyParsedTokens(
+  status: 'failed' | 'skipped',
+): ParsedTokensForScoring {
+  return {
+    numLines: 0,
+    identifiers: [],
+    calls: [],
+    bytes: 0,
+    status,
+  }
+}
+
+function countLines(sourceCode: string): number {
+  return (sourceCode.match(/\n/g)?.length ?? 0) + 1
+}
+
+function getPositiveIntegerEnv(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (!raw) return fallback
+
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+function parseFile(
+  parser: Parser,
+  query: Query,
+  sourceCode: string,
+): { [key: string]: string[] } {
+  const tree = parser.parse(sourceCode)
+  if (!tree) {
+    return {}
+  }
+  try {
+    const captures = query.captures(tree.rootNode)
+    const result: { [key: string]: string[] } = {}
+
+    for (const capture of captures) {
+      const { name, node } = capture
+      if (!result[name]) {
+        result[name] = []
+      }
+      result[name].push(node.text)
+    }
+
+    return result
+  } finally {
+    ;(tree as { delete?: () => void }).delete?.()
+  }
+}
+```
+- File `sdk/src/run-state.ts` (1370 lines):
+```
+import * as os from 'os'
+import path from 'path'
+
+import { getSystemInfo } from '@codebuff/common/util/system-info'
+import {
+  KNOWLEDGE_FILE_NAMES_LOWERCASE,
+  isKnowledgeFile,
+} from '@codebuff/common/constants/knowledge'
+import {
+  DEFAULT_MAX_FILES,
+  getProjectFileTree,
+  getAllFilePaths,
+} from '@codebuff/common/project-file-tree'
+import { getInitialSessionState } from '@codebuff/common/types/session-state'
+import { getErrorObject } from '@codebuff/common/util/error'
+import { cloneDeep } from 'lodash'
+import z from 'zod/v4'
+
+import { getUserAgentDir, loadLocalAgents } from './agents/load-agents'
+import { loadSkills } from './skills/load-skills'
+import {
+  defaultSymbolIndexCacheDir,
+  openSymbolIndexCache,
+} from './symbol-index-cache'
+
+// Re-export for SDK consumers
+export {
+  KNOWLEDGE_FILE_NAMES,
+  isKnowledgeFile,
+} from '@codebuff/common/constants/knowledge'
+
+import type { CustomToolDefinition } from './custom-tool'
+import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
+import type { Message } from '@codebuff/common/types/messages/codebuff-message'
+import type {
+  AgentOutput,
+  SessionState,
+} from '@codebuff/common/types/session-state'
+import type { SkillsMap } from '@codebuff/common/types/skill'
+import type { CodebuffSpawn } from '@codebuff/common/types/spawn'
+import type {
+  CustomToolDefinitions,
+  FileTreeNode,
+} from '@codebuff/common/util/file'
+import type * as fsType from 'fs'
+
+/**
+ * Given a list of candidate file paths, selects the one with highest priority.
+ * Priority order: AGENTS.md > CLAUDE.md (case-insensitive).
+ * Returns undefined if no knowledge files are found.
+ * @internal Exported for testing
+ */
+export function selectHighestPriorityKnowledgeFile(
+  candidates: string[],
+): string | undefined {
+  // Loop through priorities and find the first match directly
+  for (const priorityName of KNOWLEDGE_FILE_NAMES_LOWERCASE) {
+    const match = candidates.find((f) => f.toLowerCase().endsWith(priorityName))
+    if (match) return match
+  }
+  return undefined
+}
+
+export type RunState = {
+  sessionState?: SessionState
+  output: AgentOutput
+  traceSessionId: string
+  /** Non-secret inference identity pinned for resumed conversations. */
+  inference?:
+    | { source: 'codebuff' }
+    | { source: 'byok'; connectionId: string; revision: number; model: string }
+}
+
+/** Result of indexing `projectFiles`: the file tree plus tree-sitter token
+ *  scores. Deterministic for a given file set, so hosts that run many
+ *  sessions over the same files (e.g. the Freebuff web runner, one process
+ *  serving consecutive turns of a thread) can compute it once with
+ *  `computeProjectIndexFromFiles` and pass it back via the `projectIndex`
+ *  option instead of paying the tree-sitter parse (CPU + wasm memory) on
+ *  every run. */
+export type ComputedProjectIndex = {
+  fileTree: FileTreeNode[]
+  fileTokenScores: Record<string, any>
+  tokenCallers: Record<string, any>
+}
+
+export type InitialSessionStateOptions = {
+  cwd?: string
+  /** Optional directory path to load skills from. When provided, skills are loaded from this directory instead of the default locations. */
+  skillsDir?: string
+  /**
+   * Supplies the run's skills instead of the default local-filesystem walk.
+   *
+   * Required by any host that embeds this runner in a DIFFERENT process from
+   * the repo it is acting on, because the default loader is `fs`-based and
+   * would read THIS machine's disk. Freebuff Cloud is exactly that shape: the
+   * runner lives in the freebuff/web server process while the repo lives in a
+   * Daytona sandbox (freebuff/web/src/server/agent-runner/runTurn.ts:1346
+   * passes a sandbox `cwd` that does not exist on the web server), so it
+   * injects a loader that reads the sandbox. CLI and Desktop run alongside
+   * their repo and correctly leave this unset.
+   *
+   * This is the per-run escape hatch; `includeHomeSkills` below is the blunt
+   * structural guard that keeps the home directory out of the default path
+   * even when a host forgets to set this.
+   *
+   * Called at most once, and only when a fresh session state is built. A
+   * rejection is contained: it yields no skills rather than failing the run.
+   */
+  skillsLoader?: () => Promise<SkillsMap>
+  /**
+   * Also load the user's `~/.claude/skills` and `~/.agents/skills`. Defaults to
+   * false, so an embedder gets project-only skills unless it states that this
+   * process belongs to that user. See `LoadSkillsOptions.includeHomeSkills`.
+   */
+  includeHomeSkills?: boolean
+  projectFiles?: Record<string, string>
+  /** Precomputed index for exactly these `projectFiles` (see
+   *  ComputedProjectIndex). Ignored when `projectFiles` is absent. */
+  projectIndex?: ComputedProjectIndex
+  /** Build the file tree but skip the tree-sitter parse (it reads every
+   *  project file before the first request), leaving `fileTokenScores` and
+   *  `tokenCallers` empty. Only the file-picker's tree prompt, `read_subtree`
+   *  and `read_files`' `referencedBy` read them. */
+  skipSymbolIndex?: boolean
+  /** Where the symbol index keeps each file's parse, so a new chat re-parses
+   *  only the files changed since the last one. Defaults to
+   *  `<config dir>/cache/symbol-index`. Used only for a project discovered from
+   *  `cwd` through this process's own `fs`: with an injected `fs` or with
+   *  `projectFiles`, nothing is written to this machine's disk. */
+  symbolIndexCacheDir?: string
+  knowledgeFiles?: Record<string, string>
+  /** User-provided knowledge files that will be merged with home directory files */
+  userKnowledgeFiles?: Record<string, string>
+  agentDefinitions?: AgentDefinition[]
+  /**
+   * Directories `loadLocalAgents` may import when the host did not supply
+   * `agentDefinitions`. A host that gates repository `.agents` content passes
+   * only what the user trusted; omitting it loads the user's own `~/.agents`
+   * and never the repository (AB827V0 #070).
+   */
+  agentDirs?: string[]
+  customToolDefinitions?: CustomToolDefinition[]
+  maxAgentSteps?: number
+  fs?: CodebuffFileSystem
+  spawn?: CodebuffSpawn
+  logger?: Logger
+}
+
+/**
+ * Processes agent definitions array and converts handleSteps functions to strings
+ */
+function processAgentDefinitions(
+  agentDefinitions: AgentDefinition[],
+): Record<string, any> {
+  const processedAgentTemplates: Record<string, any> = {}
+  agentDefinitions.forEach((definition) => {
+    const processedConfig = { ...definition } as Record<string, any>
+    if (
+      processedConfig.handleSteps &&
+      typeof processedConfig.handleSteps === 'function'
+    ) {
+      // Keep the live function for in-process execution: the stringified form
+      // of a bundled function can reference out-of-scope bundler helpers
+      // (e.g. esbuild keepNames' `__name`) and fail the runtime's eval.
+      // JSON serialization of the session state drops it harmlessly.
+      processedConfig.handleStepsFn = processedConfig.handleSteps
+      processedConfig.handleSteps = processedConfig.handleSteps.toString()
+    }
+    if (processedConfig.id) {
+      processedAgentTemplates[processedConfig.id] = processedConfig
+    }
+  })
+  return processedAgentTemplates
+}
+
+/**
+ * Processes custom tool definitions into the format expected by SessionState.
+ * Converts Zod schemas to JSON Schema format so they can survive JSON serialization.
+ */
+function processCustomToolDefinitions(
+  customToolDefinitions: CustomToolDefinition[],
+): CustomToolDefinitions {
+  return Object.fromEntries(
+    customToolDefinitions.map((toolDefinition) => {
+      // Convert Zod schema to JSON Schema format so it survives JSON serialization
+      // The agent-runtime will wrap this with AI SDK's jsonSchema() helper
+      const jsonSchema = z.toJSONSchema(toolDefinition.inputSchema, {
+        io: 'input',
+      }) as Record<string, unknown>
+      delete jsonSchema['$schema']
+
+      return [
+        toolDefinition.toolName,
+        {
+          inputSchema: jsonSchema,
+          description: toolDefinition.description,
+          endsAgentStep: toolDefinition.endsAgentStep,
+          exampleInputs: toolDefinition.exampleInputs,
+        },
+      ]
+    }),
+  )
+}
+
+/**
+ * Computes project file indexes (file tree and token scores)
+ */
+type ProjectIndexInput = {
+  cwd: string
+  fileTree: FileTreeNode[]
+  filePaths: string[]
+  readFile?: (filePath: string) => string | null | Promise<string | null>
+  /** Set only when `readFile` reads this machine's disk. */
+  cacheDir?: string
+  logger?: Logger
+}
+
+const MAX_DISCOVERED_PROJECT_READ_BYTES = 1_000_000
+
+/** Per-stream cap on collected subprocess output. */
+const MAX_SUBPROCESS_OUTPUT_CHARS = 10_000_000
+/** A repository summary renders at most 25 changed paths. Stop pathological
+ *  path listings early instead of buffering a huge working tree at startup. */
+const MAX_GIT_PATH_OUTPUT_CHARS = 500_000
+const MAX_CHANGED_FILES = 25
+const REPOSITORY_VISIBILITY_TIMEOUT_MS = 1_000
+const SUBPROCESS_TRUNCATION_MARKER = '\n[output truncated]'
+
+const KNOWN_BOT_PATTERN =
+  /(?:\[bot\]|(?:^|[\s._+/@-])(?:bot|dependabot|renovate|github-actions|codecov|coveralls|greenkeeper|mergify|semantic-release|release-please)(?:$|[\s._+/@-]))/i
+const MERGED_PULL_REQUEST_PATTERNS = [
+  /^Merge pull request #(\d+)\b/i,
+  /\(#(\d+)\)\s*$/,
+  /\(pull request #(\d+)\)\s*$/i,
+]
+const TEST_DIRECTORY_NAMES = new Set([
+  '__tests__',
+  '__specs__',
+  'test',
+  'tests',
+  'spec',
+  'specs',
+])
+
+/** Detects common test-file naming conventions without assuming a language. */
+export function isTestFilePath(filePath: string): boolean {
+  const segments = filePath.replaceAll('\\', '/').split('/')
+  const fileName = segments.pop() ?? ''
+  if (
+    segments.some((segment) => TEST_DIRECTORY_NAMES.has(segment.toLowerCase()))
+  ) {
+    return true
+  }
+
+  const lowerFileName = fileName.toLowerCase()
+  return (
+    /\.(?:test|tests|spec|specs|cy)\./.test(lowerFileName) ||
+    /^(?:test|spec)_.+\.[^.]+$/.test(lowerFileName) ||
+    /_(?:test|tests|spec|specs)\.[^.]+$/.test(lowerFileName) ||
+    /^(?:test|tests|spec|specs)\.[^.]+$/.test(lowerFileName) ||
+    /(?:Test|Tests|TestCase|Spec)\.[^.]+$/.test(fileName)
+  )
+}
+
+function getCompleteOutput(result: {
+  stdout: string
+  truncated: boolean
+}): string {
+  if (!result.truncated) return result.stdout
+  const prefix = result.stdout.slice(0, -SUBPROCESS_TRUNCATION_MARKER.length)
+  const lastNewline = prefix.lastIndexOf('\n')
+  return lastNewline === -1 ? '' : prefix.slice(0, lastNewline)
+}
+
+function getHistoryStats(output: string): {
+  humanContributorCount: number
+  botContributorCount: number
+  mergedPullRequestCount: number
+  commitDatePercentiles?: {
+    p0: string
+    p25: string
+    p50: string
+    p75: string
+    p100: string
+  }
+} {
+  const contributors = new Map<string, boolean>()
+  const mergedPullRequests = new Set<string>()
+  const commitDates: string[] = []
+
+  for (const line of output.split('\n')) {
+    const [rawName = '', rawEmail = '', rawDate = '', ...subjectParts] =
+      line.split('\t')
+    const name = rawName.trim()
+    const email = rawEmail.trim().toLowerCase()
+    const date = rawDate.trim()
+    const subject = subjectParts.join('\t').trim()
+    if (!name && !email) continue
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      commitDates.push(date)
+    }
+
+    // `--use-mailmap` canonicalizes known aliases. Email is the safest
+    // remaining dedupe key; name is only a fallback for email-less commits.
+    const githubEmail = email.replace(
+      /^(?:\d+\+)?([^@]+)@users\.noreply\.github\.com$/,
+      '$1@users.noreply.github.com',
+    )
+    const key = githubEmail || name.toLowerCase()
+    const isBot = KNOWN_BOT_PATTERN.test(`${name} ${email}`)
+    contributors.set(key, (contributors.get(key) ?? false) || isBot)
+
+    for (const pattern of MERGED_PULL_REQUEST_PATTERNS) {
+      const match = subject.match(pattern)
+      if (match?.[1]) {
+        mergedPullRequests.add(match[1])
+        break
+      }
+    }
+  }
+
+  let botContributorCount = 0
+  for (const isBot of contributors.values()) {
+    if (isBot) botContributorCount++
+  }
+  commitDates.sort()
+  const percentileDate = (percentile: number): string | undefined => {
+    if (commitDates.length === 0) return undefined
+    const index =
+      percentile === 0 ? 0 : Math.ceil(percentile * commitDates.length) - 1
+    return commitDates[Math.min(index, commitDates.length - 1)]
+  }
+  const p0 = percentileDate(0)
+  const p25 = percentileDate(0.25)
+  const p50 = percentileDate(0.5)
+  const p75 = percentileDate(0.75)
+  const p100 = percentileDate(1)
+
+  return {
+    humanContributorCount: contributors.size - botContributorCount,
+    botContributorCount,
+    mergedPullRequestCount: mergedPullRequests.size,
+    commitDatePercentiles:
+      p0 && p25 && p50 && p75 && p100 ? { p0, p25, p50, p75, p100 } : undefined,
+  }
+}
+
+async function computeProjectIndex(params: ProjectIndexInput): Promise<{
+  fileTree: FileTreeNode[]
+  fileTokenScores: Record<string, any>
+  tokenCallers: Record<string, any>
+}> {
+  const { cwd, fileTree, filePaths, readFile, cacheDir, logger } = params
+  let fileTokenScores = {}
+  let tokenCallers = {}
+
+  if (filePaths.length > 0) {
+    try {
+      const startedAt = Date.now()
+      const { getFileTokenScores, getParseCacheVersion } =
+        await import('@codebuff/code-map/parse')
+      const cache = cacheDir
+        ? await openSymbolIndexCache({
+            dir: cacheDir,
+            projectRoot: cwd,
+            getVersion: getParseCacheVersion,
+          })
+        : undefined
+      const tokenData = await getFileTokenScores(
+        cwd,
+        filePaths,
+        readFile,
+        cache?.parseCache,
+      )
+      fileTokenScores = tokenData.tokenScores
+      tokenCallers = tokenData.tokenCallers
+      await cache?.save()
+      logger?.debug?.(
+        {
+          files: filePaths.length,
+          cacheHits: cache?.hits(),
+          cacheMisses: cache?.misses(),
+          durationMs: Date.now() - startedAt,
+        },
+        'Built the symbol index',
+      )
+    } catch (error) {
+      // If token scoring fails, continue with empty scores
+      console.warn('Failed to generate parsed symbol scores:', error)
+    }
+  }
+
+  return { fileTree, fileTokenScores, tokenCallers }
+}
+
+/**
+ * Standalone version of the index build `run()` performs internally when
+ * given `projectFiles`. Hosts can call this once per distinct file set and
+ * feed the result to subsequent runs via the `projectIndex` option.
+ */
+export async function computeProjectIndexFromFiles(params: {
+  cwd: string
+  projectFiles: Record<string, string>
+}): Promise<ComputedProjectIndex> {
+  const input = getProjectIndexInput({
+    cwd: params.cwd,
+    projectFiles: params.projectFiles,
+  })
+  if (!input) {
+    return { fileTree: [], fileTokenScores: {}, tokenCallers: {} }
+  }
+  return computeProjectIndex(input)
+}
+
+function getProjectIndexInput(params: {
+  cwd: string
+  fs?: CodebuffFileSystem
+  logger?: Logger
+  projectFiles?: Record<string, string>
+  discoveredProject?: { fileTree: FileTreeNode[]; filePaths: string[] }
+  symbolIndexCacheDir?: string
+}): ProjectIndexInput | undefined {
+  const {
+    cwd,
+    fs,
+    logger,
+    projectFiles,
+    discoveredProject,
+    symbolIndexCacheDir,
+  } = params
+
+  if (projectFiles) {
+    const filePaths = Object.keys(projectFiles).sort()
+    return {
+      cwd,
+      fileTree: buildFileTree(filePaths),
+      filePaths,
+      readFile: (filePath: string) => projectFiles[filePath] || null,
+    }
+  }
+
+  if (discoveredProject) {
+    if (!fs || !logger) return undefined
+
+    // An injected fs may read another machine (a Cloud sandbox), whose files
+    // must not leave a trace on this one.
+    const readsThisDisk = fs === (require('fs') as typeof fsType).promises
+    return {
+      cwd,
+      fileTree: discoveredProject.fileTree,
+      filePaths: discoveredProject.filePaths.sort(),
+      readFile: createDiscoveredProjectReader({ cwd, fs, logger }),
+      cacheDir: readsThisDisk
+        ? (symbolIndexCacheDir ?? defaultSymbolIndexCacheDir())
+        : undefined,
+      logger,
+    }
+  }
+
+  return undefined
+}
+
+function createDiscoveredProjectReader(params: {
+  cwd: string
+  fs: CodebuffFileSystem
+  logger: Logger
+}): (filePath: string) => Promise<string | null> {
+  const { cwd, fs, logger } = params
+
+  return async (filePath: string) => {
+    const fullPath = path.join(cwd, filePath)
+    try {
+      const stats = await fs.stat(fullPath)
+      if (getFileSize(stats) > MAX_DISCOVERED_PROJECT_READ_BYTES) {
+        return null
+      }
+      return await fs.readFile(fullPath, 'utf8')
+    } catch (error) {
+      logger.debug?.(
+        { filePath, error: getErrorObject(error) },
+        'Failed to read discovered project file for symbol scoring',
+      )
+      return null
+    }
+  }
+}
+
+function getFileSize(stats: Awaited<ReturnType<CodebuffFileSystem['stat']>>) {
+  return typeof stats.size === 'number' ? stats.size : 0
+}
+
+/**
+ * Helper to convert ChildProcess to Promise with stdout/stderr
+ */
+function childProcessToPromise(
+  proc: ReturnType<CodebuffSpawn>,
+  maxOutputChars: number = MAX_SUBPROCESS_OUTPUT_CHARS,
+  timeoutMs?: number,
+): Promise<{ stdout: string; stderr: string; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    let stdout = ''
+    let stderr = ''
+    let truncated = false
+    let settled = false
+    const timeout =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            if (settled) return
+            settled = true
+            proc.kill()
+            reject(new Error(`Command timed out after ${timeoutMs}ms`))
+          }, timeoutMs)
+
+    const finish = (callback: () => void) => {
+      if (settled) return
+      settled = true
+      if (timeout) clearTimeout(timeout)
+      callback()
+    }
+
+    const collect = (existing: string, data: Buffer): string => {
+      if (truncated) return existing
+      const next = existing + data.toString()
+      if (next.length <= maxOutputChars) return next
+      truncated = true
+      proc.kill()
+      return next.slice(0, maxOutputChars) + SUBPROCESS_TRUNCATION_MARKER
+    }
+
+    proc.stdout?.on('data', (data: Buffer) => {
+      stdout = collect(stdout, data)
+    })
+
+    proc.stderr?.on('data', (data: Buffer) => {
+      stderr = collect(stderr, data)
+    })
+
+    proc.on('close', (code: number | null) => {
+      // A kill we issued at the cap exits nonzero; that must not reject, or
+      // the callers' catch-to-empty would discard the collected prefix.
+      if (code === 0 || truncated) {
+        finish(() => resolve({ stdout, stderr, truncated }))
+      } else {
+        finish(() => reject(new Error(`Command exited with code ${code}`)))
+      }
+    })
+
+    proc.on('error', (error) => finish(() => reject(error)))
+  })
+}
+
+/**
+ * Retrieves a compact repository summary using the provided spawn function.
+ * Changed paths include staged, unstaged, and untracked files, and the prompt
+ * receives at most MAX_CHANGED_FILES of them.
+ * @internal Exported for testing
+ */
+export async function getGitChanges(params: {
+  cwd: string
+  spawn: CodebuffSpawn
+  logger: Logger
+  fileCount?: number
+  fileCountIsLowerBound?: boolean
+  testFileCount?: number
+}): Promise<{
+  gitAvailable: boolean
+  branch?: string
+  changedFiles: string[]
+  changedFileCount: number
+  changedFileScanTruncated: boolean
+  repositoryVisibility: 'public' | 'private' | 'internal' | 'unknown'
+  commitCount?: number
+  historyIsShallow?: boolean
+  commitDatePercentiles?: {
+    p0: string
+    p25: string
+    p50: string
+    p75: string
+    p100: string
+  }
+  mergedPullRequestCount?: number
+  humanContributorCount?: number
+  botContributorCount?: number
+  historyScanTruncated?: boolean
+  fileCount?: number
+  fileCountIsLowerBound?: boolean
+  testFileCount?: number
+}> {
+  const {
+    cwd,
+    spawn,
+    logger,
+    fileCount,
+    fileCountIsLowerBound,
+    testFileCount,
+  } = params
+
+  const stdoutOf =
+    (command: string) =>
+    ({ stdout, truncated }: { stdout: string; truncated: boolean }) => {
+      if (truncated) {
+        logger.info?.(
+          { command, chars: stdout.length },
+          'Git command output truncated at cap',
+        )
+      }
+      return stdout
+    }
+
+  // spawn can THROW rather than emit 'error': on Windows, when `git` resolves
+  // to a .cmd/.bat shim, any argument carrying a cmd.exe special character
+  // (the `%` in the history --format) is refused synchronously. That throw
+  // skipped every .catch below and failed the whole turn, on every prompt.
+  // The error listener must attach in the same tick as spawn (hence the
+  // callback, not a promise of the child): a child that fails to start emits
+  // 'error' on the next tick, and with no listener yet that is an unhandled
+  // error event.
+  const spawnSafely = <T>(
+    command: string,
+    args: string[],
+    consume: (child: ReturnType<typeof spawn>) => Promise<T>,
+  ): Promise<T> => {
+    try {
+      return consume(spawn(command, args, { cwd }))
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const gitOutput = (
+    args: string[],
+    label: string,
+    maxOutputChars = MAX_SUBPROCESS_OUTPUT_CHARS,
+  ) =>
+    spawnSafely('git', args, (child) =>
+      childProcessToPromise(child, maxOutputChars),
+    )
+      .then((result) => ({
+        stdout: stdoutOf(label)(result),
+        truncated: result.truncated,
+      }))
+      .catch((error) => {
+        logger.debug?.({ error }, `Failed to get ${label}`)
+        return undefined
+      })
+
+  const branch = gitOutput(['rev-parse', '--abbrev-ref', 'HEAD'], 'git branch')
+  const unstagedFiles = gitOutput(
+    ['diff', '--name-only', '--'],
+    'git unstaged file names',
+    MAX_GIT_PATH_OUTPUT_CHARS,
+  )
+  const stagedFiles = gitOutput(
+    ['diff', '--cached', '--name-only', '--'],
+    'git staged file names',
+    MAX_GIT_PATH_OUTPUT_CHARS,
+  )
+  const untrackedFiles = gitOutput(
+    ['ls-files', '--others', '--exclude-standard'],
+    'git untracked file names',
+    MAX_GIT_PATH_OUTPUT_CHARS,
+  )
+  const commitCount = gitOutput(
+    ['rev-list', '--count', 'HEAD'],
+    'git commit count',
+  )
+  const history = gitOutput(
+    ['log', '--use-mailmap', '--format=%aN%x09%aE%x09%cs%x09%s', 'HEAD'],
+    'git history summary',
+  )
+  const historyIsShallow = gitOutput(
+    ['rev-parse', '--is-shallow-repository'],
+    'git shallow status',
+  )
+  const visibility = spawnSafely(
+    'gh',
+    ['repo', 'view', '--json', 'visibility', '--jq', '.visibility'],
+    (child) =>
+      childProcessToPromise(child, 1_000, REPOSITORY_VISIBILITY_TIMEOUT_MS),
+  ).catch((error) => {
+    logger.debug?.({ error }, 'Failed to get repository visibility')
+    return undefined
+  })
+
+  const pathResults = await Promise.all([
+    unstagedFiles,
+    stagedFiles,
+    untrackedFiles,
+  ])
+  const changedPaths = Array.from(
+    new Set(
+      pathResults.flatMap((result) => {
+        if (!result) return []
+        return getCompleteOutput(result)
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+      }),
+    ),
+  ).sort()
+  const gitAvailable = pathResults.some((result) => result !== undefined)
+  const pathOutputTruncated = pathResults.some((result) => result?.truncated)
+
+  const parseCount = (value: string | undefined): number | undefined => {
+    if (value === undefined) return undefined
+    const parsed = Number.parseInt(value.trim(), 10)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  const historyResult = await history
+  const parsedHistoryStats = historyResult
+    ? getHistoryStats(getCompleteOutput(historyResult))
+    : undefined
+  const shallowResult = await historyIsShallow
+  const shallow = shallowResult
+    ? shallowResult.stdout.trim() === 'true'
+    : undefined
+  const historyStats = parsedHistoryStats
+    ? {
+        ...parsedHistoryStats,
+        commitDatePercentiles: historyResult?.truncated
+          ? undefined
+          : parsedHistoryStats.commitDatePercentiles,
+      }
+    : undefined
+  const visibilityValue = (await visibility)?.stdout.trim().toLowerCase()
+  const repositoryVisibility =
+    visibilityValue === 'public' ||
+    visibilityValue === 'private' ||
+    visibilityValue === 'internal'
+      ? visibilityValue
+      : 'unknown'
+
+  return {
+    gitAvailable,
+    branch: (await branch)?.stdout.trim() || undefined,
+    changedFiles: changedPaths.slice(0, MAX_CHANGED_FILES),
+    changedFileCount: changedPaths.length,
+    changedFileScanTruncated: pathOutputTruncated,
+    repositoryVisibility,
+    commitCount: parseCount((await commitCount)?.stdout),
+    historyIsShallow: shallow,
+    ...historyStats,
+    historyScanTruncated: historyResult?.truncated,
+    fileCount,
+    fileCountIsLowerBound,
+    testFileCount,
+  }
+}
+
+/**
+ * Discovers project paths using .gitignore patterns when projectFiles is undefined.
+ * This intentionally does not read every file into memory; large repositories can
+ * contain generated or binary files that are expensive to retain before parsing.
+ */
+async function discoverProjectPaths(params: {
+  cwd: string
+  fs: CodebuffFileSystem
+}): Promise<{ fileTree: FileTreeNode[]; filePaths: string[] }> {
+  const { cwd, fs } = params
+
+  const fileTree = await getProjectFileTree({ projectRoot: cwd, fs })
+  const filePaths = getAllFilePaths(fileTree)
+
+  return { fileTree, filePaths }
+}
+
+/**
+ * Loads user knowledge files from the home directory.
+ * Checks for ~/.knowledge.md, ~/.AGENTS.md, and ~/.CLAUDE.md with priority fallback.
+ * Matching is case-insensitive (e.g., ~/.KNOWLEDGE.md will match).
+ * Returns a record with the tilde-prefixed path as key (e.g., "~/.knowledge.md").
+ * @internal Exported for testing
+ */
+export async function loadUserKnowledgeFiles(params: {
+  fs: CodebuffFileSystem
+  logger: Logger
+  /** Optional home directory override for testing */
+  homeDir?: string
+}): Promise<Record<string, string>> {
+  const { fs, logger } = params
+  const homeDir = params.homeDir ?? os.homedir()
+  const userKnowledgeFiles: Record<string, string> = {}
+
+  // List home directory to find knowledge files case-insensitively
+  let entries: string[]
+  try {
+    entries = await fs.readdir(homeDir)
+  } catch (error) {
+    logger.debug?.(
+      { homeDir, error: getErrorObject(error) },
+      'Failed to read home directory',
+    )
+    return userKnowledgeFiles
+  }
+
+  // Find hidden files that match our knowledge file patterns (case-insensitive)
+  // Build a map of lowercase name -> actual filename for priority selection
+  const candidates = new Map<string, string>()
+  for (const entry of entries) {
+    if (!entry.startsWith('.')) continue
+    const nameWithoutDot = entry.slice(1) // Remove leading dot
+    const lowerName = nameWithoutDot.toLowerCase()
+    if (KNOWLEDGE_FILE_NAMES_LOWERCASE.includes(lowerName)) {
+      candidates.set(lowerName, entry)
+    }
+  }
+
+  // Select highest priority file (priority: AGENTS.md > CLAUDE.md)
+  for (const priorityName of KNOWLEDGE_FILE_NAMES_LOWERCASE) {
+    const actualFileName = candidates.get(priorityName)
+    if (actualFileName) {
+      const filePath = path.join(homeDir, actualFileName)
+      try {
+        const content = await fs.readFile(filePath, 'utf8')
+        // Use tilde notation with the actual filename (preserving case)
+        const tildeKey = `~/${actualFileName}`
+        userKnowledgeFiles[tildeKey] = content
+        // Only use the first file found (highest priority)
+        break
+      } catch (error) {
+        logger.debug?.(
+          { filePath, error: getErrorObject(error) },
+          'Failed to read user knowledge file',
+        )
+      }
+    }
+  }
+
+  return userKnowledgeFiles
+}
+
+/**
+ * Selects knowledge files from a list of file paths with fallback logic.
+ * For each directory, checks for knowledge.md first, then AGENTS.md, then CLAUDE.md.
+ * @internal Exported for testing
+ */
+export function selectKnowledgeFilePaths(allFilePaths: string[]): string[] {
+  const knowledgeCandidates = allFilePaths.filter(isKnowledgeFile)
+
+  // Group candidates by directory
+  const byDirectory = new Map<string, string[]>()
+  for (const filePath of knowledgeCandidates) {
+    const dir = path.dirname(filePath)
+    if (!byDirectory.has(dir)) {
+      byDirectory.set(dir, [])
+    }
+    byDirectory.get(dir)!.push(filePath)
+  }
+
+  const selectedFiles: string[] = []
+
+  // For each directory, select one knowledge file using priority fallback
+  for (const files of byDirectory.values()) {
+    const selected = selectHighestPriorityKnowledgeFile(files)
+    if (selected) {
+      selectedFiles.push(selected)
+    }
+  }
+
+  return selectedFiles
+}
+
+/**
+ * Auto-derives knowledge files from project files if knowledgeFiles is undefined.
+ * Implements fallback priority: AGENTS.md > CLAUDE.md per directory.
+ */
+function deriveKnowledgeFiles(
+  projectFiles: Record<string, string>,
+): Record<string, string> {
+  const allFilePaths = Object.keys(projectFiles)
+  const selectedFilePaths = selectKnowledgeFilePaths(allFilePaths)
+
+  const knowledgeFiles: Record<string, string> = {}
+  for (const filePath of selectedFilePaths) {
+    knowledgeFiles[filePath] = projectFiles[filePath]
+  }
+  return knowledgeFiles
+}
+
+async function loadKnowledgeFilesFromPaths(params: {
+  cwd: string
+  filePaths: string[]
+  fs: CodebuffFileSystem
+  logger: Logger
+}): Promise<Record<string, string>> {
+  const { cwd, filePaths, fs, logger } = params
+  const selectedFilePaths = selectKnowledgeFilePaths(filePaths)
+
+  const knowledgeFiles: Record<string, string> = {}
+  for (const filePath of selectedFilePaths) {
+    try {
+      knowledgeFiles[filePath] = await fs.readFile(
+        path.join(cwd, filePath),
+        'utf8',
+      )
+    } catch (error) {
+      logger.debug?.(
+        { filePath, error: getErrorObject(error) },
+        'Failed to read project knowledge file',
+      )
+    }
+  }
+  return knowledgeFiles
+}
+
+export async function initialSessionState(
+  params: InitialSessionStateOptions,
+): Promise<SessionState> {
+  const {
+    cwd,
+    maxAgentSteps,
+    skillsDir,
+    skillsLoader,
+    includeHomeSkills = false,
+    symbolIndexCacheDir,
+  } = params
+  let {
+    agentDefinitions,
+    customToolDefinitions,
+    projectFiles,
+    knowledgeFiles,
+    userKnowledgeFiles: providedUserKnowledgeFiles,
+    fs,
+    spawn,
+    logger,
+  } = params
+  if (!agentDefinitions) {
+    agentDefinitions = []
+  }
+  if (!customToolDefinitions) {
+    customToolDefinitions = []
+  }
+  if (!fs) {
+    fs = (require('fs') as typeof fsType).promises
+  }
+  if (!spawn) {
+    const { spawn: nodeSpawn } = require('child_process')
+    spawn = nodeSpawn as CodebuffSpawn
+  }
+  if (!logger) {
+    logger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    }
+  }
+
+  // Start repository collection before project indexing so an authenticated,
+  // bounded visibility lookup is normally hidden behind work we already do.
+  const gitChangesPromise = cwd
+    ? getGitChanges({ cwd, spawn, logger })
+    : undefined
+
+  let discoveredProject:
+    | { fileTree: FileTreeNode[]; filePaths: string[] }
+    | undefined
+
+  // Auto-discover project files if not provided and cwd is available
+  if (projectFiles === undefined && cwd) {
+    discoveredProject = await discoverProjectPaths({ cwd, fs })
+  }
+  if (knowledgeFiles === undefined) {
+    if (projectFiles) {
+      knowledgeFiles = deriveKnowledgeFiles(projectFiles)
+    } else if (cwd && discoveredProject) {
+      knowledgeFiles = await loadKnowledgeFilesFromPaths({
+        cwd,
+        filePaths: discoveredProject.filePaths,
+        fs,
+        logger,
+      })
+    } else {
+      knowledgeFiles = {}
+    }
+  }
+
+  // An explicit list — even an empty one — is the host's answer, not a cue to
+  // go looking. A host that gates repository `.agents` content passes the
+  // directories that survived; `[]` means none did. Discovering the defaults
+  // here re-imported the very repository directory the gate had just skipped
+  // (AB827V0 #070: a cloned repo's `.agents/*.ts` ran on import), and the
+  // unhosted default is now the user's own `~/.agents` rather than the cwd.
+  let processedAgentTemplates: Record<string, any> = {}
+  if (params.agentDefinitions !== undefined) {
+    processedAgentTemplates = processAgentDefinitions(agentDefinitions)
+  } else {
+    processedAgentTemplates = await loadLocalAgents({
+      verbose: false,
+      agentDirs: params.agentDirs ?? [getUserAgentDir()],
+    })
+  }
+  const processedCustomToolDefinitions = processCustomToolDefinitions(
+    customToolDefinitions,
+  )
+
+  let fileTree: FileTreeNode[] = []
+  let fileTokenScores: Record<string, any> = {}
+  let tokenCallers: Record<string, any> = {}
+
+  if (params.projectIndex && projectFiles !== undefined) {
+    // Host supplied the index for these exact projectFiles — skip the
+    // tree-sitter parse entirely.
+    fileTree = params.projectIndex.fileTree
+    fileTokenScores = params.projectIndex.fileTokenScores
+    tokenCallers = params.projectIndex.tokenCallers
+  } else {
+    const projectIndex = cwd
+      ? getProjectIndexInput({
+          cwd,
+          fs,
+          logger,
+          projectFiles,
+          discoveredProject,
+          symbolIndexCacheDir,
+        })
+      : undefined
+    if (projectIndex && params.skipSymbolIndex) {
+      fileTree = projectIndex.fileTree
+    } else if (projectIndex) {
+      const result = await computeProjectIndex(projectIndex)
+      fileTree = result.fileTree
+      fileTokenScores = result.fileTokenScores
+      tokenCallers = result.tokenCallers
+    }
+  }
+
+  const projectFilePaths = getAllFilePaths(fileTree)
+  const fileCount = projectFilePaths.length
+  const testFileCount = projectFilePaths.filter(isTestFilePath).length
+  const fileCountIsLowerBound =
+    projectFiles === undefined &&
+    discoveredProject !== undefined &&
+    discoveredProject.filePaths.length >= DEFAULT_MAX_FILES
+
+  // Gather git changes if cwd is available
+  const gitChanges = cwd
+    ? {
+        ...(await gitChangesPromise!),
+        // The project tree has already been built for agent context and
+        // respects ignore rules, so counting it adds no filesystem traversal.
+        fileCount,
+        fileCountIsLowerBound,
+        testFileCount,
+      }
+    : {
+        gitAvailable: false,
+        changedFiles: [],
+        changedFileCount: 0,
+        changedFileScanTruncated: false,
+        repositoryVisibility: 'unknown' as const,
+        fileCount,
+        fileCountIsLowerBound,
+        testFileCount,
+      }
+
+  // Load user knowledge files from home directory and merge with any provided ones
+  const homeKnowledgeFiles = await loadUserKnowledgeFiles({ fs, logger })
+  const userKnowledgeFiles = {
+    ...homeKnowledgeFiles,
+    ...providedUserKnowledgeFiles,
+  }
+
+  // Load skills. An injected loader wins outright: it is the only correct
+  // source for a host whose repo is not on this machine (see `skillsLoader`).
+  // Skills are prompt content, never control flow, so a loader that throws
+  // must degrade to "no skills" rather than take the whole turn down with it.
+  let skills: SkillsMap
+  if (skillsLoader) {
+    try {
+      skills = await skillsLoader()
+    } catch (error) {
+      logger.error(
+        { error: getErrorObject(error) },
+        'Injected skills loader failed; continuing with no skills',
+      )
+      skills = {}
+    }
+  } else {
+    skills = await loadSkills({
+      cwd: cwd ?? process.cwd(),
+      skillsPath: skillsDir,
+      verbose: false,
+      includeHomeSkills,
+    })
+  }
+
+  const initialState = getInitialSessionState({
+    projectRoot: cwd ?? process.cwd(),
+    cwd: cwd ?? process.cwd(),
+    fileTree,
+    fileTokenScores,
+    tokenCallers,
+    knowledgeFiles,
+    userKnowledgeFiles,
+    agentTemplates: processedAgentTemplates,
+    customToolDefinitions: processedCustomToolDefinitions,
+    skills,
+    // Carried into the context so the `skill` TOOL's own disk lookup obeys the
+    // same decision as the loader above. They are two independent lookups and
+    // the tool's result wins, so one flag has to govern both or the opt-in is
+    // only half real.
+    includeHomeSkills,
+    gitChanges,
+    changesSinceLastChat: {},
+    shellConfigFiles: {},
+    systemInfo: getSystemInfo(),
+  })
+
+  if (maxAgentSteps) {
+    initialState.mainAgentState.stepsRemaining = maxAgentSteps
+  }
+
+  return initialState
+}
+
+export async function generateInitialRunState({
+  cwd,
+  skillsDir,
+  projectFiles,
+  knowledgeFiles,
+  userKnowledgeFiles,
+  agentDefinitions,
+  agentDirs,
+  customToolDefinitions,
+  maxAgentSteps,
+  fs,
+}: {
+  cwd: string
+  skillsDir?: string
+  projectFiles?: Record<string, string>
+  knowledgeFiles?: Record<string, string>
+  userKnowledgeFiles?: Record<string, string>
+  agentDefinitions?: AgentDefinition[]
+  agentDirs?: string[]
+  customToolDefinitions?: CustomToolDefinition[]
+  maxAgentSteps?: number
+  fs: CodebuffFileSystem
+}): Promise<RunState> {
+  return {
+    traceSessionId: crypto.randomUUID(),
+    sessionState: await initialSessionState({
+      cwd,
+      skillsDir,
+      projectFiles,
+      knowledgeFiles,
+      userKnowledgeFiles,
+      agentDefinitions,
+      agentDirs,
+      customToolDefinitions,
+      maxAgentSteps,
+      fs,
+    }),
+    output: {
+      type: 'error',
+      message: 'No output yet',
+    },
+  }
+}
+
+export function withAdditionalMessage({
+  runState,
+  message,
+}: {
+  runState: RunState
+  message: Message
+}): RunState {
+  const newRunState = cloneDeep(runState)
+
+  if (newRunState.sessionState) {
+    newRunState.sessionState.mainAgentState.messageHistory.push(message)
+  }
+
+  return newRunState
+}
+
+export function withMessageHistory({
+  runState,
+  messages,
+}: {
+  runState: RunState
+  messages: Message[]
+}): RunState {
+  // Deep copy
+  const newRunState = JSON.parse(JSON.stringify(runState)) as typeof runState
+
+  if (newRunState.sessionState) {
+    newRunState.sessionState.mainAgentState.messageHistory = messages
+  }
+
+  return newRunState
+}
+
+/**
+ * Applies overrides to an existing session state, allowing specific fields to be updated
+ * even when continuing from a previous run.
+ */
+export async function applyOverridesToSessionState(
+  cwd: string | undefined,
+  baseSessionState: SessionState,
+  overrides: {
+    projectFiles?: Record<string, string>
+    /** Precomputed index for exactly these `projectFiles` (see
+     *  ComputedProjectIndex). Ignored when `projectFiles` is absent. */
+    projectIndex?: ComputedProjectIndex
+    /** See InitialSessionStateOptions.skipSymbolIndex. */
+    skipSymbolIndex?: boolean
+    knowledgeFiles?: Record<string, string>
+    agentDefinitions?: AgentDefinition[]
+    customToolDefinitions?: CustomToolDefinition[]
+    maxAgentSteps?: number
+  },
+): Promise<SessionState> {
+  // Deep clone to avoid mutating the original session state
+  const sessionState = JSON.parse(
+    JSON.stringify(baseSessionState),
+  ) as SessionState
+
+  // Apply maxAgentSteps override
+  if (overrides.maxAgentSteps !== undefined) {
+    sessionState.mainAgentState.stepsRemaining = overrides.maxAgentSteps
+  }
+
+  // Apply projectFiles override (recomputes file tree and token scores)
+  if (overrides.projectFiles !== undefined) {
+    if (overrides.projectIndex) {
+      // Host supplied the index for these exact projectFiles — skip the
+      // tree-sitter parse entirely.
+      sessionState.fileContext.fileTree = overrides.projectIndex.fileTree
+      sessionState.fileContext.fileTokenScores =
+        overrides.projectIndex.fileTokenScores
+      sessionState.fileContext.tokenCallers =
+        overrides.projectIndex.tokenCallers
+    } else if (cwd) {
+      const projectIndex = getProjectIndexInput({
+        cwd,
+        projectFiles: overrides.projectFiles,
+      })
+      if (projectIndex && overrides.skipSymbolIndex) {
+        sessionState.fileContext.fileTree = projectIndex.fileTree
+        sessionState.fileContext.fileTokenScores = {}
+        sessionState.fileContext.tokenCallers = {}
+      } else if (projectIndex) {
+        const { fileTree, fileTokenScores, tokenCallers } =
+          await computeProjectIndex(projectIndex)
+        sessionState.fileContext.fileTree = fileTree
+        sessionState.fileContext.fileTokenScores = fileTokenScores
+        sessionState.fileContext.tokenCallers = tokenCallers
+      }
+    } else {
+      // If projectFiles are provided but no cwd, reset file context fields
+      sessionState.fileContext.fileTree = []
+      sessionState.fileContext.fileTokenScores = {}
+      sessionState.fileContext.tokenCallers = {}
+    }
+
+    // Auto-derive knowledgeFiles if not explicitly provided
+    if (overrides.knowledgeFiles === undefined) {
+      sessionState.fileContext.knowledgeFiles = deriveKnowledgeFiles(
+        overrides.projectFiles,
+      )
+    }
+  }
+
+  // Apply knowledgeFiles override
+  if (overrides.knowledgeFiles !== undefined) {
+    sessionState.fileContext.knowledgeFiles = overrides.knowledgeFiles
+  }
+
+  // Apply agentDefinitions override (merge by id, last-in wins)
+  if (overrides.agentDefinitions !== undefined) {
+    const processedAgentTemplates = processAgentDefinitions(
+      overrides.agentDefinitions,
+    )
+    sessionState.fileContext.agentTemplates = {
+      ...sessionState.fileContext.agentTemplates,
+      ...processedAgentTemplates,
+    }
+  }
+
+  // Apply customToolDefinitions override (replace by toolName)
+  if (overrides.customToolDefinitions !== undefined) {
+    const processedCustomToolDefinitions = processCustomToolDefinitions(
+      overrides.customToolDefinitions,
+    )
+    sessionState.fileContext.customToolDefinitions = {
+      ...sessionState.fileContext.customToolDefinitions,
+      ...processedCustomToolDefinitions,
+    }
+  }
+
+  return sessionState
+}
+
+/**
+ * Builds a hierarchical file tree from a flat list of file paths
+ */
+function buildFileTree(filePaths: string[]): FileTreeNode[] {
+  const tree: Record<string, FileTreeNode> = {}
+
+  // Build the tree structure
+  for (const filePath of filePaths) {
+    const parts = filePath.split('/')
+
+    for (let i = 0; i < parts.length; i++) {
+      const currentPath = parts.slice(0, i + 1).join('/')
+      const isFile = i === parts.length - 1
+
+      if (!tree[currentPath]) {
+        tree[currentPath] = {
+          name: parts[i],
+          type: isFile ? 'file' : 'directory',
+          filePath: currentPath,
+          children: isFile ? undefined : [],
+        }
+      }
+    }
+  }
+
+  // Organize into hierarchical structure
+  const rootNodes: FileTreeNode[] = []
+  const processed = new Set<string>()
+
+  for (const [path, node] of Object.entries(tree)) {
+    if (processed.has(path)) continue
+
+    const parentPath = path.substring(0, path.lastIndexOf('/'))
+    if (parentPath && tree[parentPath]) {
+      // This node has a parent, add it to parent's children
+      const parent = tree[parentPath]
+      if (
+        parent.children &&
+        !parent.children.some((child) => child.filePath === path)
+      ) {
+        parent.children.push(node)
+      }
+    } else {
+      // This is a root node
+      rootNodes.push(node)
+    }
+    processed.add(path)
+  }
+
+  // Sort function for nodes
+  function sortNodes(nodes: FileTreeNode[]): void {
+    nodes.sort((a, b) => {
+      // Directories first, then files
+      if (a.type !== b.type) {
+        return a.type === 'directory' ? -1 : 1
+      }
+      return a.name.localeCompare(b.name)
+    })
+
+    // Recursively sort children
+    for (const node of nodes) {
+      if (node.children) {
+        sortNodes(node.children)
+      }
+    }
+  }
+
+  sortNodes(rootNodes)
+  return rootNodes
+}
+```
+- File `sdk/src/symbol-index-cache.ts` (243 lines):
+```
+import { createHash, randomUUID } from 'crypto'
+import { promises as fs } from 'fs'
+import path from 'path'
+
+import { getConfigDir } from './credentials'
+
+import type { ParseCache, ParsedSource } from '@codebuff/code-map/parse'
+
+/** Projects whose parse caches are kept. The least recently used go first. */
+const MAX_CACHED_PROJECTS = 20
+/** Cap on the whole cache directory. A 6,242-file repository's cache is 3 MB. */
+const MAX_CACHE_DIR_BYTES = 200_000_000
+/** A file modified this recently could change again within one timestamp tick
+ *  at the same size, so its parse is not stored (git's "racy clean" case). */
+const RACY_WINDOW_MS = 2_000
+/** A temp file this old was left by a write that never finished. */
+const STALE_TEMP_MS = 60 * 60 * 1000
+/** The names this cache writes. Pruning never touches any other file, since
+ *  the directory is the caller's choice. */
+const CACHE_FILE_NAME = /^[0-9a-f]{32}\.json$/
+const TEMP_FILE_NAME = /^[0-9a-f]{32}\.json\.[0-9a-f-]{36}\.tmp$/
+
+/** One file's stored parse, behind the stat fingerprint it was read at. */
+type StoredEntry = [
+  fingerprint: string,
+  numLines: number,
+  bytes: number,
+  identifiers: string[],
+  calls: string[],
+]
+
+export type SymbolIndexCache = {
+  parseCache: ParseCache
+  hits: () => number
+  misses: () => number
+  /** Stores this build's parses if they differ from the loaded ones. Never
+   *  throws: a cache that cannot be written only costs the next build time. */
+  save: () => Promise<void>
+}
+
+export function defaultSymbolIndexCacheDir(): string {
+  return path.join(getConfigDir(), 'cache', 'symbol-index')
+}
+
+/**
+ * Opens the parse cache for one project root: one JSON file per root in `dir`,
+ * holding only the parses of the root's current files. A missing, corrupt or
+ * other-version file reads as empty, so the build re-parses everything.
+ * Returns undefined when the cache cannot be used at all.
+ */
+export async function openSymbolIndexCache(params: {
+  dir: string
+  projectRoot: string
+  getVersion: () => string
+}): Promise<SymbolIndexCache | undefined> {
+  const { dir } = params
+  const projectRoot = path.resolve(params.projectRoot)
+  let version: string
+  try {
+    version = params.getVersion()
+  } catch {
+    return undefined
+  }
+
+  const rootHash = createHash('sha256').update(projectRoot).digest('hex')
+  const file = path.join(dir, `${rootHash.slice(0, 32)}.json`)
+  const loaded = await loadEntries({ file, version, projectRoot })
+  const kept = new Map<string, StoredEntry>()
+  const storable = new Map<string, string>()
+  let stored = false
+  let hits = 0
+  let misses = 0
+
+  const statFile = (filePath: string) =>
+    fs.stat(path.join(projectRoot, filePath)).catch(() => undefined)
+  // Stat every stored file at once: awaited one by one, 6,242 stats take
+  // 70 ms; together, 6 ms. Each stat still precedes the file's read.
+  const statsByPath = new Map(
+    [...loaded.keys()].map((filePath) => [filePath, statFile(filePath)]),
+  )
+
+  const parseCache: ParseCache = {
+    async get(filePath) {
+      const stats = await (statsByPath.get(filePath) ?? statFile(filePath))
+      if (!stats) {
+        misses++
+        return undefined
+      }
+      const fingerprint = `${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`
+      if (Date.now() - stats.mtimeMs >= RACY_WINDOW_MS) {
+        storable.set(filePath, fingerprint)
+      }
+
+      const entry = loaded.get(filePath)
+      const parsed = decodeEntry(entry, fingerprint)
+      if (!parsed) {
+        misses++
+        return undefined
+      }
+      hits++
+      kept.set(filePath, entry as StoredEntry)
+      return parsed
+    },
+    set(filePath, parsed) {
+      const fingerprint = storable.get(filePath)
+      if (!fingerprint) return
+      kept.set(filePath, [
+        fingerprint,
+        parsed.numLines,
+        parsed.bytes,
+        parsed.identifiers,
+        parsed.calls,
+      ])
+      stored = true
+    },
+  }
+
+  return {
+    parseCache,
+    hits: () => hits,
+    misses: () => misses,
+    async save() {
+      try {
+        if (!stored && kept.size === loaded.size) {
+          // Unchanged: only mark it recently used, so pruning keeps it.
+          if (loaded.size > 0) await fs.utimes(file, new Date(), new Date())
+          return
+        }
+        await writeAtomically({
+          dir,
+          file,
+          text: JSON.stringify({
+            version,
+            projectRoot,
+            files: Object.fromEntries(kept),
+          }),
+        })
+        await pruneCacheDir({ dir, newest: file })
+      } catch {
+        // Best effort, see `save`.
+      }
+    },
+  }
+}
+
+async function loadEntries(params: {
+  file: string
+  version: string
+  projectRoot: string
+}): Promise<Map<string, unknown>> {
+  const { file, version, projectRoot } = params
+  try {
+    const data = JSON.parse(await fs.readFile(file, 'utf8'))
+    if (
+      data?.version === version &&
+      data.projectRoot === projectRoot &&
+      typeof data.files === 'object' &&
+      data.files !== null &&
+      !Array.isArray(data.files)
+    ) {
+      return new Map(Object.entries(data.files))
+    }
+  } catch {
+    // Missing or unreadable: rebuild.
+  }
+  return new Map()
+}
+
+/** The stored parse when `entry` is well formed and was read at `fingerprint`. */
+function decodeEntry(
+  entry: unknown,
+  fingerprint: string,
+): ParsedSource | undefined {
+  if (!Array.isArray(entry) || entry.length !== 5 || entry[0] !== fingerprint) {
+    return undefined
+  }
+  const [, numLines, bytes, identifiers, calls] = entry
+  if (
+    !Number.isInteger(numLines) ||
+    !Number.isInteger(bytes) ||
+    !isStringArray(identifiers) ||
+    !isStringArray(calls)
+  ) {
+    return undefined
+  }
+  return { numLines, bytes, identifiers, calls }
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+/** Concurrent writers each rename a complete file into place; the last wins. */
+async function writeAtomically(params: {
+  dir: string
+  file: string
+  text: string
+}): Promise<void> {
+  const { dir, file, text } = params
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  const temp = `${file}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temp, text, { mode: 0o600 })
+    await fs.rename(temp, file)
+  } finally {
+    await fs.rm(temp, { force: true })
+  }
+}
+
+async function pruneCacheDir(params: {
+  dir: string
+  newest: string
+}): Promise<void> {
+  const { dir, newest } = params
+  const now = Date.now()
+  const caches: { file: string; mtimeMs: number; size: number }[] = []
+  for (const name of await fs.readdir(dir)) {
+    const file = path.join(dir, name)
+    const stats = await fs.stat(file).catch(() => undefined)
+    if (!stats?.isFile()) continue
+    if (TEMP_FILE_NAME.test(name)) {
+      if (now - stats.mtimeMs > STALE_TEMP_MS) {
+        await fs.rm(file, { force: true })
+      }
+    } else if (CACHE_FILE_NAME.test(name)) {
+      caches.push({ file, mtimeMs: stats.mtimeMs, size: stats.size })
+    }
+  }
+
+  caches.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  let count = 0
+  let bytes = 0
+  for (const cache of caches) {
+    count++
+    bytes += cache.size
+    const overBudget =
+      count > MAX_CACHED_PROJECTS || bytes > MAX_CACHE_DIR_BYTES
+    if (overBudget && cache.file !== newest) {
+      await fs.rm(cache.file, { force: true })
+    }
+  }
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `sdk/src/__tests__/symbol-index-cache.test.ts` (9 matching lines):
+```
+import path from 'path'
+
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+
+import { initialSessionState } from '../run-state'
+
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+// The cache is a persisted file whose stale or wrong entry would silently
+// change what every later chat in the project sees, so each build here is
+// compared byte for byte with a build that has no cache.
+
+const HOUR_AGO = new Date(Date.now() - 60 * 60 * 1000)
+
+describe('symbol index cache', () => {
+  let projectRoot: string
+  let cacheDir: string
+  let builds: { cacheHits?: number; cacheMisses?: number }[]
+
+  const logger: Logger = {
+    debug: (data: unknown, message?: string) => {
+      if (message === 'Built the symbol index') builds.push(data as never)
+    },
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  }
+
+  /** Writes a file with an mtime old enough for its parse to be stored. */
+  const writeSource = (relativePath: string, text: string) => {
+    const file = path.join(projectRoot, relativePath)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+    fs.utimesSync(file, HOUR_AGO, HOUR_AGO)
+  }
+
+  /** The symbol index exactly as a chat's prompt would serialize it. */
+  const buildIndex = async (options: { cache: boolean }) => {
+    const state = await initialSessionState({
+      cwd: projectRoot,
+      agentDefinitions: [],
+      knowledgeFiles: {},
+      skillsLoader: async () => ({}),
+      symbolIndexCacheDir: cacheDir,
+      // A copy of the real fs counts as injected, so it never caches.
+      fs: options.cache ? fs.promises : { ...fs.promises },
+…
+}
+
+  const expectMatchesColdBuild = async () => {
+    const cached = await buildIndex({ cache: true })
+    const cold = await buildIndex({ cache: false })
+    expect(cached).toBe(cold)
+    return builds.at(-2)!
+  }
+
+  beforeEach(() => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'symbol-index-cache-'))
+    projectRoot = path.join(base, 'project')
+    cacheDir = path.join(base, 'cache')
+    builds = []
+    writeSource(
+      'src/math.ts',
+      'export function add(a: number, b: number) { return a + b }\n',
+    )
+    writeSource(
+      'src/report.ts',
+      "import { add } from './math'\nexport function total() { return add(1, 2) }\n",
+    )
+    writeSource('tools/plot.py', 'def plot(points):\n    return draw(points)\n')
+  })
+```
+- File `cli/src/native/ripgrep-extraction.test.ts` (7 matching lines):
+```
+import { extractRipgrep } from './ripgrep-extraction'
+
+describe('ripgrep extraction', () => {
+  let directory: string
+  let installDir: string
+  let cacheDir: string
+  const bytes = Buffer.from('#!/bin/sh\necho bundled-ripgrep\n')
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(tmpdir(), 'ripgrep-extraction-'))
+    installDir = path.join(directory, 'install')
+    cacheDir = path.join(directory, 'cache')
+    await fs.mkdir(installDir)
+  })
+
+  afterEach(async () => {
+    await fs.chmod(installDir, 0o755)
+    await fs.rm(directory, { recursive: true, force: true })
+  })
+
+  const extract = (content = bytes) =>
+    extractRipgrep({
+      outPath: path.join(installDir, 'rg'),
+      bytes: content,
+      getCacheDir: () => cacheDir,
+    })
+
+  test('prefers the installation directory without creating a cache', async () => {
+    const result = await extract()
+    expect(result).toBe(path.join(installDir, 'rg'))
+    expect(await fs.readFile(result)).toEqual(bytes)
+    expect(existsSync(cacheDir)).toBe(false)
+    if (process.platform !== 'win32') {
+      expect((await fs.stat(result)).mode & 0o777).toBe(0o755)
+    }
+    expect(await fs.readdir(installDir)).toEqual(['rg'])
+  })
+
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'runs the extracted binary when the real installation directory is read-only',
+    async () => {
+      await fs.chmod(installDir, 0o555)
+      const results = await Promise.all([extract(), extract(), extract()])
+      const result = results[0]
+      expect(new Set(results).size).toBe(1)
+      expect(result.startsWith(cacheDir + path.sep)).toBe(true)
+      expect(await fs.readdir(installDir)).toEqual([])
+      expect(await fs.readdir(path.dirname(result))).toEqual(['rg'])
+      const proc = Bun.spawn([result], { stdout: 'pipe' })
+      expect(await new Response(proc.stdout).text()).toBe('bundled-ripgrep\n')
+      expect(await proc.exited).toBe(0)
+      // A later launch reuses the cache; a changed bundled binary gets a new path.
+      const before = await fs.stat(result)
+      expect(await extract()).toBe(result)
+      expect((await fs.stat(result)).mtimeMs).toBe(before.mtimeMs)
+      const updated = Buffer.from('#!/bin/sh\necho updated-ripgrep\n')
+      const updatedPath = await extract(updated)
+      expect(updatedPath).not.toBe(result)
+```
+- File `cli/src/utils/__tests__/opentui-native-library.test.ts` (7 matching lines):
+```
+tempDir: () => workDir,
+    })
+    expect(source).toBe('bundled')
+    expect(installs).toBe(0)
+    expect(existsSync(path.join(workDir, 'cache'))).toBe(false)
+  })
+
+  test('falls back to a loadable copy in the config directory when the temp copy fails', async () => {
+    const libraryPath = await realLibraryPath()
+    if (!libraryPath) return // no native package for this platform here
+    const bytes = new Uint8Array(readFileSync(libraryPath))
+    const name = `libopentui-c48jzvfh${path.extname(libraryPath)}`
+    const cacheDir = path.join(workDir, 'config', 'native')
+    let chosenPath: string | undefined
+    const resolve = () => {
+      // Reproduces the field failure: Bun could not unpack into TMPDIR, so
+      // dlopen was handed the virtual /$bunfs path.
+      if (!chosenPath) throw new Error(EXTRACTION_FAILED)
+      dlopen(chosenPath, {
+        setLogCallback: { args: ['ptr'], returns: 'void' },
+      }).close()
+    }
+
+    const source = await ensureRenderLibrary({
+      resolve,
+      setPath: (p) => {
+        chosenPath = p
+      },
+      embeddedFiles: () => [embedded(name, bytes)],
+      cacheDir: () => cacheDir,
+      tempDir: () => workDir,
+    })
+
+    expect(source).toBe('cache')
+    expect(path.dirname(chosenPath!)).toBe(cacheDir)
+    expect(readFileSync(chosenPath!).equals(Buffer.from(bytes))).toBe(true)
+  })
+
+  test('reuses the installed copy and prunes copies from older versions', async () => {
+    const cacheDir = path.join(workDir, 'native')
+    const stale = path.join(cacheDir, 'opentui-0000000000000000.so')
+    const library = embedded('libopentui-abc123.so', fakeLibraryBytes())
+
+    mkdirSync(cacheDir, { recursive: true })
+    writeFileSync(stale, 'previous CLI version')
+    const first = await installRenderLibrary(library, cacheDir)
+    const before = statSync(first).mtimeMs
+    await Bun.sleep(5)
+    const second = await installRenderLibrary(library, cacheDir)
+
+    expect(second).toBe(first)
+    expect(statSync(second).mtimeMs).toBe(before)
+```
+- File `common/src/sites/next-prepare.ts` (3 matching lines):
+```
+delete deployConfig.durable_objects;delete deployConfig.migrations;
+  const deployConfigPath=join(out,'deploy.wrangler.json');
+  await writeFile(deployConfigPath,JSON.stringify(deployConfig,null,2));
+  await run(process.execPath,[wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir]);
+  const modules = [];
+  await walk(workerDir,async (path,name) => {
+    if (name.endsWith('.map') || name === 'README.md') return;
+    const type = ['.js','.mjs'].includes(extname(name)) ? 'esm' : extname(name) === '.wasm' ? 'wasm' : ['.txt','.json','.html'].includes(extname(name)) ? 'text' : null;
+    if (!type) throw safeError('Wrangler produced an unsupported Worker module. Inspect the local build log.');
+    modules.push({name,type,path:'worker/'+name});
+  });
+  if (!modules.some((module) => module.name === 'deploy-entry.js')) throw safeError('Wrangler did not produce the expected Worker entrypoint.');
+  const cacheDir = join(out,'cache');
+  await rm(cacheDir,{recursive:true,force:true});
+  await mkdir(cacheDir);
+  const cache = [];
+  await walk(join(project,'.open-next/cache'),async (path,name) => {
+    const parts=name.split('/'), isFetch=parts[0]==='__fetch';
+    if(isFetch) parts.shift();
+    const buildId=parts.shift();
+    if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
+    const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
+    const hash=createHash('sha256').update(route).digest('hex');
+    const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
+    const file=cache.length+'.json';
+    await copyFile(path,join(cacheDir,file));
+    cache.push({key,path:'cache/'+file});
+  });
+  const manifest={runtime:'opennext',...(realtime?{realtime:true}:{}),entrypoint:'deploy-entry.js',compatibilityDate:localConfig.compatibility_date,compatibilityFlags:hostedFlags,modules,assetsDirectory:'assets',cache,spa:false};
+  await writeFile(join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
+  stage = 'seeding the local preview cache';
+  await run(process.execPath,[adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+  await log.close(); log=undefined;
+  process.stdout.write('FREEBUFF_NEXT_RESULT:'+JSON.stringify({runtime:'opennext',manifestPath:slash(relative(root,join(out,'manifest.json'))),localWranglerConfigPath:slash(relative(root,join(project,'freebuff.wrangler.jsonc'))),...(realtime?{realtimeWranglerConfigPath:slash(relative(root,join(project,'freebuff-realtime/wrangler.jsonc')))}:{}),logPath,nextVersion,adapterVersion:input.adapterVersion})+'\n');
+} catch(error) {
+  // The message below sends people to this log, so the reason must be in it.
+  if(log) { try { await log.write('\nPreparation failed at '+stage+'\n'+(error?.stack||String(error))+'\n'); await log.close(); } catch {} }
+  const message=(error?.safe?error.message:'Next.js preparation failed while '+stage+'. Inspect '+logPath+' for the build error.').slice(0,4096);
+```
+- File `cli/src/native/ripgrep-extraction.ts` (2 matching lines):
+```
+return await extractTo(outPath, bytes)
+  } catch (error) {
+    // System-wide installs can be readable/executable without being writable.
+    // Other failures (e.g. disk full) must retain the original error handling.
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') {
+      throw error
+    }
+  }
+
+  // Key by the embedded binary's contents so upgrades never reuse stale bytes.
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  const cacheDir = path.join(getCacheDir(), digest)
+  const cachePath = path.join(cacheDir, path.basename(outPath))
+  try {
+    await fs.access(cachePath, constants.X_OK)
+    return cachePath
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  }
+  await fs.mkdir(cacheDir, { recursive: true })
+  return extractTo(cachePath, bytes)
+}
+```
+- File `packages/code-map/__tests__/parse.test.ts` (2 matching lines):
+```
+import {
+  createMockTreeSitterCaptures,
+  createMockTreeSitterParser,
+  createMockTreeSitterQuery,
+  createMockTree,
+} from '@codebuff/common/testing/mocks/tree-sitter'
+import { describe, it, expect } from 'bun:test'
+
+import packageJson from '../package.json'
+import {
+  parseTokens,
+  DEBUG_PARSING,
+  GRAMMAR_PACKAGES,
+  getFileTokenScores,
+  type TokenCallerMap,
+  type FileTokenData,
+} from '../src/parse'
+
+import type { LanguageConfig } from '../src/languages-common'
+
+describe('parse module', () => {
+  describe('parseTokens', () => {
+    it('should handle valid language config and file content', () => {
+      const mockCaptures = createMockTreeSitterCaptures([
+        { name: 'identifier', text: 'hello' },
+…
+expect(result.tokenScores).toBeDefined()
+      expect(result.tokenCallers).toBeDefined()
+    })
+  })
+
+  // Users' parse caches are keyed on these versions: a grammar upgrade they
+  // miss would keep serving parses from the old grammar.
+  it('keys the parse cache on the installed grammar packages', () => {
+    for (const name of ['web-tree-sitter', '@vscode/tree-sitter-wasm']) {
+      const version =
+        packageJson.dependencies[name as keyof typeof packageJson.dependencies]
+      expect(GRAMMAR_PACKAGES.split(' ')).toContain(`${name}@${version}`)
+    }
+  })
+})
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `packages/code-map/__tests__/parse.test.ts`: "keys the parse cache on the installed grammar packages"
+```
+import packageJson from '../package.json'
+  GRAMMAR_PACKAGES,
+  // Users' parse caches are keyed on these versions: a grammar upgrade they
+  // miss would keep serving parses from the old grammar.
+  it('keys the parse cache on the installed grammar packages', () => {
+    for (const name of ['web-tree-sitter', '@vscode/tree-sitter-wasm']) {
+      const version =
+        packageJson.dependencies[name as keyof typeof packageJson.dependencies]
+      expect(GRAMMAR_PACKAGES.split(' ')).toContain(`${name}@${version}`)
+    }
+  })
+```
+- File `sdk/src/__tests__/symbol-index-cache.test.ts`: "symbol index cache"; "a warm build reuses every parse and matches a cold build"; "after edits, a delete and an add, only those files are parsed again"; "a same-size edit with its old mtime restored is still parsed again"; "a corrupt cache file is ignored, then rewritten"; "an injected fs never writes the cache to this disk"; "a write keeps the 20 newest caches and never deletes a file it did not write"
+```
+import * as fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { initialSessionState } from '../run-state'
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+// The cache is a persisted file whose stale or wrong entry would silently
+// change what every later chat in the project sees, so each build here is
+// compared byte for byte with a build that has no cache.
+const HOUR_AGO = new Date(Date.now() - 60 * 60 * 1000)
+describe('symbol index cache', () => {
+  let projectRoot: string
+  let cacheDir: string
+  let builds: { cacheHits?: number; cacheMisses?: number }[]
+  const logger: Logger = {
+    debug: (data: unknown, message?: string) => {
+      if (message === 'Built the symbol index') builds.push(data as never)
+    },
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  }
+  /** Writes a file with an mtime old enough for its parse to be stored. */
+  const writeSource = (relativePath: string, text: string) => {
+    const file = path.join(projectRoot, relativePath)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+    fs.utimesSync(file, HOUR_AGO, HOUR_AGO)
+  }
+  /** The symbol index exactly as a chat's prompt would serialize it. */
+  const buildIndex = async (options: { cache: boolean }) => {
+    const state = await initialSessionState({
+      cwd: projectRoot,
+      agentDefinitions: [],
+      knowledgeFiles: {},
+      skillsLoader: async () => ({}),
+      symbolIndexCacheDir: cacheDir,
+      // A copy of the real fs counts as injected, so it never caches.
+      fs: options.cache ? fs.promises : { ...fs.promises },
+      logger,
+    })
+    const { fileTokenScores, tokenCallers } = state.fileContext
+    return JSON.stringify({ fileTokenScores, tokenCallers })
+  }
+  const expectMatchesColdBuild = async () => {
+    const cached = await buildIndex({ cache: true })
+    const cold = await buildIndex({ cache: false })
+ 
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/packages/code-map/src/languages.ts b/packages/code-map/src/languages.ts
+index 0250d0ca8..2d011b458 100644
+--- a/packages/code-map/src/languages.ts
++++ b/packages/code-map/src/languages.ts
+@@ -228,81 +228,83 @@ class UnifiedLanguageLoader implements RuntimeLanguageLoader {
+       lang = await Language.load(wasmPath)
+     } catch (err) {
+       // Fallback: try resolving from the original package (development)
+       const fallbackPath = tryResolveFromPackage(wasmFile)
+       if (fallbackPath) {
+         lang = await Language.load(fallbackPath)
+       } else {
+         throw err
+       }
+     }
+ 
+     return lang
+   }
+ }
+ 
+ /* ------------------------------------------------------------------ */
+ /* 9. Helper functions                                               */
+ /* ------------------------------------------------------------------ */
+ export function findLanguageConfigByExtension(
+   filePath: string,
+ ): LanguageConfig | undefined {
+   const ext = path.extname(filePath)
+   return languageTable.find((c) => c.extensions.includes(ext))
+ }
+ 
++/** When loaded with bun, the query is a path to the file, not its content. */
++export function loadQueryText(cfg: LanguageConfig): string {
++  return path.isAbsolute(cfg.queryPathOrContent)
++    ? fs.readFileSync(cfg.queryPathOrContent, 'utf8')
++    : cfg.queryPathOrContent
++}
++
+ /* ------------------------------------------------------------------ */
+ /* 10. Language configuration loader                                 */
+ /* ------------------------------------------------------------------ */
+ export async function createLanguageConfig(
+   filePath: string,
+   runtimeLoader: RuntimeLanguageLoader,
+ ): Promise<LanguageConfig | undefined> {
+   const cfg = findLanguageConfigByExtension(filePath)
+   if (!cfg) {
+     return undefined
+   }
+ 
+   if (!cfg.parser) {
+     try {
+       await runtimeLoader.initParser()
+ 
+       // Load the language using the runtime-specific loader
+       const lang = await runtimeLoader.loadLanguage(cfg.wasmFile)
+ 
+       // Create parser and query
+       const parser = new Parser()
+       parser.setLanguage(lang)
+ 
+-      // When loaded with bun, the queryText is a path to the file, not the content of the file.
+-      const queryContent = path.isAbsolute(cfg.queryPathOrContent)
+-        ? fs.readFileSync(cfg.queryPathOrContent, 'utf8')
+-        : cfg.queryPathOrContent
+-
+       cfg.language = lang
+       cfg.parser = parser
+-      cfg.query = new Query(lang, queryContent)
++      cfg.query = new Query(lang, loadQueryText(cfg))
+     } catch (err) {
+       // Let the runtime-specific implementation handle error logging
+       throw err
+     }
+   }
+ 
+   return cfg
+ }
+ 
+ /* ------------------------------------------------------------------ */
+ /* 11. Public API                                                    */
+ /* ------------------------------------------------------------------ */
+ const unifiedLoader = new UnifiedLanguageLoader()
+ 
+ export async function getLanguageConfig(
+   filePath: string,
+ ): Promise<LanguageConfig | undefined> {
+   try {
+     return await createLanguageConfig(filePath, unifiedLoader)
+   } catch (err) {
+     if (DEBUG_PARSING) {
+       console.error('[tree-sitter] Load error for', filePath, err)
+     }
+     return undefined
+   }
+diff --git a/packages/code-map/src/parse.ts b/packages/code-map/src/parse.ts
+index 8ddf3337a..fc0bc1c86 100644
+--- a/packages/code-map/src/parse.ts
++++ b/packages/code-map/src/parse.ts
+@@ -1,119 +1,186 @@
++import { createHash } from 'crypto'
+ import * as fs from 'fs'
+ import * as path from 'path'
+ 
+-import { getLanguageConfig } from './languages'
++import {
++  findLanguageConfigByExtension,
++  getLanguageConfig,
++  languageTable,
++  loadQueryText,
++} from './languages'
+ 
+ import type { LanguageConfig } from './languages'
+ import type { Parser, Query } from 'web-tree-sitter'
+ 
+ export const DEBUG_PARSING = false
+ const IGNORE_TOKENS = ['__init__', '__post_init__', '__call__', 'constructor']
+ const MAX_CALLERS = 25
+ const DEFAULT_MAX_PARSE_FILES = 10_000
+ const DEFAULT_MAX_PARSE_FILE_BYTES = 1_000_000
+ const DEFAULT_MAX_TOTAL_PARSE_BYTES = 500_000_000
+ 
+ const MAX_PARSE_FILES = getPositiveIntegerEnv(
+   'CODEBUFF_MAX_PARSE_FILES',
+   DEFAULT_MAX_PARSE_FILES,
+ )
+ const MAX_PARSE_FILE_BYTES = getPositiveIntegerEnv(
+   'CODEBUFF_MAX_PARSE_FILE_BYTES',
+   DEFAULT_MAX_PARSE_FILE_BYTES,
+ )
+ const MAX_TOTAL_PARSE_BYTES = getPositiveIntegerEnv(
+   'CODEBUFF_MAX_TOTAL_PARSE_BYTES',
+   DEFAULT_MAX_TOTAL_PARSE_BYTES,
+ )
+ 
+ type ParseTokensOptions = {
+   maxBytes?: number
+   remainingBytes?: number
+ }
+ 
+ type ParsedTokens = {
+   numLines: number
+   identifiers: string[]
+   calls: string[]
+ }
+ 
+-type ParsedTokensForScoring = ParsedTokens & {
++/** One file's parse. It depends only on the file's text and its grammar. */
++export type ParsedSource = ParsedTokens & {
++  /** The text's length as the parse byte limits count it. */
+   bytes: number
+-  skipped: boolean
++}
++
++/** `failed` (the read or parse threw) still counts as a parsed file with no
++ *  tokens; `skipped` (over a limit, or no text) does not count at all. */
++type ParsedTokensForScoring = ParsedSource & {
++  status: 'parsed' | 'failed' | 'skipped'
++}
++
++/** Parses kept from an earlier build, so a build re-parses only the files that
++ *  changed. `get` is asked before a file is read and answers only while the
++ *  file is unchanged since its parse was stored; `set` receives each
++ *  successful parse of a file this build read. */
++export interface ParseCache {
++  get(filePath: string): Promise<ParsedSource | undefined>
++  set(filePath: string, parsed: ParsedSource): void
++}
++
++/** Bump when the same text would parse to different tokens. */
++const PARSE_FORMAT = 1
++/** The grammar packages in package.json, which a test keeps in step. */
++export const GRAMMAR_PACKAGES =
++  'web-tree-sitter@0.25.10 @vscode/tree-sitter-wasm@0.1.4'
++
++let parseCacheVersion: string | undefined
++
++/** Names everything a stored parse depends on besides the file's text: the
++ *  parse format, the grammars and every language's query. A cache stored under
++ *  another version must be discarded. */
++export function getParseCacheVersion(): string {
++  if (parseCacheVersion) return parseCacheVersion
++  const hash = createHash('sha256').update(
++    `${PARSE_FORMAT}\n${GRAMMAR_PACKAGES}`,
++  )
++  for (const language of languageTable) {
++    hash.update(
++      `\n${language.extensions.join(',')}\n${language.wasmFile}\n${loadQueryText(language)}`,
++    )
++  }
++  parseCacheVersion = hash.digest('hex')
++  return parseCacheVersion
+ }
+ 
+ type SourceReader = (filePath: string) => string | null | Promise<string | null>
+ 
+ type FileCallData = {
+   calls: string[]
+   scores: Record<string, number>
+ }
+ 
+ export interface TokenCallerMap {
+   [filePath: string]: {
+     [token: string]: string[] // Array of files that call this token
+   }
+ }
+ 
+ export interface FileTokenData {
+   tokenScores: { [filePath: string]: { [token: string]: number } }
+   tokenCallers: TokenCallerMap
+ }
+ 
+ export async function getFileTokenScores(
+   projectRoot: string,
+   filePaths: string[],
+   readFile?: SourceReader,
++  cache?: ParseCache,
+ ): Promise<FileTokenData> {
+   const startTime = Date.now()
+   const tokenScores: Record<string, Record<string, number>> = {}
+   const externalCalls: Record<string, number> = {}
+   const fileCallsMap = new Map<string, string[]>()
+   let parsedFiles = 0
+   let totalParsedBytes = 0
+ 
+   for (const filePath of filePaths) {
+     if (
+       parsedFiles >= MAX_PARSE_FILES ||
+       totalParsedBytes >= MAX_TOTAL_PARSE_BYTES
+     ) {
+       break
+     }
+ 
+     const fullPath = path.join(projectRoot, filePath)
+-    const languageConfig = await getLanguageConfig(fullPath)
+-    if (!languageConfig) continue
+-
+-    const parsed = await parseTokensForScoring({
+-      filePath,
+-      fullPath,
+-      languageConfig,
+-      readFile,
+-      remainingBytes: MAX_TOTAL_PARSE_BYTES - totalParsedBytes,
+-    })
+-    if (parsed.skipped) continue
++    if (!findLanguageConfigByExtension(fullPath)) continue
++
++    const remainingBytes = MAX_TOTAL_PARSE_BYTES - totalParsedBytes
++    const cached = await cache?.get(filePath)
++    let parsed: ParsedTokensForScoring
++    if (cached) {
++      parsed = fitsParseLimits(
++        cached.bytes,
++        MAX_PARSE_FILE_BYTES,
++        remainingBytes,
++      )
++        ? { ...cached, status: 'parsed' }
++        : emptyParsedTokens('skipped')
++    } else {
++      const languageConfig = await getLanguageConfig(fullPath)
++      if (!languageConfig) continue
++
++      parsed = await parseTokensForScoring({
++        filePath,
++        fullPath,
++        languageConfig,
++        readFile,
++        remainingBytes,
++      })
++      if (parsed.status === 'parsed') {
++        const { numLines, identifiers, calls, bytes } = parsed
++        cache?.set(filePath, { numLines, identifiers, calls, bytes })
++      }
++    }
++    if (parsed.status === 'skipped') continue
+ 
+     parsedFiles++
+     totalParsedBytes += parsed.bytes
+ 
+     const { scores, calls } = scoreFileTokens(fullPath, parsed)
+     tokenScores[filePath] = scores
+     fileCallsMap.set(filePath, calls)
+ 
+     for (const call of calls) {
+       if (!scores[call]) {
+         externalCalls[call] = (externalCalls[call] ?? 0) + 1
+       }
+     }
+   }
+ 
+   const tokenCallers = buildTokenCallers(tokenScores, fileCallsMap)
+   boostScoresByExternalCalls(tokenScores, externalCalls)
+ 
+   if (DEBUG_PARSING) {
+     const endTime = Date.now()
+     console.log(`Parsed ${filePaths.length} files in ${endTime - startTime}ms`)
+ 
+     try {
+       fs.writeFileSync(
+         '../debug/debug-parse.json',
+@@ -153,136 +220,144 @@ async function parseTokensForScoring(params: {
+   languageConfig: LanguageConfig
+   readFile?: SourceReader
+   remainingBytes: number
+ }): Promise<ParsedTokensForScoring> {
+   const { filePath, fullPath, languageConfig, readFile, remainingBytes } =
+     params
+ 
+   if (!readFile) {
+     return parseTokensWithLimits(fullPath, languageConfig, undefined, {
+       maxBytes: MAX_PARSE_FILE_BYTES,
+       remainingBytes,
+     })
+   }
+ 
+   try {
+     const source = await readFile(filePath)
+     return parseTokensWithLimits(filePath, languageConfig, () => source, {
+       maxBytes: MAX_PARSE_FILE_BYTES,
+       remainingBytes,
+     })
+   } catch (e) {
+     if (DEBUG_PARSING) {
+       console.error(`Error reading source: ${e}`)
+       console.log(filePath)
+     }
+-    return emptyParsedTokens(false)
++    return emptyParsedTokens('failed')
+   }
+ }
+ 
+ function parseTokensWithLimits(
+   filePath: string,
+   languageConfig: LanguageConfig,
+   readFile: ((filePath: string) => string | null) | undefined,
+   options: ParseTokensOptions,
+ ): ParsedTokensForScoring {
+   const { parser, query } = languageConfig
+ 
+   try {
+     const maxBytes = options.maxBytes ?? MAX_PARSE_FILE_BYTES
+     const remainingBytes = options.remainingBytes ?? MAX_TOTAL_PARSE_BYTES
+     if (remainingBytes <= 0) {
+-      return emptyParsedTokens(true)
++      return emptyParsedTokens('skipped')
+     }
+ 
+     const source = loadSourceWithinLimits({
+       filePath,
+       readFile,
+       maxBytes,
+       remainingBytes,
+     })
+     if (!source) {
+-      return emptyParsedTokens(true)
++      return emptyParsedTokens('skipped')
+     }
+ 
+     if (!parser || !query) {
+       throw new Error('Parser or query not found')
+     }
+ 
+     const parseResults = parseFile(parser, query, source.code)
+     const identifiers = Array.from(new Set(parseResults.identifier))
+     const calls = Array.from(new Set(parseResults['call.identifier']))
+ 
+     if (DEBUG_PARSING) {
+       console.log(`\nParsing ${filePath}:`)
+       console.log('Identifiers:', identifiers)
+       console.log('Calls:', calls)
+     }
+ 
+     return {
+       numLines: countLines(source.code),
+       identifiers: identifiers ?? [],
+       calls: calls ?? [],
+       bytes: source.bytes,
+-      skipped: false,
++      status: 'parsed',
+     }
+   } catch (e) {
+     if (DEBUG_PARSING) {
+       console.error(`Error parsing query: ${e}`)
+       console.log(filePath)
+     }
+-    return emptyParsedTokens(false)
++    return emptyParsedTokens('failed')
+   }
+ }
+ 
+ function loadSourceWithinLimits(params: {
+   filePath: string
+   readFile?: (filePath: string) => string | null
+   maxBytes: number
+   remainingBytes: number
+ }): { code: string; bytes: number } | null {
+   const { filePath, readFile, maxBytes, remainingBytes } = params
+ 
+   if (!readFile) {
+     const bytes = fs.statSync(filePath).size
+-    if (bytes > maxBytes || bytes > remainingBytes) return null
++    if (!fitsParseLimits(bytes, maxBytes, remainingBytes)) return null
+ 
+     return {
+       code: fs.readFileSync(filePath, 'utf8'),
+       bytes,
+     }
+   }
+ 
+   const code = readFile(filePath)
+   if (code === null) return null
+ 
+   const bytes = Buffer.byteLength(code, 'utf8')
+-  if (bytes > maxBytes || bytes > remainingBytes) return null
++  if (!fitsParseLimits(bytes, maxBytes, remainingBytes)) return null
+ 
+   return { code, bytes }
+ }
+ 
++function fitsParseLimits(
++  bytes: number,
++  maxBytes: number,
++  remainingBytes: number,
++): boolean {
++  return bytes <= maxBytes && bytes <= remainingBytes
++}
++
+ function scoreFileTokens(fullPath: string, parsed: ParsedTokens): FileCallData {
+   const scores: Record<string, number> = {}
+   const dirs = path.dirname(fullPath).split(path.sep)
+   const depth = dirs.length
+   const tokenBaseScore =
+     0.8 ** depth * Math.sqrt(parsed.numLines / (parsed.identifiers.length + 1))
+ 
+   for (const identifier of parsed.identifiers) {
+     if (!IGNORE_TOKENS.includes(identifier)) {
+       scores[identifier] = tokenBaseScore
+     }
+   }
+ 
+   return { scores, calls: parsed.calls }
+ }
+ 
+ function buildTokenCallers(
+   tokenScores: Record<string, Record<string, number>>,
+   fileCallsMap: Map<string, string[]>,
+ ): TokenCallerMap {
+   const tokenDefinitionMap = new Map<string, string>()
+   const highestScores = new Map<string, number>()
+ 
+   for (const [filePath, scores] of Object.entries(tokenScores)) {
+     for (const [token, score] of Object.entries(scores)) {
+@@ -307,57 +382,59 @@ function buildTokenCallers(
+       if (
+         callerFiles.length < MAX_CALLERS &&
+         !callerFiles.includes(callingFile)
+       ) {
+         callerFiles.push(callingFile)
+       }
+     }
+   }
+ 
+   return tokenCallers
+ }
+ 
+ function boostScoresByExternalCalls(
+   tokenScores: Record<string, Record<string, number>>,
+   externalCalls: Record<string, number>,
+ ): void {
+   for (const scores of Object.values(tokenScores)) {
+     for (const token of Object.keys(scores)) {
+       const numCalls = externalCalls[token] ?? 0
+       scores[token] *= 1 + Math.log(1 + numCalls)
+       scores[token] = Math.round(scores[token] * 1000) / 1000
+     }
+   }
+ }
+ 
+-function emptyParsedTokens(skipped: boolean): ParsedTokensForScoring {
++function emptyParsedTokens(
++  status: 'failed' | 'skipped',
++): ParsedTokensForScoring {
+   return {
+     numLines: 0,
+     identifiers: [],
+     calls: [],
+     bytes: 0,
+-    skipped,
++    status,
+   }
+ }
+ 
+ function countLines(sourceCode: string): number {
+   return (sourceCode.match(/\n/g)?.length ?? 0) + 1
+ }
+ 
+ function getPositiveIntegerEnv(name: string, fallback: number): number {
+   const raw = process.env[name]
+   if (!raw) return fallback
+ 
+   const parsed = Number.parseInt(raw, 10)
+   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+ }
+ 
+ function parseFile(
+   parser: Parser,
+   query: Query,
+   sourceCode: string,
+ ): { [key: string]: string[] } {
+   const tree = parser.parse(sourceCode)
+   if (!tree) {
+     return {}
+   }
+   try {
+diff --git a/sdk/src/run-state.ts b/sdk/src/run-state.ts
+index 28c138e8f..976d74f75 100644
+--- a/sdk/src/run-state.ts
++++ b/sdk/src/run-state.ts
+@@ -1,45 +1,49 @@
+ import * as os from 'os'
+ import path from 'path'
+ 
+ import { getSystemInfo } from '@codebuff/common/util/system-info'
+ import {
+   KNOWLEDGE_FILE_NAMES_LOWERCASE,
+   isKnowledgeFile,
+ } from '@codebuff/common/constants/knowledge'
+ import {
+   DEFAULT_MAX_FILES,
+   getProjectFileTree,
+   getAllFilePaths,
+ } from '@codebuff/common/project-file-tree'
+ import { getInitialSessionState } from '@codebuff/common/types/session-state'
+ import { getErrorObject } from '@codebuff/common/util/error'
+ import { cloneDeep } from 'lodash'
+ import z from 'zod/v4'
+ 
+ import { getUserAgentDir, loadLocalAgents } from './agents/load-agents'
+ import { loadSkills } from './skills/load-skills'
++import {
++  defaultSymbolIndexCacheDir,
++  openSymbolIndexCache,
++} from './symbol-index-cache'
+ 
+ // Re-export for SDK consumers
+ export {
+   KNOWLEDGE_FILE_NAMES,
+   isKnowledgeFile,
+ } from '@codebuff/common/constants/knowledge'
+ 
+ import type { CustomToolDefinition } from './custom-tool'
+ import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
+ import type { Message } from '@codebuff/common/types/messages/codebuff-message'
+ import type {
+   AgentOutput,
+   SessionState,
+ } from '@codebuff/common/types/session-state'
+ import type { SkillsMap } from '@codebuff/common/types/skill'
+ import type { CodebuffSpawn } from '@codebuff/common/types/spawn'
+ import type {
+   CustomToolDefinitions,
+   FileTreeNode,
+ } from '@codebuff/common/util/file'
+ import type * as fsType from 'fs'
+ 
+ /**
+@@ -99,50 +103,56 @@ export type InitialSessionStateOptions = {
+    * their repo and correctly leave this unset.
+    *
+    * This is the per-run escape hatch; `includeHomeSkills` below is the blunt
+    * structural guard that keeps the home directory out of the default path
+    * even when a host forgets to set this.
+    *
+    * Called at most once, and only when a fresh session state is built. A
+    * rejection is contained: it yields no skills rather than failing the run.
+    */
+   skillsLoader?: () => Promise<SkillsMap>
+   /**
+    * Also load the user's `~/.claude/skills` and `~/.agents/skills`. Defaults to
+    * false, so an embedder gets project-only skills unless it states that this
+    * process belongs to that user. See `LoadSkillsOptions.includeHomeSkills`.
+    */
+   includeHomeSkills?: boolean
+   projectFiles?: Record<string, string>
+   /** Precomputed index for exactly these `projectFiles` (see
+    *  ComputedProjectIndex). Ignored when `projectFiles` is absent. */
+   projectIndex?: ComputedProjectIndex
+   /** Build the file tree but skip the tree-sitter parse (it reads every
+    *  project file before the first request), leaving `fileTokenScores` and
+    *  `tokenCallers` empty. Only the file-picker's tree prompt, `read_subtree`
+    *  and `read_files`' `referencedBy` read them. */
+   skipSymbolIndex?: boolean
++  /** Where the symbol index keeps each file's parse, so a new chat re-parses
++   *  only the files changed since the last one. Defaults to
++   *  `<config dir>/cache/symbol-index`. Used only for a project discovered from
++   *  `cwd` through this process's own `fs`: with an injected `fs` or with
++   *  `projectFiles`, nothing is written to this machine's disk. */
++  symbolIndexCacheDir?: string
+   knowledgeFiles?: Record<string, string>
+   /** User-provided knowledge files that will be merged with home directory files */
+   userKnowledgeFiles?: Record<string, string>
+   agentDefinitions?: AgentDefinition[]
+   /**
+    * Directories `loadLocalAgents` may import when the host did not supply
+    * `agentDefinitions`. A host that gates repository `.agents` content passes
+    * only what the user trusted; omitting it loads the user's own `~/.agents`
+    * and never the repository (AB827V0 #070).
+    */
+   agentDirs?: string[]
+   customToolDefinitions?: CustomToolDefinition[]
+   maxAgentSteps?: number
+   fs?: CodebuffFileSystem
+   spawn?: CodebuffSpawn
+   logger?: Logger
+ }
+ 
+ /**
+  * Processes agent definitions array and converts handleSteps functions to strings
+  */
+ function processAgentDefinitions(
+   agentDefinitions: AgentDefinition[],
+ ): Record<string, any> {
+   const processedAgentTemplates: Record<string, any> = {}
+@@ -181,50 +191,53 @@ function processCustomToolDefinitions(
+         io: 'input',
+       }) as Record<string, unknown>
+       delete jsonSchema['$schema']
+ 
+       return [
+         toolDefinition.toolName,
+         {
+           inputSchema: jsonSchema,
+           description: toolDefinition.description,
+           endsAgentStep: toolDefinition.endsAgentStep,
+           exampleInputs: toolDefinition.exampleInputs,
+         },
+       ]
+     }),
+   )
+ }
+ 
+ /**
+  * Computes project file indexes (file tree and token scores)
+  */
+ type ProjectIndexInput = {
+   cwd: string
+   fileTree: FileTreeNode[]
+   filePaths: string[]
+   readFile?: (filePath: string) => string | null | Promise<string | null>
++  /** Set only when `readFile` reads this machine's disk. */
++  cacheDir?: string
++  logger?: Logger
+ }
+ 
+ const MAX_DISCOVERED_PROJECT_READ_BYTES = 1_000_000
+ 
+ /** Per-stream cap on collected subprocess output. */
+ const MAX_SUBPROCESS_OUTPUT_CHARS = 10_000_000
+ /** A repository summary renders at most 25 changed paths. Stop pathological
+  *  path listings early instead of buffering a huge working tree at startup. */
+ const MAX_GIT_PATH_OUTPUT_CHARS = 500_000
+ const MAX_CHANGED_FILES = 25
+ const REPOSITORY_VISIBILITY_TIMEOUT_MS = 1_000
+ const SUBPROCESS_TRUNCATION_MARKER = '\n[output truncated]'
+ 
+ const KNOWN_BOT_PATTERN =
+   /(?:\[bot\]|(?:^|[\s._+/@-])(?:bot|dependabot|renovate|github-actions|codecov|coveralls|greenkeeper|mergify|semantic-release|release-please)(?:$|[\s._+/@-]))/i
+ const MERGED_PULL_REQUEST_PATTERNS = [
+   /^Merge pull request #(\d+)\b/i,
+   /\(#(\d+)\)\s*$/,
+   /\(pull request #(\d+)\)\s*$/i,
+ ]
+ const TEST_DIRECTORY_NAMES = new Set([
+   '__tests__',
+   '__specs__',
+   'test',
+   'tests',
+@@ -319,115 +332,154 @@ function getHistoryStats(output: string): {
+     if (commitDates.length === 0) return undefined
+     const index =
+       percentile === 0 ? 0 : Math.ceil(percentile * commitDates.length) - 1
+     return commitDates[Math.min(index, commitDates.length - 1)]
+   }
+   const p0 = percentileDate(0)
+   const p25 = percentileDate(0.25)
+   const p50 = percentileDate(0.5)
+   const p75 = percentileDate(0.75)
+   const p100 = percentileDate(1)
+ 
+   return {
+     humanContributorCount: contributors.size - botContributorCount,
+     botContributorCount,
+     mergedPullRequestCount: mergedPullRequests.size,
+     commitDatePercentiles:
+       p0 && p25 && p50 && p75 && p100 ? { p0, p25, p50, p75, p100 } : undefined,
+   }
+ }
+ 
+ async function computeProjectIndex(params: ProjectIndexInput): Promise<{
+   fileTree: FileTreeNode[]
+   fileTokenScores: Record<string, any>
+   tokenCallers: Record<string, any>
+ }> {
+-  const { cwd, fileTree, filePaths, readFile } = params
++  const { cwd, fileTree, filePaths, readFile, cacheDir, logger } = params
+   let fileTokenScores = {}
+   let tokenCallers = {}
+ 
+   if (filePaths.length > 0) {
+     try {
+-      const { getFileTokenScores } = await import('@codebuff/code-map/parse')
+-      const tokenData = await getFileTokenScores(cwd, filePaths, readFile)
++      const startedAt = Date.now()
++      const { getFileTokenScores, getParseCacheVersion } =
++        await import('@codebuff/code-map/parse')
++      const cache = cacheDir
++        ? await openSymbolIndexCache({
++            dir: cacheDir,
++            projectRoot: cwd,
++            getVersion: getParseCacheVersion,
++          })
++        : undefined
++      const tokenData = await getFileTokenScores(
++        cwd,
++        filePaths,
++        readFile,
++        cache?.parseCache,
++      )
+       fileTokenScores = tokenData.tokenScores
+       tokenCallers = tokenData.tokenCallers
++      await cache?.save()
++      logger?.debug?.(
++        {
++          files: filePaths.length,
++          cacheHits: cache?.hits(),
++          cacheMisses: cache?.misses(),
++          durationMs: Date.now() - startedAt,
++        },
++        'Built the symbol index',
++      )
+     } catch (error) {
+       // If token scoring fails, continue with empty scores
+       console.warn('Failed to generate parsed symbol scores:', error)
+     }
+   }
+ 
+   return { fileTree, fileTokenScores, tokenCallers }
+ }
+ 
+ /**
+  * Standalone version of the index build `run()` performs internally when
+  * given `projectFiles`. Hosts can call this once per distinct file set and
+  * feed the result to subsequent runs via the `projectIndex` option.
+  */
+ export async function computeProjectIndexFromFiles(params: {
+   cwd: string
+   projectFiles: Record<string, string>
+ }): Promise<ComputedProjectIndex> {
+   const input = getProjectIndexInput({
+     cwd: params.cwd,
+     projectFiles: params.projectFiles,
+   })
+   if (!input) {
+     return { fileTree: [], fileTokenScores: {}, tokenCallers: {} }
+   }
+   return computeProjectIndex(input)
+ }
+ 
+ function getProjectIndexInput(params: {
+   cwd: string
+   fs?: CodebuffFileSystem
+   logger?: Logger
+   projectFiles?: Record<string, string>
+   discoveredProject?: { fileTree: FileTreeNode[]; filePaths: string[] }
++  symbolIndexCacheDir?: string
+ }): ProjectIndexInput | undefined {
+-  const { cwd, fs, logger, projectFiles, discoveredProject } = params
++  const {
++    cwd,
++    fs,
++    logger,
++    projectFiles,
++    discoveredProject,
++    symbolIndexCacheDir,
++  } = params
+ 
+   if (projectFiles) {
+     const filePaths = Object.keys(projectFiles).sort()
+     return {
+       cwd,
+       fileTree: buildFileTree(filePaths),
+       filePaths,
+       readFile: (filePath: string) => projectFiles[filePath] || null,
+     }
+   }
+ 
+   if (discoveredProject) {
+     if (!fs || !logger) return undefined
+ 
++    // An injected fs may read another machine (a Cloud sandbox), whose files
++    // must not leave a trace on this one.
++    const readsThisDisk = fs === (require('fs') as typeof fsType).promises
+     return {
+       cwd,
+       fileTree: discoveredProject.fileTree,
+       filePaths: discoveredProject.filePaths.sort(),
+       readFile: createDiscoveredProjectReader({ cwd, fs, logger }),
++      cacheDir: readsThisDisk
++        ? (symbolIndexCacheDir ?? defaultSymbolIndexCacheDir())
++        : undefined,
++      logger,
+     }
+   }
+ 
+   return undefined
+ }
+ 
+ function createDiscoveredProjectReader(params: {
+   cwd: string
+   fs: CodebuffFileSystem
+   logger: Logger
+ }): (filePath: string) => Promise<string | null> {
+   const { cwd, fs, logger } = params
+ 
+   return async (filePath: string) => {
+     const fullPath = path.join(cwd, filePath)
+     try {
+       const stats = await fs.stat(fullPath)
+       if (getFileSize(stats) > MAX_DISCOVERED_PROJECT_READ_BYTES) {
+         return null
+       }
+       return await fs.readFile(fullPath, 'utf8')
+     } catch (error) {
+       logger.debug?.(
+         { filePath, error: getErrorObject(error) },
+         'Failed to read discovered project file for symbol scoring',
+@@ -843,50 +895,51 @@ async function loadKnowledgeFilesFromPaths(params: {
+   for (const filePath of selectedFilePaths) {
+     try {
+       knowledgeFiles[filePath] = await fs.readFile(
+         path.join(cwd, filePath),
+         'utf8',
+       )
+     } catch (error) {
+       logger.debug?.(
+         { filePath, error: getErrorObject(error) },
+         'Failed to read project knowledge file',
+       )
+     }
+   }
+   return knowledgeFiles
+ }
+ 
+ export async function initialSessionState(
+   params: InitialSessionStateOptions,
+ ): Promise<SessionState> {
+   const {
+     cwd,
+     maxAgentSteps,
+     skillsDir,
+     skillsLoader,
+     includeHomeSkills = false,
++    symbolIndexCacheDir,
+   } = params
+   let {
+     agentDefinitions,
+     customToolDefinitions,
+     projectFiles,
+     knowledgeFiles,
+     userKnowledgeFiles: providedUserKnowledgeFiles,
+     fs,
+     spawn,
+     logger,
+   } = params
+   if (!agentDefinitions) {
+     agentDefinitions = []
+   }
+   if (!customToolDefinitions) {
+     customToolDefinitions = []
+   }
+   if (!fs) {
+     fs = (require('fs') as typeof fsType).promises
+   }
+   if (!spawn) {
+     const { spawn: nodeSpawn } = require('child_process')
+     spawn = nodeSpawn as CodebuffSpawn
+   }
+   if (!logger) {
+@@ -942,50 +995,51 @@ export async function initialSessionState(
+       agentDirs: params.agentDirs ?? [getUserAgentDir()],
+     })
+   }
+   const processedCustomToolDefinitions = processCustomToolDefinitions(
+     customToolDefinitions,
+   )
+ 
+   let fileTree: FileTreeNode[] = []
+   let fileTokenScores: Record<string, any> = {}
+   let tokenCallers: Record<string, any> = {}
+ 
+   if (params.projectIndex && projectFiles !== undefined) {
+     // Host supplied the index for these exact projectFiles — skip the
+     // tree-sitter parse entirely.
+     fileTree = params.projectIndex.fileTree
+     fileTokenScores = params.projectIndex.fileTokenScores
+     tokenCallers = params.projectIndex.tokenCallers
+   } else {
+     const projectIndex = cwd
+       ? getProjectIndexInput({
+           cwd,
+           fs,
+           logger,
+           projectFiles,
+           discoveredProject,
++          symbolIndexCacheDir,
+         })
+       : undefined
+     if (projectIndex && params.skipSymbolIndex) {
+       fileTree = projectIndex.fileTree
+     } else if (projectIndex) {
+       const result = await computeProjectIndex(projectIndex)
+       fileTree = result.fileTree
+       fileTokenScores = result.fileTokenScores
+       tokenCallers = result.tokenCallers
+     }
+   }
+ 
+   const projectFilePaths = getAllFilePaths(fileTree)
+   const fileCount = projectFilePaths.length
+   const testFileCount = projectFilePaths.filter(isTestFilePath).length
+   const fileCountIsLowerBound =
+     projectFiles === undefined &&
+     discoveredProject !== undefined &&
+     discoveredProject.filePaths.length >= DEFAULT_MAX_FILES
+ 
+   // Gather git changes if cwd is available
+   const gitChanges = cwd
+     ? {
+         ...(await gitChangesPromise!),
+         // The project tree has already been built for agent context and
+diff --git a/sdk/src/symbol-index-cache.ts b/sdk/src/symbol-index-cache.ts
+new file mode 100644
+index 000000000..66dded930
+--- /dev/null
++++ b/sdk/src/symbol-index-cache.ts
+@@ -0,0 +1,242 @@
++import { createHash, randomUUID } from 'crypto'
++import { promises as fs } from 'fs'
++import path from 'path'
++
++import { getConfigDir } from './credentials'
++
++import type { ParseCache, ParsedSource } from '@codebuff/code-map/parse'
++
++/** Projects whose parse caches are kept. The least recently used go first. */
++const MAX_CACHED_PROJECTS = 20
++/** Cap on the whole cache directory. A 6,242-file repository's cache is 3 MB. */
++const MAX_CACHE_DIR_BYTES = 200_000_000
++/** A file modified this recently could change again within one timestamp tick
++ *  at the same size, so its parse is not stored (git's "racy clean" case). */
++const RACY_WINDOW_MS = 2_000
++/** A temp file this old was left by a write that never finished. */
++const STALE_TEMP_MS = 60 * 60 * 1000
++/** The names this cache writes. Pruning never touches any other file, since
++ *  the directory is the caller's choice. */
++const CACHE_FILE_NAME = /^[0-9a-f]{32}\.json$/
++const TEMP_FILE_NAME = /^[0-9a-f]{32}\.json\.[0-9a-f-]{36}\.tmp$/
++
++/** One file's stored parse, behind the stat fingerprint it was read at. */
++type StoredEntry = [
++  fingerprint: string,
++  numLines: number,
++  bytes: number,
++  identifiers: string[],
++  calls: string[],
++]
++
++export type SymbolIndexCache = {
++  parseCache: ParseCache
++  hits: () => number
++  misses: () => number
++  /** Stores this build's parses if they differ from the loaded ones. Never
++   *  throws: a cache that cannot be written only costs the next build time. */
++  save: () => Promise<void>
++}
++
++export function defaultSymbolIndexCacheDir(): string {
++  return path.join(getConfigDir(), 'cache', 'symbol-index')
++}
++
++/**
++ * Opens the parse cache for one project root: one JSON file per root in `dir`,
++ * holding only the parses of the root's current files. A missing, corrupt or
++ * other-version file reads as empty, so the build re-parses everything.
++ * Returns undefined when the cache cannot be used at all.
++ */
++export async function openSymbolIndexCache(params: {
++  dir: string
++  projectRoot: string
++  getVersion: () => string
++}): Promise<SymbolIndexCache | undefined> {
++  const { dir } = params
++  const projectRoot = path.resolve(params.projectRoot)
++  let version: string
++  try {
++    version = params.getVersion()
++  } catch {
++    return undefined
++  }
++
++  const rootHash = createHash('sha256').update(projectRoot).digest('hex')
++  const file = path.join(dir, `${rootHash.slice(0, 32)}.json`)
++  const loaded = await loadEntries({ file, version, projectRoot })
++  const kept = new Map<string, StoredEntry>()
++  const storable = new Map<string, string>()
++  let stored = false
++  let hits = 0
++  let misses = 0
++
++  const statFile = (filePath: string) =>
++    fs.stat(path.join(projectRoot, filePath)).catch(() => undefined)
++  // Stat every stored file at once: awaited one by one, 6,242 stats take
++  // 70 ms; together, 6 ms. Each stat still precedes the file's read.
++  const statsByPath = new Map(
++    [...loaded.keys()].map((filePath) => [filePath, statFile(filePath)]),
++  )
++
++  const parseCache: ParseCache = {
++    async get(filePath) {
++      const stats = await (statsByPath.get(filePath) ?? statFile(filePath))
++      if (!stats) {
++        misses++
++        return undefined
++      }
++      const fingerprint = `${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`
++      if (Date.now() - stats.mtimeMs >= RACY_WINDOW_MS) {
++        storable.set(filePath, fingerprint)
++      }
++
++      const entry = loaded.get(filePath)
++      const parsed = decodeEntry(entry, fingerprint)
++      if (!parsed) {
++        misses++
++        return undefined
++      }
++      hits++
++      kept.set(filePath, entry as StoredEntry)
++      return parsed
++    },
++    set(filePath, parsed) {
++      const fingerprint = storable.get(filePath)
++      if (!fingerprint) return
++      kept.set(filePath, [
++        fingerprint,
++        parsed.numLines,
++        parsed.bytes,
++        parsed.identifiers,
++        parsed.calls,
++      ])
++      stored = true
++    },
++  }
++
++  return {
++    parseCache,
++    hits: () => hits,
++    misses: () => misses,
++    async save() {
++      try {
++        if (!stored && kept.size === loaded.size) {
++          // Unchanged: only mark it recently used, so pruning keeps it.
++          if (loaded.size > 0) await fs.utimes(file, new Date(), new Date())
++          return
++        }
++        await writeAtomically({
++          dir,
++          file,
++          text: JSON.stringify({
++            version,
++            projectRoot,
++            files: Object.fromEntries(kept),
++          }),
++        })
++        await pruneCacheDir({ dir, newest: file })
++      } catch {
++        // Best effort, see `save`.
++      }
++    },
++  }
++}
++
++async function loadEntries(params: {
++  file: string
++  version: string
++  projectRoot: string
++}): Promise<Map<string, unknown>> {
++  const { file, version, projectRoot } = params
++  try {
++    const data = JSON.parse(await fs.readFile(file, 'utf8'))
++    if (
++      data?.version === version &&
++      data.projectRoot === projectRoot &&
++      typeof data.files === 'object' &&
++      data.files !== null &&
++      !Array.isArray(data.files)
++    ) {
++      return new Map(Object.entries(data.files))
++    }
++  } catch {
++    // Missing or unreadable: rebuild.
++  }
++  return new Map()
++}
++
++/** The stored parse when `entry` is well formed and was read at `fingerprint`. */
++function decodeEntry(
++  entry: unknown,
++  fingerprint: string,
++): ParsedSource | undefined {
++  if (!Array.isArray(entry) || entry.length !== 5 || entry[0] !== fingerprint) {
++    return undefined
++  }
++  const [, numLines, bytes, identifiers, calls] = entry
++  if (
++    !Number.isInteger(numLines) ||
++    !Number.isInteger(bytes) ||
++    !isStringArray(identifiers) ||
++    !isStringArray(calls)
++  ) {
++    return undefined
++  }
++  return { numLines, bytes, identifiers, calls }
++}
++
++function isStringArray(value: unknown): value is string[] {
++  return Array.isArray(value) && value.every((item) => typeof item === 'string')
++}
++
++/** Concurrent writers each rename a complete file into place; the last wins. */
++async function writeAtomically(params: {
++  dir: string
++  file: string
++  text: string
++}): Promise<void> {
++  const { dir, file, text } = params
++  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
++  const temp = `${file}.${randomUUID()}.tmp`
++  try {
++    await fs.writeFile(temp, text, { mode: 0o600 })
++    await fs.rename(temp, file)
++  } finally {
++    await fs.rm(temp, { force: true })
++  }
++}
++
++async function pruneCacheDir(params: {
++  dir: string
++  newest: string
++}): Promise<void> {
++  const { dir, newest } = params
++  const now = Date.now()
++  const caches: { file: string; mtimeMs: number; size: number }[] = []
++  for (const name of await fs.readdir(dir)) {
++    const file = path.join(dir, name)
++    const stats = await fs.stat(file).catch(() => undefined)
++    if (!stats?.isFile()) continue
++    if (TEMP_FILE_NAME.test(name)) {
++      if (now - stats.mtimeMs > STALE_TEMP_MS) {
++        await fs.rm(file, { force: true })
++      }
++    } else if (CACHE_FILE_NAME.test(name)) {
++      caches.push({ file, mtimeMs: stats.mtimeMs, size: stats.size })
++    }
++  }
++
++  caches.sort((a, b) => b.mtimeMs - a.mtimeMs)
++  let count = 0
++  let bytes = 0
++  for (const cache of caches) {
++    count++
++    bytes += cache.size
++    const overBudget =
++      count > MAX_CACHED_PROJECTS || bytes > MAX_CACHE_DIR_BYTES
++    if (overBudget && cache.file !== newest) {
++      await fs.rm(cache.file, { force: true })
++    }
++  }
++}
+
+```
