@@ -1,0 +1,256 @@
+diff --git a/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts b/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
+index 825a3c96e..636572029 100644
+--- a/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
++++ b/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
+@@ -1,32 +1,34 @@
+ import { describe, expect, it } from 'bun:test'
+ 
+ import {
+   createStreamParserState,
+   parseStreamChunk,
+ } from '../stream-xml-parser'
+ 
++import type { ParsedToolCall } from '../stream-xml-parser'
++
+ describe('stream-xml-parser', () => {
+   describe('parseStreamChunk', () => {
+     it('should pass through plain text without tool calls', () => {
+       const state = createStreamParserState()
+       const result = parseStreamChunk('Hello, world!', state)
+ 
+       expect(result.filteredText).toBe('Hello, world!')
+       expect(result.toolCalls).toEqual([])
+     })
+ 
+     it('should extract a complete tool call in a single chunk', () => {
+       const state = createStreamParserState()
+       const chunk = `<codebuff_tool_call>
+ {"cb_tool_name": "test_tool", "path": "foo.ts"}
+ </codebuff_tool_call>`
+ 
+       const result = parseStreamChunk(chunk, state)
+ 
+       expect(result.filteredText).toBe('')
+       expect(result.toolCalls).toHaveLength(1)
+       expect(result.toolCalls[0].toolName).toBe('test_tool')
+       expect(result.toolCalls[0].input).toEqual({ path: 'foo.ts' })
+     })
+ 
+     it('should extract tool call and preserve text before and after', () => {
+@@ -196,27 +198,87 @@ Thinking about the task...
+       expect(allToolCalls[0].toolName).toBe('test')
+     })
+ 
+     it('should handle tiny chunks (1-2 chars at a time)', () => {
+       const state = createStreamParserState()
+       const allChunks: string[] = []
+       const allToolCalls: any[] = []
+ 
+       const fullText = `Hi<codebuff_tool_call>
+ {"cb_tool_name": "x"}
+ </codebuff_tool_call>Bye`
+ 
+       // Stream 2 chars at a time
+       for (let i = 0; i < fullText.length; i += 2) {
+         const chunk = fullText.slice(i, i + 2)
+         const result = parseStreamChunk(chunk, state)
+         allChunks.push(result.filteredText)
+         allToolCalls.push(...result.toolCalls)
+       }
+ 
+       const combinedText = allChunks.join('')
+       expect(combinedText).toBe('HiBye')
+       expect(allToolCalls).toHaveLength(1)
+       expect(allToolCalls[0].toolName).toBe('x')
+     })
++
++    it('emits the tool call on the chunk that completes the end tag, wherever the stream splits', () => {
++      const fullText =
++        'Before <codebuff_tool_call>{"cb_tool_name": "x", "n": 1}</codebuff_tool_call> after'
++      const endOfCall = fullText.indexOf(' after')
++
++      for (let split = 0; split <= fullText.length; split++) {
++        const state = createStreamParserState()
++        const first = parseStreamChunk(fullText.slice(0, split), state)
++        const second = parseStreamChunk(fullText.slice(split), state)
++
++        expect(first.filteredText + second.filteredText).toBe('Before  after')
++        const calls = split < endOfCall ? second.toolCalls : first.toolCalls
++        expect(calls).toEqual([{ toolName: 'x', input: { n: 1 } }])
++        expect([...first.toolCalls, ...second.toolCalls]).toHaveLength(1)
++      }
++    })
++
++    it('extracts consecutive tool calls streamed across chunk boundaries', () => {
++      const fullText =
++        '<codebuff_tool_call>{"cb_tool_name": "a"}</codebuff_tool_call>mid<codebuff_tool_call>{"cb_tool_name": "b"}</codebuff_tool_call>end'
++
++      for (let size = 1; size <= 24; size++) {
++        const { text, toolCalls } = streamInChunks(fullText, size)
++        expect(text).toBe('midend')
++        expect(toolCalls.map((call) => call.toolName)).toEqual(['a', 'b'])
++      }
++    })
++
++    it('keeps start tags and partial end tags that appear inside a tool call body', () => {
++      const body = 'see <codebuff_tool_call> and </codebuff_tool_cal and </'
++      const fullText = `<codebuff_tool_call>${JSON.stringify({ cb_tool_name: 'x', body })}</codebuff_tool_call>`
++
++      for (let size = 1; size <= 24; size++) {
++        expect(streamInChunks(fullText, size).toolCalls).toEqual([
++          { toolName: 'x', input: { body } },
++        ])
++      }
++    })
++
++    it('keeps a 100 KB tool call body intact when streamed in 4-character chunks', () => {
++      const content = 'const x = "<y>"\n'.repeat(6_400)
++      const fullText = `<codebuff_tool_call>${JSON.stringify({ cb_tool_name: 'write_file', content })}</codebuff_tool_call>`
++
++      expect(streamInChunks(fullText, 4).toolCalls).toEqual([
++        { toolName: 'write_file', input: { content } },
++      ])
++    })
+   })
+-})
+\ No newline at end of file
++})
++
++function streamInChunks(fullText: string, size: number) {
++  const state = createStreamParserState()
++  let text = ''
++  const toolCalls: ParsedToolCall[] = []
++  for (let i = 0; i < fullText.length; i += size) {
++    const result = parseStreamChunk(fullText.slice(i, i + size), state)
++    text += result.filteredText
++    toolCalls.push(...result.toolCalls)
++  }
++  return { text, toolCalls }
++}
+\ No newline at end of file
+diff --git a/packages/agent-runtime/src/util/stream-xml-parser.ts b/packages/agent-runtime/src/util/stream-xml-parser.ts
+index ce805a30b..f3095d2ad 100644
+--- a/packages/agent-runtime/src/util/stream-xml-parser.ts
++++ b/packages/agent-runtime/src/util/stream-xml-parser.ts
+@@ -1,110 +1,116 @@
+ /**
+  * Stateful stream XML parser that extracts tool calls from <codebuff_tool_call> XML
+  * and filters them out of the text stream.
+  *
+  * Handles partial tags at chunk boundaries using a stateful approach.
+  */
+ 
+ import {
+   toolNameParam,
+   toolXmlName,
+ } from '@codebuff/common/tools/constants'
+ 
+ // Use flexible tag matching without requiring specific newlines
+ const startToolTag = `<${toolXmlName}>`
+ const endToolTag = `</${toolXmlName}>`
+ 
+ export type ParsedToolCall = {
+   toolName: string
+   input: Record<string, unknown>
+ }
+ 
+ export type StreamParserState = {
+-  /** Buffer for holding partial content when inside a tool call tag or at boundaries */
++  /** Text held back at a chunk boundary because it may begin the next tag */
+   buffer: string
+   /** Whether we're currently inside a tool call tag */
+   insideToolCall: boolean
++  /** Body of the open tool call, joined once its end tag arrives */
++  toolCallBody: string[]
+ }
+ 
+ export type ParseResult = {
+   /** Filtered text with tool call XML removed */
+   filteredText: string
+   /** Tool calls extracted from this chunk */
+   toolCalls: ParsedToolCall[]
+ }
+ 
+ /**
+  * Creates initial parser state
+  */
+ export function createStreamParserState(): StreamParserState {
+   return {
+     buffer: '',
+     insideToolCall: false,
++    toolCallBody: [],
+   }
+ }
+ 
+ /**
+  * Parses a stream chunk, extracting tool calls and filtering out the XML.
+  *
+  * @param chunk - The incoming text chunk
+  * @param state - Mutable parser state (updated in place)
+  * @returns Filtered text and any extracted tool calls
+  */
+ export function parseStreamChunk(
+   chunk: string,
+   state: StreamParserState,
+ ): ParseResult {
+   if (!chunk) {
+     return { filteredText: '', toolCalls: [] }
+   }
+ 
+   // Combine buffer with new chunk
+   let text = state.buffer + chunk
+   state.buffer = ''
+ 
+   let filteredText = ''
+   const toolCalls: ParsedToolCall[] = []
+ 
+   while (text.length > 0) {
+     if (state.insideToolCall) {
+       // We're inside a tool call, look for the end tag
+       const endIndex = text.indexOf(endToolTag)
+ 
+       if (endIndex !== -1) {
+         // Found end tag - extract the content and parse it
+-        const toolCallContent = text.slice(0, endIndex)
+-        const parsedToolCall = parseToolCallContent(toolCallContent)
++        state.toolCallBody.push(text.slice(0, endIndex))
++        const parsedToolCall = parseToolCallContent(state.toolCallBody.join(''))
+         if (parsedToolCall) {
+           toolCalls.push(parsedToolCall)
+         }
+ 
++        state.toolCallBody = []
+         text = text.slice(endIndex + endToolTag.length)
+         state.insideToolCall = false
+       } else {
+-        // No end tag yet - buffer all content until we find the end tag
+-        state.buffer = text
++        // No end tag yet - keep the body, buffer a possible partial end tag
++        const partialEnd = findPartialTagMatch(text, endToolTag)
++        state.toolCallBody.push(text.slice(0, text.length - partialEnd))
++        state.buffer = text.slice(text.length - partialEnd)
+         text = ''
+       }
+     } else {
+       // We're outside a tool call, look for start tag
+       const startIndex = text.indexOf(startToolTag)
+ 
+       if (startIndex !== -1) {
+         // Found start tag - emit text before it, then enter tool call
+         filteredText += text.slice(0, startIndex)
+         text = text.slice(startIndex + startToolTag.length)
+         state.insideToolCall = true
+       } else {
+         // No start tag - check if we might have a partial start tag
+         const partialStart = findPartialTagMatch(text, startToolTag)
+         if (partialStart > 0) {
+           // Emit everything except the partial tag, buffer the partial
+           filteredText += text.slice(0, -partialStart)
+           state.buffer = text.slice(-partialStart)
+           text = ''
+         } else {
+           // No partial match, emit all
+           filteredText += text
+           text = ''
+         }
+       }
