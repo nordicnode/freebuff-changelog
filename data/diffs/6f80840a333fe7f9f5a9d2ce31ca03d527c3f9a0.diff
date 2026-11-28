@@ -1,0 +1,4586 @@
+diff --git a/cli/scripts/bench-streaming-markdown.tsx b/cli/scripts/bench-streaming-markdown.tsx
+new file mode 100644
+index 000000000..21d286325
+--- /dev/null
++++ b/cli/scripts/bench-streaming-markdown.tsx
+@@ -0,0 +1,108 @@
++/**
++ * Streams a ~200 KB reply that holds a `<script` tag through the incremental
++ * markdown renderer at 100 ms flushes and reports each flush's render work.
++ *
++ *   cd cli && bun --preload ../sdk/test/setup-env.ts \
++ *     scripts/bench-streaming-markdown.tsx [targetKB] [bytesPerFlush] [scriptAtKB]
++ *
++ * scriptAtKB (default 0) is where the `<script` arrives; text before it is
++ * committed and never parsed again.
++ *
++ * The clock is virtual: each flush lands 100 ms after the previous one
++ * finished, so render time never eats into the stream's own cadence.
++ */
++import {
++  createStreamingMarkdownCache,
++  renderMarkdown,
++  renderStreamingMarkdownIncremental,
++} from '../src/utils/markdown-renderer'
++
++const targetBytes = Number(process.argv[2] ?? 200) * 1024
++const bytesPerFlush = Number(process.argv[3] ?? 400)
++const FLUSH_MS = 100
++const scriptAt = Number(process.argv[4] ?? 0) * 1024
++const options = { codeBlockWidth: 80 }
++const SCRIPT = '```html\n<script src="/app.js"></script>\n```\n\n'
++
++const section = (i: number) =>
++  [
++    `## Step ${i}`,
++    '',
++    `Update **handler ${i}** so it reads \`config.items\` and returns early. See [the docs](https://example.com/${i}).`,
++    '',
++    '- check the input',
++    '- call `validate()` first',
++    '  - then log the result',
++    '',
++    '```ts',
++    `export function handler${i}(input: Input) {`,
++    '  if (!input.ok) return null',
++    `  return transform(input, ${i})`,
++    '}',
++    '```',
++    '',
++    '| field | type |',
++    '|---|---|',
++    `| id${i} | string |`,
++    '',
++    '',
++  ].join('\n')
++
++let doc = '# Page update\n\n'
++let scriptAdded = false
++for (let i = 0; doc.length < targetBytes; i++) {
++  if (!scriptAdded && doc.length >= scriptAt) {
++    doc += 'Here is the page with its loader:\n\n' + SCRIPT
++    scriptAdded = true
++  }
++  doc += section(i)
++}
++
++let virtualNow = 0
++let workStart = 0
++const clock = () => virtualNow + (performance.now() - workStart)
++
++const cache = createStreamingMarkdownCache()
++const flushes: number[] = []
++for (let end = bytesPerFlush; end < doc.length + bytesPerFlush; end += bytesPerFlush) {
++  const content = doc.slice(0, Math.min(end, doc.length))
++  workStart = performance.now()
++  renderStreamingMarkdownIncremental(content, options, cache, clock)
++  const ms = performance.now() - workStart
++  flushes.push(ms)
++  virtualNow += ms + FLUSH_MS
++}
++
++const fullStart = performance.now()
++renderMarkdown(doc, options)
++const fullMs = performance.now() - fullStart
++
++const sorted = [...flushes].sort((a, b) => a - b)
++const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]
++const total = flushes.reduce((a, b) => a + b, 0)
++const lastQuarter = flushes.slice(Math.floor(flushes.length * 0.75))
++const fmt = (n: number) => n.toFixed(1)
++console.log(
++  JSON.stringify(
++    {
++      replyKB: Math.round(doc.length / 1024),
++      scriptAtKB: Math.round(doc.indexOf('<script') / 1024),
++      flushes: flushes.length,
++      bytesPerFlush,
++      fullParseOfFinalReplyMs: fmt(fullMs),
++      flushMs: {
++        mean: fmt(total / flushes.length),
++        p50: fmt(pct(0.5)),
++        p95: fmt(pct(0.95)),
++        max: fmt(sorted[sorted.length - 1]),
++        meanLastQuarter: fmt(
++          lastQuarter.reduce((a, b) => a + b, 0) / lastQuarter.length,
++        ),
++      },
++      flushesOver100ms: flushes.filter((ms) => ms > FLUSH_MS).length,
++      renderShareOfWallTime: fmt((100 * total) / (total + FLUSH_MS * flushes.length)) + '%',
++    },
++    null,
++    2,
++  ),
++)
+diff --git a/cli/src/components/blocks/agent-branch-wrapper.tsx b/cli/src/components/blocks/agent-branch-wrapper.tsx
+index bd1029964..7009067fe 100644
+--- a/cli/src/components/blocks/agent-branch-wrapper.tsx
++++ b/cli/src/components/blocks/agent-branch-wrapper.tsx
+@@ -1,41 +1,42 @@
+ import { TextAttributes } from '@opentui/core'
+ import React, {
+   memo,
+   useCallback,
+   useMemo,
+   useRef,
+   type ReactNode,
+ } from 'react'
+ 
+ import { AgentBlockGrid } from './agent-block-grid'
+ import { AgentBranchItem } from './agent-branch-item'
+ import { trimNewlines, sanitizePreview } from './block-helpers'
+ import { ContentWithMarkdown } from './content-with-markdown'
+ import { ImplementorGroup } from './implementor-row'
+ import { ThinkingBlock } from './thinking-block'
+ import { ToolBlockGroup } from './tool-block-group'
++import { ToolInputPreview } from './tool-input-preview'
+ import { useTheme } from '../../hooks/use-theme'
+ import { useChatStore } from '../../state/chat-store'
+ import { isTextBlock } from '../../types/chat'
+ import {
+   getAgentDisplayPrompt,
+   getBasherFinishedOutputPreview,
+ } from '../../utils/agent-display'
+ import { getAgentStatusInfo } from '../../utils/agent-helpers'
+ import {
+   processBlocks,
+   type BlockProcessorHandlers,
+ } from '../../utils/block-processor'
+ import { getCodeSearcherCollapsedPreview } from '../../utils/code-search-summary'
+ import {
+   shouldRenderAsSimpleText,
+   isMultiPromptEditor,
+ } from '../../utils/constants'
+ import {
+   isImplementorAgent,
+   getImplementorIndex,
+   getMultiPromptPreview,
+ } from '../../utils/implementor-helpers'
+ import { AGENT_CONTENT_HORIZONTAL_PADDING } from '../../utils/layout-helpers'
+ 
+ import type {
+@@ -294,50 +295,60 @@ const AgentBody = memo(
+                   palette={markdownOptionsForLevel.palette}
+                 />
+               </text>
+             )
+           }
+ 
+           if (block.type === 'html') {
+             const htmlBlock = block as HtmlContentBlock
+ 
+             return (
+               <box
+                 key={`${p.keyPrefix}-html-${index}`}
+                 style={{
+                   flexDirection: 'column',
+                   gap: 0,
+                 }}
+               >
+                 {htmlBlock.render({
+                   textColor: p.theme.foreground,
+                   theme: p.theme,
+                 })}
+               </box>
+             )
+           }
+ 
++          if (block.type === 'tool-input') {
++            return (
++              <ToolInputPreview
++                key={`${p.keyPrefix}-tool-input-${block.inputId}`}
++                toolName={block.toolName}
++                text={block.text}
++              />
++            )
++          }
++
+           // Fallback for unknown block types
+           return null
+         },
+       }),
+       [], // Empty deps - handlers read from propsRef.current
+     )
+ 
+     return processBlocks(nestedBlocks, handlers) as ReactNode[]
+   },
+ )
+ 
+ export interface AgentBranchWrapperProps {
+   agentBlock: Extract<ContentBlock, { type: 'agent' }>
+   keyPrefix: string
+   availableWidth: number
+   markdownPalette: MarkdownPalette
+   onToggleCollapsed: (id: string) => void
+   onBuildFast: () => void
+   onBuildMax: () => void
+   onBuildLite: () => void
+   siblingBlocks?: ContentBlock[]
+   isLastMessage?: boolean
+ }
+ 
+ export const AgentBranchWrapper = memo(
+diff --git a/cli/src/components/blocks/content-with-markdown.tsx b/cli/src/components/blocks/content-with-markdown.tsx
+index 535fdfb66..19f45afaf 100644
+--- a/cli/src/components/blocks/content-with-markdown.tsx
++++ b/cli/src/components/blocks/content-with-markdown.tsx
+@@ -1,42 +1,56 @@
+-import { memo, useRef } from 'react'
++import { memo, useEffect, useReducer, useRef } from 'react'
+ 
+ import {
+   createStreamingMarkdownCache,
+   renderMarkdown,
+   renderStreamingMarkdownIncremental,
++  streamingMarkdownParseDue,
+   hasMarkdown,
+   type MarkdownPalette,
+   type StreamingMarkdownCache,
+ } from '../../utils/markdown-renderer'
+ 
+ interface ContentWithMarkdownProps {
+   content: string
+   isStreaming: boolean
+   codeBlockWidth: number
+   palette: MarkdownPalette
+ }
+ 
+ export const ContentWithMarkdown = memo(
+   ({
+     content,
+     isStreaming,
+     codeBlockWidth,
+     palette,
+   }: ContentWithMarkdownProps) => {
+     const streamCache = useRef<StreamingMarkdownCache | null>(null)
++    const [, reparse] = useReducer((n: number) => n + 1, 0)
++    let parseDue: number | null = null
++    let rendered: ReturnType<typeof renderMarkdown>
+     if (!hasMarkdown(content)) {
+-      return content
+-    }
+-    const options = { codeBlockWidth, palette }
+-    if (isStreaming) {
++      rendered = content
++    } else if (isStreaming) {
+       streamCache.current ??= createStreamingMarkdownCache()
+-      return renderStreamingMarkdownIncremental(
++      rendered = renderStreamingMarkdownIncremental(
+         content,
+-        options,
++        { codeBlockWidth, palette },
+         streamCache.current,
+       )
++      parseDue = streamingMarkdownParseDue(content, streamCache.current)
++    } else {
++      streamCache.current = null
++      rendered = renderMarkdown(content, { codeBlockWidth, palette })
+     }
+-    streamCache.current = null
+-    return renderMarkdown(content, options)
++
++    // Text that arrived between parses shows plain until the next one; if no
++    // more text comes to trigger it, run it on a timer.
++    useEffect(() => {
++      if (parseDue === null) return
++      const timer = setTimeout(reparse, parseDue)
++      return () => clearTimeout(timer)
++    })
++
++    return rendered
+   },
+ )
+diff --git a/cli/src/components/blocks/single-block.tsx b/cli/src/components/blocks/single-block.tsx
+index 9dee5e408..2684f5908 100644
+--- a/cli/src/components/blocks/single-block.tsx
++++ b/cli/src/components/blocks/single-block.tsx
+@@ -1,34 +1,35 @@
+ import { TextAttributes } from '@opentui/core'
+ import React, { memo, type ReactNode } from 'react'
+ 
+ import { AgentBranchWrapper } from './agent-branch-wrapper'
+ import { AgentListBranch } from './agent-list-branch'
+ import { AskUserBranch } from './ask-user-branch'
+ import { trimNewlines, isReasoningTextBlock } from './block-helpers'
+ import { ContentWithMarkdown } from './content-with-markdown'
+ import { ImageBlock } from './image-block'
++import { ToolInputPreview } from './tool-input-preview'
+ import { UserBlockTextWithInlineCopy } from './user-content-copy'
+ import { useTheme } from '../../hooks/use-theme'
+ import { PlanBox } from '../renderers/plan-box'
+ 
+ import type {
+   ContentBlock,
+   TextContentBlock,
+   ImageContentBlock,
+ } from '../../types/chat'
+ import type { MarkdownPalette } from '../../utils/markdown-renderer'
+ 
+ interface SingleBlockProps {
+   block: ContentBlock
+   idx: number
+   messageId: string
+   blocks?: ContentBlock[]
+   isLoading: boolean
+   isComplete?: boolean
+   isUser: boolean
+   textColor: string
+   availableWidth: number
+   markdownPalette: MarkdownPalette
+   onToggleCollapsed: (id: string) => void
+   onBuildFast: () => void
+   onBuildMax: () => void
+@@ -126,50 +127,60 @@ export const SingleBlock = memo(
+         )
+       }
+ 
+       case 'html': {
+         // `render` is a function, so a chat restored from disk has lost it
+         // (e.g. a `/deals` list): draw nothing rather than throw.
+         if (typeof block.render !== 'function') return null
+         return (
+           <box
+             key={`${messageId}-html-${idx}`}
+             style={{
+               flexDirection: 'column',
+               gap: 0,
+               width: '100%',
+             }}
+           >
+             {block.render({ textColor, theme })}
+           </box>
+         )
+       }
+ 
+       case 'tool': {
+         return null
+       }
+ 
++      case 'tool-input': {
++        return (
++          <ToolInputPreview
++            key={`${messageId}-tool-input-${block.inputId}`}
++            toolName={block.toolName}
++            text={block.text}
++          />
++        )
++      }
++
+       case 'ask-user': {
+         return (
+           <AskUserBranch
+             key={`${messageId}-ask-user-${idx}`}
+             block={block}
+             availableWidth={availableWidth}
+           />
+         )
+       }
+ 
+       case 'sponsored-proposal': {
+         // Drawn in the DOCK, not here: the block is the proposal's state, and
+         // the dock above the composer is its one slot (`chat.tsx`).
+         return null
+       }
+ 
+       case 'image': {
+         return (
+           <ImageBlock
+             key={`${messageId}-image-${idx}`}
+             block={block as ImageContentBlock}
+             availableWidth={availableWidth}
+           />
+         )
+       }
+diff --git a/cli/src/components/blocks/tool-input-preview.tsx b/cli/src/components/blocks/tool-input-preview.tsx
+new file mode 100644
+index 000000000..43fc74321
+--- /dev/null
++++ b/cli/src/components/blocks/tool-input-preview.tsx
+@@ -0,0 +1,36 @@
++import { formatPartialToolInput } from '@codebuff/common/util/partial-tool-input'
++import { sanitizeTerminalOutput } from '@codebuff/common/util/terminal-safe-text'
++import { memo } from 'react'
++
++import { getToolDisplayInfo } from '../../utils/codebuff-client'
++import { ToolCallItem } from '../tools/tool-call-item'
++
++/** How much of the arguments being written stays on screen: the newest lines. */
++const PREVIEW_LINES = 6
++
++interface ToolInputPreviewProps {
++  toolName: string
++  text: string
++}
++
++/** A tool call the model is still writing: its name and the tail of its
++ *  arguments so far, until the finished call's card replaces it. */
++export const ToolInputPreview = memo(
++  ({ toolName, text }: ToolInputPreviewProps) => {
++    const tail = sanitizeTerminalOutput(formatPartialToolInput(text))
++      .split('\n')
++      .slice(-PREVIEW_LINES)
++      .join('\n')
++    return (
++      <ToolCallItem
++        name={getToolDisplayInfo(toolName).name}
++        content={null}
++        isCollapsed
++        isStreaming
++        streamingLabel=" writing"
++        streamingPreview={tail}
++        finishedPreview=""
++      />
++    )
++  },
++)
+diff --git a/cli/src/components/tools/tool-call-item.tsx b/cli/src/components/tools/tool-call-item.tsx
+index c207bcb35..62bbb5990 100644
+--- a/cli/src/components/tools/tool-call-item.tsx
++++ b/cli/src/components/tools/tool-call-item.tsx
+@@ -1,39 +1,41 @@
+ import { TextAttributes } from '@opentui/core'
+ import React, { type ReactNode } from 'react'
+ import stringWidth from 'string-width'
+ 
+ import { useTheme } from '../../hooks/use-theme'
+ import { Button } from '../button'
+ 
+ import type { ChatTheme } from '../../types/theme-system'
+ 
+ interface ToolCallItemProps {
+   name: string
+   content: ReactNode
+   isCollapsed: boolean
+   isStreaming: boolean
++  /** Shown after the name while streaming. */
++  streamingLabel?: string
+   streamingPreview: string
+   finishedPreview: string
+   onToggle?: () => void
+   titleSuffix?: string
+   dense?: boolean
+ }
+ 
+ const isTextRenderable = (value: ReactNode): boolean => {
+   if (value === null || value === undefined || typeof value === 'boolean') {
+     return false
+   }
+ 
+   if (typeof value === 'string' || typeof value === 'number') {
+     return true
+   }
+ 
+   if (Array.isArray(value)) {
+     return value.every((child) => isTextRenderable(child))
+   }
+ 
+   if (React.isValidElement(value)) {
+     const elProps = value.props as Record<string, unknown>
+     if (value.type === React.Fragment) {
+       return isTextRenderable(elProps.children as ReactNode)
+     }
+@@ -138,50 +140,51 @@ export const SimpleToolCallItem = ({
+   const bulletChar = '• '
+ 
+   return (
+     <box style={{ flexDirection: 'row', alignItems: 'center', width: '100%' }}>
+       <text style={{ wrapMode: 'word' }}>
+         <span fg={theme.foreground}>{bulletChar}</span>
+         <span fg={theme.foreground} attributes={TextAttributes.BOLD}>
+           {name}
+         </span>
+         <span fg={theme.foreground}> </span>
+         {typeof description === 'string' ? (
+           <span fg={descriptionColor ?? theme.foreground}>{description}</span>
+         ) : (
+           description
+         )}
+       </text>
+     </box>
+   )
+ }
+ 
+ export const ToolCallItem = ({
+   name,
+   content,
+   isCollapsed,
+   isStreaming,
++  streamingLabel = ' running',
+   streamingPreview,
+   finishedPreview,
+   onToggle,
+   titleSuffix,
+   dense = false,
+ }: ToolCallItemProps) => {
+   const theme = useTheme()
+ 
+   const baseTextAttributes = theme.messageTextAttributes ?? 0
+   const getAttributes = (extra: number = 0): number | undefined => {
+     const combined = baseTextAttributes | extra
+     return combined === 0 ? undefined : combined
+   }
+ 
+   const isExpanded = !isCollapsed
+   const bulletChar = '• '
+   const toggleIndicator = onToggle ? (isCollapsed ? '▸ ' : '▾ ') : ''
+   const toggleLabel = onToggle ? toggleIndicator : bulletChar
+   // Width in cells of the toggle label (toggle arrow or bullet). Used to align
+   // expanded content directly under the toggle icon.
+   const toggleIndent = stringWidth(toggleLabel)
+   const collapsedPreviewText = isStreaming ? streamingPreview : finishedPreview
+   const showCollapsedPreview = collapsedPreviewText.length > 0
+ 
+   return (
+@@ -204,51 +207,51 @@ export const ToolCallItem = ({
+             paddingLeft: 0,
+             paddingRight: 0,
+             paddingTop: 0,
+             paddingBottom: 0,
+             width: '100%',
+           }}
+           onClick={onToggle}
+         >
+           <text style={{ wrapMode: 'none' }}>
+             <span
+               fg={theme.foreground}
+               attributes={isExpanded ? TextAttributes.BOLD : undefined}
+             >
+               {toggleLabel}
+             </span>
+             <span fg={theme.foreground} attributes={TextAttributes.BOLD}>
+               {name}
+             </span>
+             {titleSuffix ? (
+               <span fg={theme.foreground} attributes={TextAttributes.BOLD}>
+                 {` ${titleSuffix}`}
+               </span>
+             ) : null}
+             {isStreaming ? (
+               <span fg={theme.primary} attributes={TextAttributes.DIM}>
+-                {' running'}
++                {streamingLabel}
+               </span>
+             ) : null}
+           </text>
+         </Button>
+ 
+         {isCollapsed ? (
+           showCollapsedPreview ? (
+             <box
+               style={{
+                 paddingLeft: 0,
+                 paddingRight: 0,
+                 paddingTop: 0,
+                 paddingBottom: 0,
+                 width: '100%',
+               }}
+             >
+               <text
+                 fg={isStreaming ? theme.foreground : theme.muted}
+                 attributes={getAttributes(TextAttributes.ITALIC)}
+                 style={{ wrapMode: 'word' }}
+               >
+                 {collapsedPreviewText}
+               </text>
+             </box>
+           ) : null
+diff --git a/cli/src/types/chat.ts b/cli/src/types/chat.ts
+index fb08dc2f4..dcc643aca 100644
+--- a/cli/src/types/chat.ts
++++ b/cli/src/types/chat.ts
+@@ -25,50 +25,60 @@ export type TextContentBlock = {
+   thinkingId?: string
+   userOpened?: boolean
+   /** True if this is a reasoning block from a <think> tag that hasn't been closed yet */
+   thinkingOpen?: boolean
+   thinkingCollapseState?: ThinkingCollapseState
+ }
+ /** Renders dynamic React content. NOT serializable - don't use for persistent data. */
+ export type HtmlContentBlock = {
+   type: 'html'
+   marginTop?: number
+   marginBottom?: number
+   render: (context: { textColor: string; theme: ChatTheme }) => ReactNode
+ }
+ export type ToolContentBlock = {
+   type: 'tool'
+   toolCallId: string
+   toolName: ToolName
+   input: any
+   output?: string
+   outputRaw?: unknown
+   agentId?: string
+   includeToolCall?: boolean
+   isCollapsed?: boolean
+   userOpened?: boolean
+ }
++/** A tool call the model is still writing: its argument text so far. Display
++ *  only, never run; removed when the call finishes, and its `tool` block
++ *  follows. Not a `tool` block, so nothing that reads calls ever sees it. */
++export type ToolInputContentBlock = {
++  type: 'tool-input'
++  inputId: string
++  toolName: string
++  text: string
++  agentId?: string
++}
+ export type AgentContentBlock = {
+   type: 'agent'
+   agentId: string
+   agentName: string
+   agentType: string
+   content: string
+   status: 'running' | 'complete' | 'failed' | 'cancelled'
+   blocks?: ContentBlock[]
+   initialPrompt?: string
+   params?: Record<string, any>
+   isCollapsed?: boolean
+   userOpened?: boolean
+   /** The spawn_agents tool call ID that created this block, used to match results */
+   spawnToolCallId?: string
+   /** The index within the spawn_agents call, used to match the correct result */
+   spawnIndex?: number
+ }
+ export type AgentListContentBlock = {
+   type: 'agent-list'
+   id: string
+   agents: Array<{ id: string; displayName: string }>
+   agentsDir: string
+   isCollapsed?: boolean
+   userOpened?: boolean
+ }
+@@ -202,50 +212,51 @@ export type SponsoredProposalContentBlock = {
+   menuOpen?: boolean
+   /** "Why this?" is expanded. */
+   whyOpen?: boolean
+   /** A control is in flight; every control reads it, so a second press is inert. */
+   busy?: boolean
+   /**
+    * The latest poll could not establish whether this row is still current.
+    * The card remains visible as context, but proposal-specific controls pause
+    * until a successful refresh clears this marker.
+    */
+   refreshUnavailable?: boolean
+   /** Answered, and standing down. Kept in place so history stays honest. */
+   answered?: boolean
+ }
+ 
+ export type ContentBlock =
+   | AgentContentBlock
+   | AgentListContentBlock
+   | AskUserContentBlock
+   | HtmlContentBlock
+   | ImageContentBlock
+   | ModeDividerContentBlock
+   | SponsoredProposalContentBlock
+   | TextContentBlock
+   | ToolContentBlock
++  | ToolInputContentBlock
+   | PlanContentBlock
+ 
+ export type AgentMessage = {
+   agentName: string
+   agentType: string
+   responseCount: number
+   subAgentCount?: number
+ }
+ 
+ export type ChatMessageMetadata = {
+   /** Working directory where a bash command was executed */
+   bashCwd?: string
+   /** UI-only marker for a response created in this process. Restored messages
+    * strip it so ads are never fetched retroactively into settled history. */
+   allowInlineAds?: boolean
+   /** Whether this message/agent is collapsed in the UI */
+   isCollapsed?: boolean
+   /** Whether the user manually opened this collapsed item */
+   userOpened?: boolean
+   /** Written by older builds: a full copy of the turn's RunState, which lives
+    * in run-state.json. Nothing reads it; restore strips it. */
+   runState?: unknown
+ }
+ 
+ export type ChatMessage = {
+diff --git a/cli/src/utils/__tests__/streaming-markdown-incremental.test.tsx b/cli/src/utils/__tests__/streaming-markdown-incremental.test.tsx
+index e308ee211..ef0f41ca9 100644
+--- a/cli/src/utils/__tests__/streaming-markdown-incremental.test.tsx
++++ b/cli/src/utils/__tests__/streaming-markdown-incremental.test.tsx
+@@ -1,75 +1,137 @@
+ import { describe, expect, test } from 'bun:test'
+ 
+ import {
+   createStreamingMarkdownCache,
+   renderStreamingMarkdown,
+   renderStreamingMarkdownIncremental,
++  streamingMarkdownParseDue,
+ } from '../markdown-renderer'
+ 
++import type { ReactElement, ReactNode } from 'react'
++
+ const options = { codeBlockWidth: 60 }
+ 
++/** A non-local frame's parsed part and its plain-text remainder. */
++const nonLocalParts = (frame: ReactNode) => {
++  const [parsed, unparsed] = (frame as ReactElement<{ children: ReactElement<{ children: ReactNode }>[] }>)
++    .props.children
++  return { parsed: parsed.props.children, unparsed: unparsed.props.children }
++}
++
+ /** Stream `doc` through one cache and compare every frame with a full render. */
+ const expectSameFramesAsFullRender = (doc: string, step = 1) => {
+   const cache = createStreamingMarkdownCache()
+   for (let end = 1; end <= doc.length; end += step) {
+     const prefix = doc.slice(0, end)
+-    const incremental = renderStreamingMarkdownIncremental(prefix, options, cache)
+-    expect({ prefix, frame: incremental }).toEqual({
++    cache.nextParseAt = 0 // every frame is a parse frame
++    const frame = renderStreamingMarkdownIncremental(prefix, options, cache)
++    expect({
++      prefix,
++      frame: cache.nonLocal ? nonLocalParts(frame) : frame,
++    }).toEqual({
+       prefix,
+-      frame: renderStreamingMarkdown(prefix, options),
++      frame: cache.nonLocal
++        ? { parsed: renderStreamingMarkdown(prefix, options), unparsed: null }
++        : renderStreamingMarkdown(prefix, options),
+     })
+   }
+ }
+ 
+ const corpus: Record<string, string> = {
+   paragraphs: 'First **bold** para.\n\nSecond with `code` and a [link](https://a.b).\n\nThird.\n',
+   headingsAndRules: '# Title\n\nIntro.\n\n## Part\n\nBody\n\n---\n\nAfter the rule.\n\n***\n\nEnd.\n',
+   nestedLists:
+     'Steps:\n\n- one\n  - nested a\n  - nested b\n\n  continued item\n\n- two\n\n1. first\n2. second\n\n   still second\n\nAfter the lists.\n',
+   backtickFence:
+     'Before.\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\nBetween.\n\n```\nplain\n\n\nblock\n```\n\nAfter.\n',
+   tildeFence: 'Before.\n\n~~~py\nx = 1\n\n```\nnot a close\n```\n\ny = 2\n~~~\n\nAfter.\n',
+   longFence: 'Doc.\n\n````md\n```js\ninner\n\n```\n````\n\nAfter.\n',
+   backtickInInfo: 'A.\n\n``` a`b\n\nB.\n',
+   inlineTripleTicks: 'Use ```inline``` here.\n\nThen ``` alone in text.\n\nMore.\n\nEnd.\n',
+   indentedCode: 'Para.\n\n    code line\n\n    more code\n\nAfter code.\n',
+   blockquote: '> quoted\n> more\n\n> second quote\n\nPlain.\n\nPlain two.\n',
+   table: 'Intro.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter table.\n\nEnd.\n',
+   setext: 'Heading\n=======\n\nText\n---\n\nPara.\n',
+   crlf: 'One.\r\n\r\n```\r\ncode\r\n\r\nmore\r\n```\r\n\r\nTwo.\r\n\r\nThree.\r\n',
+   definitions: 'See [the docs][d].\n\nMore text.\n\nLater.\n\n[d]: https://example.com\n',
+   footnote: 'Claim[^1].\n\nMore.\n\n[^1]: Source.\n',
+   htmlComment: 'A.\n\n<!-- note\n\nstill note -->\n\nB.\n',
+   paragraphThenList: 'Para line\n- tight list\n\nNext para\n> tight quote\n\nEnd.\n',
++  scriptAfterProse:
++    'Intro **bold**.\n\nSecond.\n\n<script>\nlet a = 1\n\nlet b = 2\n</script>\n\nAfter.\n\n- item\n',
++  definitionAfterScript:
++    'See [the docs][d].\n\nMore.\n\n<pre>\nx\n\ny\n</pre>\n\nLater.\n\n[d]: https://example.com\n',
+ }
+ 
+ describe('renderStreamingMarkdownIncremental', () => {
+   for (const [name, doc] of Object.entries(corpus)) {
+     test(`matches a full render at every prefix: ${name}`, () => {
+       expectSameFramesAsFullRender(doc)
+     })
+   }
+ 
+   test('matches a full render on a long mixed reply in coarse steps', () => {
+     expectSameFramesAsFullRender(Object.values(corpus).join('\n').repeat(4), 37)
+   })
+ 
+   test('commits settled blocks instead of re-rendering them', () => {
+     const cache = createStreamingMarkdownCache()
+     const doc = Object.values(corpus)
+-      .filter((d) => !/\]:|<!--/.test(d))
++      .filter((d) => !/\]:|<!--|<script|<pre/.test(d))
+       .join('\n')
+     renderStreamingMarkdownIncremental(doc, options, cache)
+     expect(cache.text.length).toBeGreaterThan(doc.length / 2)
+     expect(cache.nonLocal).toBe(false)
+   })
+ 
++  test('between parses, a non-local reply keeps its last parse and shows newer text plain', () => {
++    const doc =
++      'Intro **bold**.\n\nSecond.\n\n<script>\nlet a = 1\n</script>\n\nAfter **this**.\n\n- item\n'
++    const cut = doc.indexOf('</script>')
++    let now = 0
++    const clock = () => now
++    const cache = createStreamingMarkdownCache()
++    renderStreamingMarkdownIncremental(doc.slice(0, doc.indexOf('<script')), options, cache, clock)
++
++    const first = nonLocalParts(
++      renderStreamingMarkdownIncremental(doc.slice(0, cut), options, cache, clock),
++    )
++    expect(first).toEqual({
++      parsed: renderStreamingMarkdown(doc.slice(0, cut), options),
++      unparsed: null,
++    })
++    expect(cache.text).toBe('Intro **bold**.\n\n')
++
++    now = 100
++    const stale = nonLocalParts(renderStreamingMarkdownIncremental(doc, options, cache, clock))
++    expect(stale.parsed).toBe(first.parsed)
++    expect(stale.unparsed).toBe(doc.slice(cut))
++    expect(streamingMarkdownParseDue(doc, cache, clock)).toBe(150)
++
++    now = 250
++    expect(streamingMarkdownParseDue(doc, cache, clock)).toBe(0)
++    const parsed = nonLocalParts(renderStreamingMarkdownIncremental(doc, options, cache, clock))
++    expect(parsed).toEqual({ parsed: renderStreamingMarkdown(doc, options), unparsed: null })
++    expect(streamingMarkdownParseDue(doc, cache, clock)).toBeNull()
++  })
++
++  test('spaces non-local parses by twice their own cost', () => {
++    let now = 0
++    const clock = () => {
++      now += 200
++      return now
++    }
++    const cache = createStreamingMarkdownCache()
++    renderStreamingMarkdownIncremental('A.\n\n<!-- x -->\n', options, cache, clock)
++    expect(cache.nextParseAt).toBe(400 + 400)
++  })
++
+   test('starts over when the content is not an extension of the last frame', () => {
+     const cache = createStreamingMarkdownCache()
+     renderStreamingMarkdownIncremental('# A\n\nOne.\n\nTwo.\n', options, cache)
+     const other = '# B\n\nOther.\n'
+     expect(renderStreamingMarkdownIncremental(other, options, cache)).toEqual(
+       renderStreamingMarkdown(other, options),
+     )
+   })
+ })
+diff --git a/cli/src/utils/__tests__/tool-input-blocks.test.ts b/cli/src/utils/__tests__/tool-input-blocks.test.ts
+new file mode 100644
+index 000000000..c98e8fa93
+--- /dev/null
++++ b/cli/src/utils/__tests__/tool-input-blocks.test.ts
+@@ -0,0 +1,69 @@
++import { describe, expect, test } from 'bun:test'
++
++import { markRunningAgentsAsCancelled } from '../block-operations'
++import { createAgentBlock } from '../message-block-helpers'
++import { applyToolInput } from '../tool-input-blocks'
++
++import type { ContentBlock } from '../../types/chat'
++import type { PrintModeToolInput } from '@codebuff/common/types/print-mode'
++
++const input = (
++  delta: string,
++  extra: Partial<PrintModeToolInput> = {},
++): PrintModeToolInput => ({
++  type: 'tool_input',
++  inputId: 'p1',
++  toolName: 'write_file',
++  delta,
++  ...extra,
++})
++
++const previews = (blocks: ContentBlock[]): string[] =>
++  blocks.flatMap((block) =>
++    block.type === 'tool-input'
++      ? [`${block.toolName}: ${block.text}`]
++      : block.type === 'agent'
++        ? previews(block.blocks ?? []).map((p) => `${block.agentId} > ${p}`)
++        : [],
++  )
++
++describe('applyToolInput', () => {
++  test('grows one preview as the arguments stream, and drops it when the call finishes', () => {
++    let blocks: ContentBlock[] = [{ type: 'text', content: 'Writing it.' }]
++    for (const delta of ['', '{"path":"a.ts",', '"content":"x']) {
++      blocks = applyToolInput(blocks, input(delta))
++    }
++    expect(previews(blocks)).toEqual(['write_file: {"path":"a.ts","content":"x'])
++    expect(blocks[0]).toEqual({ type: 'text', content: 'Writing it.' })
++
++    blocks = applyToolInput(blocks, input('', { done: true }))
++    expect(previews(blocks)).toEqual([])
++    expect(blocks).toEqual([{ type: 'text', content: 'Writing it.' }])
++  })
++
++  test("puts a subagent's call inside that agent", () => {
++    const agent = createAgentBlock({ agentId: 'sub', agentType: 'editor' })
++    let blocks: ContentBlock[] = [agent]
++    blocks = applyToolInput(
++      blocks,
++      input('{"pa', { agentId: 'sub', parentAgentId: 'root' }),
++    )
++    blocks = applyToolInput(
++      blocks,
++      input('th"', { agentId: 'sub', parentAgentId: 'root' }),
++    )
++    expect(previews(blocks)).toEqual(['sub > write_file: {"path"'])
++  })
++
++  test('a stopped turn leaves no preview behind', () => {
++    const agent = createAgentBlock({ agentId: 'sub', agentType: 'editor' })
++    let blocks: ContentBlock[] = [agent]
++    blocks = applyToolInput(blocks, input('{"a"', { inputId: 'p1' }))
++    blocks = applyToolInput(
++      blocks,
++      input('{"b"', { inputId: 'p2', agentId: 'sub', parentAgentId: 'root' }),
++    )
++    expect(previews(blocks)).toHaveLength(2)
++    expect(previews(markRunningAgentsAsCancelled(blocks))).toEqual([])
++  })
++})
+diff --git a/cli/src/utils/block-operations.ts b/cli/src/utils/block-operations.ts
+index de8e30b5d..f800d18eb 100644
+--- a/cli/src/utils/block-operations.ts
++++ b/cli/src/utils/block-operations.ts
+@@ -1,36 +1,37 @@
+ import { updateBlocksRecursively } from './message-block-helpers'
+ import {
+   parseThinkTags,
+   getPartialTagLength,
+   THINK_OPEN_TAG,
+   THINK_CLOSE_TAG,
+ } from './think-tag-parser'
+ 
+ import type {
+   ContentBlock,
+   ToolContentBlock,
++  ToolInputContentBlock,
+   TextContentBlock,
+ } from '../types/chat'
+ 
+ let thinkingIdCounter = 0
+ const generateThinkingId = (): string => {
+   thinkingIdCounter++
+   return `thinking-${thinkingIdCounter}`
+ }
+ 
+ type AgentTextUpdate =
+   | { type: 'text'; mode: 'append'; content: string; textType: 'text' | 'reasoning' }
+   | { type: 'text'; mode: 'replace'; content: string }
+ 
+ const updateAgentText = (
+   blocks: ContentBlock[],
+   agentId: string,
+   update: AgentTextUpdate,
+ ) => {
+   return updateBlocksRecursively(blocks, agentId, (block) => {
+     if (block.type !== 'agent') {
+       return block
+     }
+ 
+     const agentBlocks = block.blocks ? [...block.blocks] : []
+     const text = update.content ?? ''
+@@ -409,84 +410,114 @@ export const appendTextToRootStream = (
+   if (delta.type === 'reasoning') {
+     return appendNativeReasoningToBlocks(blocks, delta.text)
+   }
+ 
+   // For text type: first close any open native reasoning block, then parse for <think> tags
+   const blocksWithClosedReasoning = closeNativeReasoningBlock(blocks)
+   return appendTextWithThinkParsingToBlocks(blocksWithClosedReasoning, delta.text)
+ }
+ 
+ export const appendTextToAgentBlock = (
+   blocks: ContentBlock[],
+   agentId: string,
+   text: string,
+   textType: 'text' | 'reasoning' = 'text',
+ ) =>
+   updateAgentText(blocks, agentId, {
+     type: 'text',
+     mode: 'append',
+     content: text,
+     textType,
+   })
+ 
+ export const appendToolToAgentBlock = (
+   blocks: ContentBlock[],
+   agentId: string,
+-  toolBlock: ToolContentBlock,
++  toolBlock: ToolContentBlock | ToolInputContentBlock,
+ ) =>
+   updateBlocksRecursively(blocks, agentId, (block) => {
+     if (block.type !== 'agent') {
+       return block
+     }
+     // Close any open native reasoning blocks before adding the tool
+     const agentBlocks = block.blocks ? closeNativeReasoningBlock([...block.blocks]) : []
+     return { ...block, blocks: [...agentBlocks, toolBlock] }
+   })
+ 
+ export const markAgentComplete = (blocks: ContentBlock[], agentId: string) =>
+   updateBlocksRecursively(blocks, agentId, (block) => {
+     if (block.type !== 'agent') {
+       return block
+     }
+     // Close any open native reasoning blocks when the agent completes
+     const closedBlocks = block.blocks ? closeNativeReasoningBlock(block.blocks) : undefined
+     return { 
+       ...block, 
+       status: 'complete' as const,
+       ...(closedBlocks && { blocks: closedBlocks }),
+     }
+   })
+ 
++/** Remove the previews of calls still being written (one by input id, or
++ *  all), wherever they sit. */
++export const removeToolInputPreviews = (
++  blocks: ContentBlock[],
++  inputId?: string,
++): ContentBlock[] => {
++  let changed = false
++  const next: ContentBlock[] = []
++  for (const block of blocks) {
++    if (
++      block.type === 'tool-input' &&
++      (inputId === undefined || block.inputId === inputId)
++    ) {
++      changed = true
++      continue
++    }
++    if (block.type === 'agent' && block.blocks) {
++      const inner = removeToolInputPreviews(block.blocks, inputId)
++      if (inner !== block.blocks) {
++        changed = true
++        next.push({ ...block, blocks: inner })
++        continue
++      }
++    }
++    next.push(block)
++  }
++  return changed ? next : blocks
++}
++
+ /**
+  * Recursively marks all agent blocks with status 'running' as 'cancelled'.
+  * Used when the user interrupts a response to indicate subagents were stopped.
+  * Also closes any open native reasoning blocks so they don't appear "streaming".
+  */
+ export const markRunningAgentsAsCancelled = (
+   blocks: ContentBlock[],
+ ): ContentBlock[] => {
+-  return blocks.map((block) => {
++  // A call still being written when the user stopped will never finish.
++  return removeToolInputPreviews(blocks).map((block) => {
+     if (block.type !== 'agent') {
+       return block
+     }
+ 
+     // First recursively process nested agents, then close any reasoning blocks
+     let updatedBlocks = block.blocks
+       ? markRunningAgentsAsCancelled(block.blocks)
+       : undefined
+     
+     // Close any open native reasoning blocks in this agent
+     if (updatedBlocks) {
+       updatedBlocks = closeNativeReasoningBlock(updatedBlocks)
+     }
+ 
+     if (block.status === 'running') {
+       return {
+         ...block,
+         status: 'cancelled' as const,
+         ...(updatedBlocks && { blocks: updatedBlocks }),
+       }
+     }
+ 
+     if (updatedBlocks && updatedBlocks !== block.blocks) {
+       return { ...block, blocks: updatedBlocks }
+     }
+diff --git a/cli/src/utils/create-run-config.ts b/cli/src/utils/create-run-config.ts
+index e38d7d794..e9662a0b5 100644
+--- a/cli/src/utils/create-run-config.ts
++++ b/cli/src/utils/create-run-config.ts
+@@ -1,35 +1,36 @@
+ import path from 'path'
+ 
+ import { MAX_AGENT_STEPS_DEFAULT } from '@codebuff/common/constants/agents'
+ import { FREEBUFF_BASE3_AGENT_IDS } from '@codebuff/common/constants/free-agents'
+ import { isSensitiveEnvFilePath } from '@codebuff/common/util/env-file-path'
+ 
+ import { gravityIndexRunMetadata } from '../ads/gravity-index-run-metadata'
+ import {
+   createEventHandler,
+   createStreamChunkHandler,
++  createToolInputHandler,
+ } from './sdk-event-handlers'
+ 
+ import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+ import type { EventHandlerState, StreamChunkEvent } from './sdk-event-handlers'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ import type {
+   AgentDefinition,
+   ConversationSummary,
+   FileFilter,
+   MessageContent,
+   ResolvedByokConnection,
+   RunState,
+ } from '@codebuff/sdk'
+ 
+ export type CreateRunConfigParams = {
+   logger: Logger
+   agent: AgentDefinition | string
+   prompt: string
+   content: MessageContent[] | undefined
+   previousRunState: RunState | null
+   agentDefinitions: AgentDefinition[]
+   eventHandlerState: EventHandlerState
+   signal: AbortSignal
+   costMode?: 'free' | 'lite' | 'normal' | 'max' | 'experimental' | 'ask'
+   /** Runtime-only direct inference credential. Never persist this object. */
+@@ -103,80 +104,82 @@ export function isSensitiveFile(filePath: string): boolean {
+     matchesPattern(basenameLower)
+   )
+ }
+ 
+ export const createRunConfig = (params: CreateRunConfigParams) => {
+   const {
+     logger,
+     agent,
+     prompt,
+     content,
+     previousRunState,
+     agentDefinitions,
+     eventHandlerState,
+     costMode,
+     byok,
+     extraCodebuffMetadata,
+     onStateSnapshot,
+     onCompactionSummary,
+     onCompactionStart,
+     onCompaction,
+     drainSteeringMessages,
+   } = params
+ 
+   const handleEvent = createEventHandler(eventHandlerState)
+   const handleStreamChunk = createStreamChunkHandler(eventHandlerState)
++  const handleToolInput = createToolInputHandler(eventHandlerState)
+   return {
+     logger,
+     agent,
+     prompt,
+     content,
+     previousRun: previousRunState ?? undefined,
+     agentDefinitions,
+     // A base3 root uses the symbol index only for read_files' referencedBy,
+     // which it does without (bench in #7364), so its new chats skip the parse.
+     // base2, Codebuff and custom roots keep it; a chat that later switches to
+     // one keeps the state it started with.
+     skipSymbolIndex: FREEBUFF_BASE3_AGENT_IDS.has(
+       typeof agent === 'string' ? agent : agent.id,
+     ),
+     maxAgentSteps: MAX_AGENT_STEPS_DEFAULT,
+     handleStreamChunk: (event: StreamChunkEvent) => {
+       handleStreamChunk(event)
+       if (eventHandlerState.isActive?.() !== false) {
+         try {
+           params.observeChunk?.(event)
+         } catch {
+           // Analytics must not fail a run.
+         }
+       }
+     },
+     handleEvent: (event: PrintModeEvent) => {
+       handleEvent(event)
+       if (eventHandlerState.isActive?.() !== false) {
+         try {
+           params.observeEvent?.(event)
+         } catch {
+           // Analytics must not fail a run.
+         }
+       }
+     },
++    handleToolInput,
+     signal: params.signal,
+     costMode,
+     byok,
+     // Every run, sponsored or not: the gravity_index handler reads these
+     // (see gravityIndexRunMetadata). The caller's own keys win.
+     extraCodebuffMetadata: {
+       ...gravityIndexRunMetadata(),
+       ...(extraCodebuffMetadata ?? {}),
+     },
+     onStateSnapshot,
+     onCompactionSummary,
+     onCompactionStart,
+     onCompaction,
+     drainSteeringMessages,
+     fileFilter: ((filePath: string) => {
+       if (isSensitiveFile(filePath)) return { status: 'blocked' }
+       return { status: 'allow' }
+     }) satisfies FileFilter,
+   }
+ }
+diff --git a/cli/src/utils/markdown-renderer.tsx b/cli/src/utils/markdown-renderer.tsx
+index 04237b2aa..e7167aaf8 100644
+--- a/cli/src/utils/markdown-renderer.tsx
++++ b/cli/src/utils/markdown-renderer.tsx
+@@ -1125,65 +1125,77 @@ export function renderStreamingMarkdown(
+ 
+   const segments: ReactNode[] = []
+ 
+   if (completeSection.length > 0) {
+     segments.push(renderMarkdown(completeSection, options))
+   }
+ 
+   if (pendingSection.length > 0) {
+     segments.push(pendingSection)
+   }
+ 
+   return mergeStreamingSegments(segments)
+ }
+ 
+ /**
+  * What a streaming message has already rendered: the committed prefix of its
+  * text and that prefix's unnormalized nodes. One per streaming message.
+  */
+ export type StreamingMarkdownCache = {
+   optionsKey: string
+   text: string
+   nodes: ReactNode[]
+   keysUsed: number
+   /** The text holds markdown whose meaning crosses blank lines. */
+   nonLocal: boolean
++  /** A non-local reply's last parsed frame and the text it covers. */
++  parsed: { text: string; node: ReactNode } | null
++  /** Clock time before which a non-local reply is not parsed again. */
++  nextParseAt: number
+ }
+ 
+ export const createStreamingMarkdownCache = (): StreamingMarkdownCache => ({
+   optionsKey: '',
+   text: '',
+   nodes: [],
+   keysUsed: 0,
+   nonLocal: false,
++  parsed: null,
++  nextParseAt: 0,
+ })
+ 
+ // Link and footnote definitions resolve references anywhere in the document,
+-// and these HTML blocks run past blank lines, so a reply holding any of them
+-// is never split.
++// and these HTML blocks run past blank lines, so after any of them the reply
++// is never split again.
+ const NON_LOCAL_MARKDOWN =
+   /^ {0,3}\[[^\]\n]*\]:|<!--|<\?|<!\[CDATA\[|<(?:script|pre|style|textarea)\b/im
++// Definitions also reach back into text already committed.
++const DEFINITION = /^ {0,3}\[[^\]\n]*\]:/m
++// Past that point each parse covers the rest of the reply, so it runs at most
++// a few times a second and at most a third of the time.
++const NON_LOCAL_PARSE_GAP_MS = 250
++const NON_LOCAL_GAP_PER_PARSE_MS = 2
+ const LIST_MARKER = /^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/
+ const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/
+ const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
+ 
+ /** A line that, after a blank line, can only start a new top-level block. */
+ const startsFreshBlock = (line: string): boolean =>
+   line.length > 0 &&
+   line[0] !== ' ' &&
+   line[0] !== '\t' &&
+   line[0] !== '>' &&
+   line[0] !== '<' &&
+   !LIST_MARKER.test(line)
+ 
+ /**
+  * The offset of the last line start in `text` after `from` where the text can
+  * be cut without changing how either side parses or renders: outside any code
+  * fence, after a blank line, before a complete line that cannot continue a
+  * list, blockquote, indented code or HTML block, and with no fence open by
+  * nextOpenFence's reading (the one hasIncompleteCodeFence uses). Returns `from`
+  * when there is none. `from` must itself be such a line start.
+  */
+ const lastSafeBoundary = (text: string, from: number): number => {
+   let best = from
+   let fence: { char: string; length: number } | null = null
+   let previousBlank = false
+@@ -1212,86 +1224,146 @@ const lastSafeBoundary = (text: string, from: number): number => {
+     } else {
+       const close = FENCE_CLOSE.exec(line)
+       if (
+         close &&
+         close[1][0] === fence.char &&
+         close[1].length >= fence.length
+       ) {
+         fence = null
+       }
+     }
+     previousBlank = line.trim().length === 0
+     lineStart = newline + 1
+   }
+   return best
+ }
+ 
+ /**
+  * renderStreamingMarkdown, without re-parsing what earlier calls rendered.
+  *
+  * Re-parsing the whole reply on every flush is linear in its length, so a long
+  * reply falls behind its own stream (a 50 KB reply costs ~50 ms per flush, a
+  * 200 KB one ~260 ms). Text before the last safe boundary (lastSafeBoundary)
+  * parses to the same blocks alone as it does in the whole text, so its nodes
+  * are rendered once and kept, with the key counter continued so the result is
+  * the element tree renderStreamingMarkdown(content) would return.
++ *
++ * Once the reply turns non-local (NON_LOCAL_MARKDOWN) nothing more is
++ * committed, and each parse covers everything after the commit. Those parses
++ * are spaced out on `clock`; between them the frame is the last parse with
++ * the newer text after it as plain text (nonLocalFrame), and
++ * streamingMarkdownParseDue says when the next one may run.
+  */
+ export function renderStreamingMarkdownIncremental(
+   content: string,
+   options: MarkdownRenderOptions,
+   cache: StreamingMarkdownCache,
++  clock: () => number = () => performance.now(),
+ ): ReactNode {
+   if (!hasMarkdown(content)) {
+     return content
+   }
+ 
+   const optionsKey = JSON.stringify([
+     options.codeBlockWidth ?? 80,
+     options.palette ?? null,
+   ])
+   if (cache.optionsKey !== optionsKey || !content.startsWith(cache.text)) {
+     Object.assign(cache, createStreamingMarkdownCache(), { optionsKey })
+   }
+   if (!cache.nonLocal && NON_LOCAL_MARKDOWN.test(content.slice(cache.text.length))) {
+     cache.nonLocal = true
+   }
+-  if (cache.nonLocal) {
+-    return renderStreamingMarkdown(content, options)
+-  }
+ 
+   try {
+     const palette = resolvePalette(options.palette)
+     const codeBlockWidth = options.codeBlockWidth ?? 80
+ 
++    if (cache.nonLocal) {
++      const { parsed } = cache
++      const start = clock()
++      if (parsed && content.startsWith(parsed.text) && start < cache.nextParseAt) {
++        return nonLocalFrame(parsed.node, content.slice(parsed.text.length))
++      }
++      if (cache.text.length > 0 && DEFINITION.test(content.slice(cache.text.length))) {
++        Object.assign(cache, createStreamingMarkdownCache(), {
++          optionsKey,
++          nonLocal: true,
++        })
++      }
++      const node = renderAfterCommit(content, cache, palette, codeBlockWidth)
++      const end = clock()
++      cache.parsed = { text: content, node }
++      cache.nextParseAt =
++        end + Math.max(NON_LOCAL_PARSE_GAP_MS, NON_LOCAL_GAP_PER_PARSE_MS * (end - start))
++      return nonLocalFrame(node, '')
++    }
++
+     const boundary = lastSafeBoundary(content, cache.text.length)
+     if (boundary > cache.text.length) {
+       const state = createRenderState(palette, codeBlockWidth, cache.keysUsed)
+       cache.nodes.push(
+         ...renderRawNodes(content.slice(cache.text.length, boundary), state),
+       )
+       cache.keysUsed = state.keysUsed()
+       cache.text = content.slice(0, boundary)
+     }
+-
+-    const tail = content.slice(cache.text.length)
+-    const state = createRenderState(palette, codeBlockWidth, cache.keysUsed)
+-    const lastFenceIndex = openBacktickFenceIndex(tail)
+-    if (lastFenceIndex === -1) {
+-      return normalizeOutput([...cache.nodes, ...renderRawNodes(tail, state)])
+-    }
+-
+-    const segments: ReactNode[] = []
+-    if (cache.text.length + lastFenceIndex > 0) {
+-      segments.push(
+-        normalizeOutput([
+-          ...cache.nodes,
+-          ...renderRawNodes(tail.slice(0, lastFenceIndex), state),
+-        ]),
+-      )
+-    }
+-    segments.push(tail.slice(lastFenceIndex))
+-    return mergeStreamingSegments(segments)
++    return renderAfterCommit(content, cache, palette, codeBlockWidth)
+   } catch {
+     Object.assign(cache, createStreamingMarkdownCache(), { optionsKey })
+     return renderStreamingMarkdown(content, options)
+   }
+ }
++
++/**
++ * How long until a non-local reply's frame should be parsed again, or null
++ * when the frame already shows `content` parsed. A reply that stops growing
++ * mid-stream still gets its last parse this way.
++ */
++export function streamingMarkdownParseDue(
++  content: string,
++  cache: StreamingMarkdownCache,
++  clock: () => number = () => performance.now(),
++): number | null {
++  if (!cache.nonLocal || cache.parsed === null || cache.parsed.text === content) {
++    return null
++  }
++  return Math.max(0, cache.nextParseAt - clock())
++}
++
++/** The committed nodes plus `content` after the commit, as one frame. */
++const renderAfterCommit = (
++  content: string,
++  cache: StreamingMarkdownCache,
++  palette: MarkdownPalette,
++  codeBlockWidth: number,
++): ReactNode => {
++  const tail = content.slice(cache.text.length)
++  const state = createRenderState(palette, codeBlockWidth, cache.keysUsed)
++  const lastFenceIndex = openBacktickFenceIndex(tail)
++  if (lastFenceIndex === -1) {
++    return normalizeOutput([...cache.nodes, ...renderRawNodes(tail, state)])
++  }
++
++  const segments: ReactNode[] = []
++  if (cache.text.length + lastFenceIndex > 0) {
++    segments.push(
++      normalizeOutput([
++        ...cache.nodes,
++        ...renderRawNodes(tail.slice(0, lastFenceIndex), state),
++      ]),
++    )
++  }
++  segments.push(tail.slice(lastFenceIndex))
++  return mergeStreamingSegments(segments)
++}
++
++/**
++ * A parsed frame with the not yet parsed text after it. Parsed and stale frames
++ * share this shape, so React keeps the parsed elements between parses.
++ */
++const nonLocalFrame = (parsed: ReactNode, unparsed: string): ReactNode => (
++  <>
++    <KeyedFragment key="stream-parsed">{parsed}</KeyedFragment>
++    <KeyedFragment key="stream-unparsed">{unparsed || null}</KeyedFragment>
++  </>
++)
+diff --git a/cli/src/utils/sdk-event-handlers.ts b/cli/src/utils/sdk-event-handlers.ts
+index 952c67308..db30d3b0b 100644
+--- a/cli/src/utils/sdk-event-handlers.ts
++++ b/cli/src/utils/sdk-event-handlers.ts
+@@ -1,72 +1,74 @@
+ import { match } from 'ts-pattern'
+ 
+ import {
+   noteAdStreamChunk,
+   noteAdToolCall,
+   noteAdToolResult,
+ } from '../ads/ad-signals'
+ 
+ import {
+   appendToolToAgentBlock,
+   closeNativeReasoningBlock,
+   closeNativeReasoningInAgent,
+   markAgentComplete,
+ } from './block-operations'
+-import { shouldHideAgent } from './constants'
++import { canAgentHideToolCall, shouldHideAgent } from './constants'
+ import {
+   createAgentBlock,
+   extractPlanFromBuffer,
+   extractSpawnAgentResultContent,
+   findAgentTypeById,
+   insertPlanBlock,
+   nestBlockUnderParent,
+   transformAskUserBlocks,
+   updateToolBlockWithOutput,
+ } from './message-block-helpers'
+ import {
+   findMatchingSpawnAgent,
+   resolveSpawnAgentToReal,
+ } from './spawn-agent-matcher'
+ import {
+   destinationFromChunkEvent,
+   processTextChunk,
+ } from './stream-chunk-processor'
++import { applyToolInput } from './tool-input-blocks'
+ 
+ import type { AgentMode } from './constants'
+ import type { MessageUpdater } from './message-updater'
+ import type { StreamController } from '../hooks/stream-state'
+ import type { StreamStatus } from '../hooks/use-message-queue'
+ import type { ContentBlock, ToolContentBlock } from '../types/chat'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ import type {
+   PrintModeError,
+   PrintModeEvent as SDKEvent,
+   PrintModeFinish,
+   PrintModeSubagentFinish,
+   PrintModeSubagentStart,
+   PrintModeToolCall,
++  PrintModeToolInput,
+   PrintModeToolResult,
+ } from '@codebuff/common/types/print-mode'
+ import type { ToolName } from '@codebuff/sdk'
+ import type { MutableRefObject } from 'react'
+ 
+ export type SetStreamingAgentsFn = (
+   updater: (prev: Set<string>) => Set<string>,
+ ) => void
+ 
+ export type SetStreamStatusFn = (status: StreamStatus) => void
+ 
+ export type StreamChunkEvent =
+   | string
+   | {
+       type: 'subagent_chunk'
+       agentId: string
+       agentType: string
+       chunk: string
+     }
+   | {
+       type: 'reasoning_chunk'
+       agentId: string
+       ancestorRunIds: string[]
+       chunk: string
+     }
+@@ -96,50 +98,58 @@ export type ModeState = {
+ export type EventHandlerState = {
+   /** Reject late SDK callbacks after this run loses chat ownership. */
+   isActive?: () => boolean
+   streaming: StreamingState
+   message: MessageState
+   subagents: SubagentState
+   mode: ModeState
+   logger: Logger
+   setIsRetrying: (retrying: boolean) => void
+   onTotalCost?: (cost: number) => void
+ }
+ 
+ type TextDelta = { type: 'text' | 'reasoning'; text: string }
+ 
+ const hiddenToolNames = new Set<ToolName | 'spawn_agent_inline'>([
+   'spawn_agent_inline',
+   'end_turn',
+   'spawn_agents',
+ ])
+ 
+ const isHiddenToolName = (
+   toolName: string,
+ ): toolName is ToolName | 'spawn_agent_inline' =>
+   hiddenToolNames.has(toolName as ToolName | 'spawn_agent_inline')
+ 
++// Calls drawn as no card (hidden, asked of the user, or agent bookkeeping) or
++// as their own card get no preview either.
++const previewsToolInput = (toolName: string): boolean =>
++  !isHiddenToolName(toolName) &&
++  toolName !== 'ask_user' &&
++  toolName !== 'suggest_followups' &&
++  !canAgentHideToolCall(toolName)
++
+ const ensureStreaming = (state: EventHandlerState) => {
+   if (!state.message.hasReceivedContentRef.current) {
+     state.message.hasReceivedContentRef.current = true
+     state.streaming.setStreamStatus('streaming')
+   }
+ }
+ 
+ const appendRootChunk = (state: EventHandlerState, delta: TextDelta) => {
+   if (!delta.text) {
+     return
+   }
+ 
+   state.message.updater.appendRootText(delta)
+ 
+   if (
+     state.mode.agentMode === 'PLAN' &&
+     delta.type === 'text' &&
+     !state.streaming.streamRefs.state.planExtracted &&
+     state.streaming.streamRefs.state.rootStreamBuffer.includes('</PLAN>')
+   ) {
+     const rawPlan = extractPlanFromBuffer(
+       state.streaming.streamRefs.state.rootStreamBuffer,
+     )
+     if (rawPlan !== null) {
+       state.streaming.streamRefs.setters.setPlanExtracted(true)
+@@ -605,50 +615,67 @@ const handleStreamChunk = (
+   }
+ 
+   ensureStreaming(state)
+   // COD-757: the turn's time to first token (one null check after the first).
+   noteAdStreamChunk()
+   // Content is flowing (again) — clear any stream-interrupted retry status.
+   // Terminal paths (run completion, error, abort) already reset it in
+   // use-send-message/send-message, so the indicator can't outlive its run.
+   // (No-op when already false: the immer store returns the same state.)
+   state.setIsRetrying(false)
+ 
+   if (destination.type === 'root') {
+     if (destination.textType === 'text') {
+       state.streaming.streamRefs.setters.appendRootStreamBuffer(text)
+     }
+     state.streaming.streamRefs.setters.setRootStreamSeen(true)
+     appendRootChunk(state, { type: destination.textType, text })
+     return
+   }
+ 
+   state.message.updater.updateAiMessageBlocks((blocks) =>
+     processTextChunk(blocks, destination, text),
+   )
+ }
+ 
++/** Paints a tool call's arguments while the model writes them; the call's
++ *  tool_call event replaces the preview with its card. */
++export const createToolInputHandler = (state: EventHandlerState) =>
++  isolateUiHandler<PrintModeToolInput>(
++    state,
++    'tool_input',
++    (event) => event.type,
++    (event) => {
++      if (state.isActive?.() === false) return
++      if (!previewsToolInput(event.toolName)) return
++      if (!event.done) ensureStreaming(state)
++      state.message.updater.updateAiMessageBlocks((blocks) =>
++        applyToolInput(blocks, event),
++      )
++    },
++  )
++
+ export const createEventHandler = (state: EventHandlerState) =>
+   isolateUiHandler<SDKEvent>(
+     state,
+     'event',
+     (event) => event.type,
+     (event) => handleSdkEvent(state, event),
+   )
+ 
+ const handleSdkEvent = (state: EventHandlerState, event: SDKEvent): void => {
+   // A cancelled run may still report its final billed cost. Keep that
+   // accounting event, but reject every callback that could mutate the chat
+   // or shared streaming UI after ownership has moved to another run.
+   if (state.isActive?.() === false) {
+     if (event.type === 'finish') handleFinish(state, event)
+     return
+   }
+   return match(event)
+     .with({ type: 'subagent_start' }, (e) => handleSubagentStart(state, e))
+     .with({ type: 'subagent_finish' }, (e) => handleSubagentFinish(state, e))
+     .with({ type: 'tool_call' }, (e) => {
+       // COD-757: the tool's category, and an agent shell command for the
+       // post-click adoption watch. In memory only; never throws.
+       noteAdToolCall(
+         e.toolName,
+         e.toolName === 'run_terminal_command' &&
+diff --git a/cli/src/utils/tool-input-blocks.ts b/cli/src/utils/tool-input-blocks.ts
+new file mode 100644
+index 000000000..2c58223c3
+--- /dev/null
++++ b/cli/src/utils/tool-input-blocks.ts
+@@ -0,0 +1,57 @@
++import {
++  appendToolToAgentBlock,
++  closeNativeReasoningBlock,
++  removeToolInputPreviews,
++} from './block-operations'
++
++import type { ContentBlock, ToolInputContentBlock } from '../types/chat'
++import type { PrintModeToolInput } from '@codebuff/common/types/print-mode'
++
++const growPreview = (
++  blocks: ContentBlock[],
++  inputId: string,
++  delta: string,
++): ContentBlock[] => {
++  let changed = false
++  const next = blocks.map((block) => {
++    if (block.type === 'tool-input' && block.inputId === inputId) {
++      changed = true
++      return { ...block, text: block.text + delta }
++    }
++    if (block.type === 'agent' && block.blocks) {
++      const inner = growPreview(block.blocks, inputId, delta)
++      if (inner !== block.blocks) {
++        changed = true
++        return { ...block, blocks: inner }
++      }
++    }
++    return block
++  })
++  return changed ? next : blocks
++}
++
++/**
++ * Apply one `tool_input` event: start or grow the call's preview block, or
++ * drop it once the call is finished. The finished call's own `tool_call`
++ * event adds the real card.
++ */
++export const applyToolInput = (
++  blocks: ContentBlock[],
++  event: PrintModeToolInput,
++): ContentBlock[] => {
++  if (event.done) return removeToolInputPreviews(blocks, event.inputId)
++  const grown = growPreview(blocks, event.inputId, event.delta)
++  if (grown !== blocks) return grown
++  const preview: ToolInputContentBlock = {
++    type: 'tool-input',
++    inputId: event.inputId,
++    toolName: event.toolName,
++    text: event.delta,
++    agentId: event.agentId,
++  }
++  if (event.parentAgentId && event.agentId) {
++    const nested = appendToolToAgentBlock(blocks, event.agentId, preview)
++    if (nested !== blocks) return nested
++  }
++  return [...closeNativeReasoningBlock(blocks), preview]
++}
+diff --git a/common/src/desktop-cloud/live-preview.test.ts b/common/src/desktop-cloud/live-preview.test.ts
+new file mode 100644
+index 000000000..fb19db600
+--- /dev/null
++++ b/common/src/desktop-cloud/live-preview.test.ts
+@@ -0,0 +1,36 @@
++/**
++ * The preview's `tools` field is read by clients that ship apart from the
++ * Cloud worker that writes it (COD-1820). A reader that predates the field must
++ * still accept the frame, and a malformed one must not cost the text preview.
++ */
++import { expect, test } from 'bun:test'
++
++import { cloudPreviewToolInputs, validCloudPreview } from './live-preview'
++
++const preview = {
++  base: '12',
++  attempt: '10',
++  parts: [{ kind: 'text' as const, text: 'Writing it.' }],
++}
++
++test('a preview carrying calls being written still passes the parts check older readers run', () => {
++  const withTools = {
++    ...preview,
++    tools: [{ id: 'p1', toolName: 'write_file', input: '{"path":"a' }],
++  }
++  expect(validCloudPreview(withTools)).toBe(true)
++  expect(cloudPreviewToolInputs(withTools)).toEqual(withTools.tools)
++})
++
++test('malformed calls are dropped without touching the parts', () => {
++  for (const tools of [
++    'nope',
++    [{ id: 'p1', toolName: 'write_file' }],
++    [{ id: 'p1', toolName: 'write_file', input: 'x'.repeat(8 * 1024 + 1) }],
++  ]) {
++    const malformed = { ...preview, tools } as never
++    expect(validCloudPreview(malformed)).toBe(true)
++    expect(cloudPreviewToolInputs(malformed)).toEqual([])
++  }
++  expect(cloudPreviewToolInputs(preview)).toEqual([])
++})
+diff --git a/common/src/desktop-cloud/live-preview.ts b/common/src/desktop-cloud/live-preview.ts
+index bab08b2f2..a379dd2f8 100644
+--- a/common/src/desktop-cloud/live-preview.ts
++++ b/common/src/desktop-cloud/live-preview.ts
+@@ -1,33 +1,69 @@
+ /** Presentation only. Never persisted, used as context, or treated as a response receipt. */
+ export type CloudPreviewPart = { kind: 'text' | 'reasoning'; text: string }
++/** A tool call the model is still writing: its streamed name and argument
++ *  text so far. Display only, like the parts; the call's durable `tool_call`
++ *  event replaces it. `agentId` is set for a subagent's call. */
++export type CloudPreviewToolInput = {
++  id: string
++  toolName: string
++  input: string
++  agentId?: string
++}
+ export type CloudPreview = {
+   base: string
+   attempt: string
+   parts: CloudPreviewPart[]
++  /** Optional and validated apart from `parts`, so a reader that predates it
++   *  ignores it and one that finds it malformed still draws the parts. */
++  tools?: CloudPreviewToolInput[]
+ }
+ export const CLOUD_PREVIEW_MAX_CHARS = 64 * 1024
++/** Each call's argument text is cut to its head past this: the head holds the
++ *  fields a row is labelled by, and the preview is resent whole each time.
++ *  With the parts' cap, a full preview stays well under the realtime entry
++ *  limit (256 KB), past which the whole preview, text included, is dropped. */
++export const CLOUD_PREVIEW_TOOL_INPUT_MAX_CHARS = 8 * 1024
++export const CLOUD_PREVIEW_MAX_TOOLS = 4
++
++/** The preview's tool calls being written, or none when absent or malformed. */
++export function cloudPreviewToolInputs(
++  preview: CloudPreview | undefined,
++): CloudPreviewToolInput[] {
++  const tools: unknown = preview?.tools
++  if (!Array.isArray(tools) || tools.length > CLOUD_PREVIEW_MAX_TOOLS) return []
++  const valid = tools.every(
++    (tool) =>
++      tool &&
++      typeof tool.id === 'string' &&
++      typeof tool.toolName === 'string' &&
++      typeof tool.input === 'string' &&
++      tool.input.length <= CLOUD_PREVIEW_TOOL_INPUT_MAX_CHARS &&
++      (tool.agentId === undefined || typeof tool.agentId === 'string'),
++  )
++  return valid ? (tools as CloudPreviewToolInput[]) : []
++}
+ 
+ function validPreviewParts(parts: unknown): parts is CloudPreviewPart[] {
+   return (
+     Array.isArray(parts) &&
+     parts.length <= 128 &&
+     parts.every(
+       (part) =>
+         part &&
+         ['text', 'reasoning'].includes(part.kind) &&
+         typeof part.text === 'string',
+     ) &&
+     parts.reduce((n, part) => n + part.text.length, 0) <= CLOUD_PREVIEW_MAX_CHARS
+   )
+ }
+ 
+ export function validCloudPreview(value: unknown): value is CloudPreview {
+   if (!value || typeof value !== 'object') return false
+   const preview = value as CloudPreview
+   return (
+     typeof preview.base === 'string' &&
+     /^[1-9][0-9]{0,18}$/.test(preview.base) &&
+     typeof preview.attempt === 'string' &&
+     /^[1-9][0-9]{0,18}$/.test(preview.attempt) &&
+     validPreviewParts(preview.parts)
+   )
+diff --git a/common/src/types/contracts/llm.ts b/common/src/types/contracts/llm.ts
+index 3ccc395d1..2d30cb9db 100644
+--- a/common/src/types/contracts/llm.ts
++++ b/common/src/types/contracts/llm.ts
+@@ -18,50 +18,60 @@ import type z from 'zod/v4'
+  *    (connection cut mid-response — a server deploy or network drop).
+  *  - 'output-limit': the stream produced only reasoning and no usable answer,
+  *    either by reaching its output limit or by reporting a normal stop.
+  *  - 'provider-error': the provider reported a retryable failure (5xx, 429)
+  *    in band, mid-stream. */
+ export type StreamRecoverySource =
+   | 'stream-interrupted'
+   | 'output-limit'
+   | 'provider-error'
+ 
+ export type StreamChunk =
+   | {
+       type: 'text'
+       text: string
+       agentId?: string
+     }
+   | {
+       type: 'reasoning'
+       text: string
+       /** Provider metadata for the whole reasoning segment (e.g. OpenRouter
+        *  reasoning_details with thinking signatures), delivered on a final
+        *  empty-text chunk once the segment ends. Stored on the history's
+        *  reasoning part so the next request can replay it. */
+       providerOptions?: ProviderMetadata
+     }
++  | {
++      /** Argument text of a tool call the model is still writing, for
++       *  display only: the call runs from its `tool-call` chunk, which carries
++       *  the same id as `toolCallId`. The name is the one streamed, before any
++       *  repair or alias. */
++      type: 'tool-input'
++      id: string
++      toolName: string
++      delta: string
++    }
+   | Pick<
+       ToolCallPart,
+       'type' | 'toolCallId' | 'toolName' | 'input' | 'providerOptions'
+     >
+   | {
+       type: 'error'
+       message: string
+       /** When set, this is an auto-recovered stream ending rather than a
+        *  failure: consumers force another agent step so the model can
+        *  continue, instead of wrapping the message as a tool-call failure and
+        *  instead of the turn silently ending. */
+       source?: StreamRecoverySource
+       /** For a recovery: a user-facing summary of what failed, carried into
+        *  the error raised if the retries run out. */
+       detail?: string
+     }
+ 
+ export type CacheDebugUsageData = {
+   inputTokens: number
+   outputTokens: number
+   reasoningOutputTokens?: number
+   cachedInputTokens: number
+   totalTokens: number
+ }
+ 
+diff --git a/common/src/types/print-mode.ts b/common/src/types/print-mode.ts
+index 38da24b75..9722a19ac 100644
+--- a/common/src/types/print-mode.ts
++++ b/common/src/types/print-mode.ts
+@@ -85,40 +85,59 @@ export const printModeSubagentFinishSchema = z.object({
+   agentId: z.string(),
+   agentType: z.string(),
+   displayName: z.string(),
+   onlyChild: z.boolean(),
+   parentAgentId: z.string().optional(),
+   params: z.record(z.string(), z.any()).optional(),
+   prompt: z.string().optional(),
+ })
+ export type PrintModeSubagentFinish = z.infer<
+   typeof printModeSubagentFinishSchema
+ >
+ 
+ export const printModeReasoningDeltaSchema = z.object({
+   type: z.literal('reasoning_delta'),
+   text: z.string(),
+   ancestorRunIds: z.string().array(),
+   runId: z.string(),
+   /** The reasoning agent's stable id (matches subagent_start/subagent_chunk
+    *  agentId), so consumers can attribute reasoning to the right agent. */
+   agentId: z.string(),
+ })
+ export type PrintModeReasoningDelta = z.infer<
+   typeof printModeReasoningDeltaSchema
+ >
+ 
++/** A tool call's arguments as the model writes them. Display only, never
++ *  input: the call runs, and its `tool_call` event follows under a different
++ *  id, once the arguments are complete. `done` ends the preview, sent for
++ *  every call that started, whether or not a `tool_call` follows. The SDK
++ *  hands these to `handleToolInput` alone, never to `handleEvent`. */
++export const printModeToolInputSchema = z.object({
++  type: z.literal('tool_input'),
++  /** The provider's id for the call being written. */
++  inputId: z.string(),
++  toolName: z.string(),
++  /** Argument text appended since the last event for this call. */
++  delta: z.string(),
++  done: z.boolean().optional(),
++  agentId: z.string().optional(),
++  parentAgentId: z.string().optional(),
++})
++export type PrintModeToolInput = z.infer<typeof printModeToolInputSchema>
++
+ export const printModeEventSchema = z.discriminatedUnion('type', [
+   printModeDownloadStatusSchema,
+   printModeErrorSchema,
+   printModeFinishSchema,
+   printModeStartSchema,
+   printModeSubagentFinishSchema,
+   printModeSubagentStartSchema,
+   printModeTextSchema,
+   printModeToolCallSchema,
+   printModeToolResultSchema,
++  printModeToolInputSchema,
+ 
+   printModeReasoningDeltaSchema,
+ ])
+ 
+ export type PrintModeEvent = z.infer<typeof printModeEventSchema>
+diff --git a/common/src/util/__tests__/partial-tool-input.test.ts b/common/src/util/__tests__/partial-tool-input.test.ts
+new file mode 100644
+index 000000000..d58703815
+--- /dev/null
++++ b/common/src/util/__tests__/partial-tool-input.test.ts
+@@ -0,0 +1,61 @@
++import { describe, expect, test } from 'bun:test'
++
++import {
++  formatPartialToolInput,
++  parsePartialToolInput,
++} from '../partial-tool-input'
++
++describe('parsePartialToolInput', () => {
++  test('every prefix of a write_file call parses, and the content only grows', () => {
++    const full = JSON.stringify({
++      path: 'src/a.ts',
++      content: 'const a = "x\\\\y"\n\tconst b = é\n',
++      instructions: ['one', 'two'],
++      overwrite: true,
++    })
++    let content = ''
++    for (let end = 0; end <= full.length; end++) {
++      const input = parsePartialToolInput(full.slice(0, end))
++      if (end > 0) expect(input).toBeDefined()
++      const next = input?.content
++      if (typeof next === 'string') {
++        expect(next.startsWith(content)).toBe(true)
++        content = next
++      }
++    }
++    expect(parsePartialToolInput(full)).toEqual(JSON.parse(full))
++  })
++
++  test('a string value still being written is kept; a key still being written is not', () => {
++    expect(parsePartialToolInput('{"path":"src/a.ts","content":"line 1\\nli')).toEqual({
++      path: 'src/a.ts',
++      content: 'line 1\nli',
++    })
++    expect(parsePartialToolInput('{"path":"src/a.ts","cont')).toEqual({
++      path: 'src/a.ts',
++    })
++    expect(parsePartialToolInput('{"path":"src/a.ts","content":')).toEqual({
++      path: 'src/a.ts',
++    })
++  })
++
++  test('an escape cut in half is dropped rather than misread', () => {
++    expect(parsePartialToolInput('{"c":"a\\')).toEqual({ c: 'a' })
++    expect(parsePartialToolInput('{"c":"a\\u00')).toEqual({ c: 'a' })
++    expect(parsePartialToolInput('{"c":"a\\u00e9b')).toEqual({ c: 'aéb' })
++  })
++
++  test('arguments that are not an object give nothing', () => {
++    expect(parsePartialToolInput('')).toBeUndefined()
++    expect(parsePartialToolInput('["a"')).toBeUndefined()
++    expect(parsePartialToolInput('not json')).toBeUndefined()
++  })
++})
++
++describe('formatPartialToolInput', () => {
++  test('shows string fields as written, newlines included', () => {
++    expect(
++      formatPartialToolInput('{"path":"a.ts","content":"x\\ny","n":2,'),
++    ).toBe('path: a.ts\ncontent: x\ny\nn: 2')
++  })
++})
+diff --git a/common/src/util/axiom-only-log.ts b/common/src/util/axiom-only-log.ts
+index d12d30bef..fe848ba26 100644
+--- a/common/src/util/axiom-only-log.ts
++++ b/common/src/util/axiom-only-log.ts
+@@ -37,50 +37,55 @@ import type { SponsorBreakEvent } from '../ads/sponsor-break-events'
+  * useful numeric/string/boolean metadata without becoming product events or
+  * providing a general redaction bypass. Unknown fields and unexpected value
+  * types are always discarded.
+  */
+ 
+ export const CONTEXT_PRUNING_COMPLETED_EVENT =
+   'context_pruning.completed' as const
+ 
+ /** Stream-cut / output-limit recovery (sdk/src/impl/stream-interruption.ts,
+  *  packages/agent-runtime/src/tools/stream-parser.ts). `metric` distinguishes
+  *  the log sites (stream_recovery_detected / _rescued) that share this one
+  *  allowlisted event — `_gave_up` logs at error level, which ships its
+  *  scalar fields (CLI error sanitizer) and doesn't need the allowlist. */
+ export const STREAM_RECOVERY_EVENT = 'stream_recovery' as const
+ /** A file edit was refused because it looked cut off mid-generation
+  *  (packages/agent-runtime/src/util/truncated-write-guard.ts). `metric`
+  *  distinguishes truncated tool-call arguments from a write_file that would
+  *  replace a file with a cut-off copy of itself. Content-free: sizes, tool and
+  *  model names only, never a path or file content. */
+ export const FILE_WRITE_GUARD_EVENT = 'file_write_guard' as const
+ /** A tool call the SDK repaired before running it (sdk/src/impl/llm.ts): arguments a repair in
+  *  common/src/tools/repair-tool-json.ts made parse (`arguments_repaired`, with the repair names),
+  *  or an invented tool name run as the real tool (`tool_renamed`, with the alias). Names only,
+  *  never the arguments. */
+ export const TOOL_CALL_REPAIR_EVENT = 'tool_call_repair' as const
++/** A native tool call that followed the model's text, timed from its last text
++ *  delta to the finished call (packages/agent-runtime/src/tools/tool-input-stream.ts):
++ *  the stretch the transcript stood still before tool arguments were painted
++ *  as they streamed (COD-1820). Sizes and times only, never the arguments. */
++export const TOOL_CALL_WRITE_EVENT = 'tool_call_write' as const
+ /** A compaction the mechanical pass did not apply: it threw (the live request
+  *  alone over budget), could not shrink the history, or would have left the
+  *  run back at the threshold that triggered it. Content-free: a fixed
+  *  `error_kind`, never the message. */
+ export const MECHANICAL_COMPACTION_SKIPPED_EVENT =
+   'mechanical_compaction.skipped' as const
+ /** The runtime's mechanical compaction (packages/agent-runtime/src/compact-history.ts).
+  *  Shares its field names
+  *  with `context_pruning.completed`. Content-free sizes and counts only. */
+ export const CONTEXT_COMPACTION_COMPLETED_EVENT =
+   'context_compaction_completed' as const
+ /** The runtime reminded a model that its to-do list had not moved for several
+  *  tool calls (packages/agent-runtime/src/util/todo-progress-reminder.ts).
+  *  Counts and labels only, never the to-dos or a user id. */
+ export const TODO_PROGRESS_REMINDER_EVENT = 'todo_progress_reminder' as const
+ /** A turn sitting on repeated rejected edits to the same file
+  *  (packages/agent-runtime/src/util/file-edit-loop.ts), emitted for
+  *  MEASUREMENT: it never stops a turn. `strictConsecutive` and `guardEligible`
+  *  are what the stopping guard scored at the same moment, so the share of
+  *  loops it does not see is a division rather than a guess, and
+  *  `varied`/`interleaved`/`mixedStep` say which of its three preconditions the
+  *  episode broke. Counts and labels only, never a path, an edit or a user id. */
+ export const FILE_EDIT_LOOP_EVENT = 'file_edit_loop' as const
+ /** The runtime reminded a model, as its turn was ending, to report a Gravity
+  *  integration it had been recommended and then edited files for
+@@ -382,50 +387,66 @@ const STREAM_RECOVERY_FIELDS = {
+   consecutive: 'number',
+   /** A 'provider-error' recovery's HTTP status (502, 429, ...). */
+   statusCode: 'number',
+ } as const satisfies AxiomOnlyFieldSchema
+ 
+ const FILE_WRITE_GUARD_FIELDS = {
+   metric: 'string',
+   toolName: 'string',
+   model: 'string',
+   agentId: 'string',
+   runId: 'string',
+   receivedChars: 'number',
+   oldLines: 'number',
+   newLines: 'number',
+   openBrackets: 'number',
+ } as const satisfies AxiomOnlyFieldSchema
+ 
+ const TOOL_CALL_REPAIR_FIELDS = {
+   metric: 'string',
+   toolName: 'string',
+   repair: 'string',
+   alias: 'string',
+   model: 'string',
+ } as const satisfies AxiomOnlyFieldSchema
+ 
++const TOOL_CALL_WRITE_FIELDS = {
++  model: 'string',
++  agent_id: 'string',
++  tool_name: 'string',
++  /** Last text delta to the finished tool call. */
++  gap_ms: 'number',
++  /** First streamed argument delta to the finished call; absent when the
++   *  provider sent the call whole. */
++  write_ms: 'number',
++  arg_chars: 'number',
++  /** Estimated (three characters a token), not the provider's count. */
++  arg_tokens: 'number',
++  /** Whether the arguments arrived as deltas the clients can paint. */
++  streamed: 'boolean',
++} as const satisfies AxiomOnlyFieldSchema
++
+ const MECHANICAL_COMPACTION_SKIPPED_FIELDS = {
+   model: 'string',
+   agent_run_id: 'string',
+   trigger_reason: 'string',
+   /** `no_shrink`, `above_low_water` (the pass would have landed back at its
+    *  own trigger), `over_budget` (the live request alone does not fit) or
+    *  `error`. */
+   error_kind: 'string',
+   error_name: 'string',
+   context_token_count: 'number',
+   max_context_length: 'number',
+   /** What an `above_low_water` pass would have left behind; absent otherwise. */
+   post_tokens: 'number',
+ } as const satisfies AxiomOnlyFieldSchema
+ 
+ const COMPACTION_CORRELATION_FIELDS = {
+   compaction_version: 'string',
+   compaction_root_version: 'string',
+   compaction_root_run_id: 'string',
+   trace_session_id: 'string',
+   compaction_id: 'string',
+   summary_id: 'string',
+   /** 'true' when the run's prompt continues work the user already asked for
+    *  (a drained Cloud turn's resume, a mission pass); absent otherwise. */
+   continuation_prompt: 'string',
+@@ -1481,50 +1502,51 @@ const ADS_SPONSOR_BREAK_FIELDS = {
+   method: 'string',
+   /**
+    * How long the break held the screen, clamped to an hour. Absent means
+    * UNKNOWN and is never reconstructed from timestamps -- the same rule
+    * `render_delay_ms` follows.
+    */
+   dwell_ms: 'number',
+   dismiss_lock_ms: 'number',
+   lock_completed: 'boolean',
+   // COD-365 hygiene, required on every client ads event by the CI guard.
+   client_event_id: 'string',
+   client_family: 'string',
+   sample_rate: 'number',
+ } as const satisfies AxiomOnlyFieldSchema
+ 
+ export const ADS_SPONSOR_BREAK_FIELD_NAMES: readonly string[] = Object.keys(
+   ADS_SPONSOR_BREAK_FIELDS,
+ )
+ 
+ export type AxiomOnlyLogEvent = {
+   event:
+     | typeof CONTEXT_PRUNING_COMPLETED_EVENT
+     | typeof STREAM_RECOVERY_EVENT
+     | typeof FILE_WRITE_GUARD_EVENT
+     | typeof TOOL_CALL_REPAIR_EVENT
++    | typeof TOOL_CALL_WRITE_EVENT
+     | typeof MECHANICAL_COMPACTION_SKIPPED_EVENT
+     | typeof CONTEXT_COMPACTION_COMPLETED_EVENT
+     | typeof COMPACTION_FOLLOWUP_EVENT
+     | typeof COMPACTION_SUMMARY_EVENT
+     | typeof TURN_REVIEW_EVENT
+     | typeof COMPACTION_ATTEMPT_EVENT
+     | typeof COMPACTION_REQUEST_USAGE_EVENT
+     | typeof COMPACTION_FIRST_OUTPUT_EVENT
+     | typeof TODO_PROGRESS_REMINDER_EVENT
+     | typeof FILE_EDIT_LOOP_EVENT
+     | typeof GRAVITY_REPORT_NUDGE_EVENT
+     | typeof ADS_FETCH_COMPLETED_EVENT
+     | typeof ADS_FIRST_PARTY_DECISION_EVENT
+     | typeof ADS_FIRST_PARTY_SETTLEMENT_EVENT
+     | typeof ADS_FIRST_PARTY_VIEW_ACK_EVENT
+     | typeof ADS_FIRST_PARTY_CLICK_RECORDED_EVENT
+     | typeof ADS_FIRST_PARTY_IMPRESSION_RECORDED_EVENT
+     | typeof ADS_EXTERNAL_CONVERSION_POSTBACK_EVENT
+     | typeof ADS_CAMPAIGN_INGRESS_EVIDENCE_EVENT
+     | typeof ADS_ADVERTISER_REPORTING_READ_EVENT
+     | typeof ADS_MCP_TOOL_CALL_EVENT
+     | typeof AD_CLICK_IVT_SCORED_EVENT
+     | typeof PAID_API_REQUEST_EVENT
+     | typeof ADS_REQUEST_REJECTED_EVENT
+     | typeof ADS_SHOWCASE_PRESENTED_EVENT
+@@ -1577,50 +1599,56 @@ export function getAxiomOnlyLogEvent(
+ 
+   if (eventName === CONTEXT_PRUNING_COMPLETED_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(record, CONTEXT_PRUNING_FIELDS),
+     }
+   }
+   if (eventName === STREAM_RECOVERY_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(record, STREAM_RECOVERY_FIELDS),
+     }
+   }
+   if (eventName === FILE_WRITE_GUARD_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(record, FILE_WRITE_GUARD_FIELDS),
+     }
+   }
+   if (eventName === TOOL_CALL_REPAIR_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(record, TOOL_CALL_REPAIR_FIELDS),
+     }
+   }
++  if (eventName === TOOL_CALL_WRITE_EVENT) {
++    return {
++      event: eventName,
++      data: sanitizeAllowlistedFields(record, TOOL_CALL_WRITE_FIELDS),
++    }
++  }
+   if (eventName === MECHANICAL_COMPACTION_SKIPPED_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(
+         record,
+         MECHANICAL_COMPACTION_SKIPPED_FIELDS,
+       ),
+     }
+   }
+   if (eventName === CONTEXT_COMPACTION_COMPLETED_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(
+         record,
+         CONTEXT_COMPACTION_COMPLETED_FIELDS,
+       ),
+     }
+   }
+   if (eventName === COMPACTION_FOLLOWUP_EVENT) {
+     return {
+       event: eventName,
+       data: sanitizeAllowlistedFields(record, COMPACTION_FOLLOWUP_FIELDS),
+     }
+   }
+   if (eventName === COMPACTION_SUMMARY_EVENT) {
+diff --git a/common/src/util/partial-tool-input.ts b/common/src/util/partial-tool-input.ts
+new file mode 100644
+index 000000000..172464c3f
+--- /dev/null
++++ b/common/src/util/partial-tool-input.ts
+@@ -0,0 +1,96 @@
++/**
++ * The fields of a tool call's JSON arguments while the model is still writing
++ * them, for display only. A string value still being written is kept as far
++ * as it goes, so a file's content grows on screen; a key or number still being
++ * written is left out until it completes. Never run a tool on the result: the
++ * call's finished arguments are the only input.
++ */
++export function parsePartialToolInput(
++  text: string,
++): Record<string, unknown> | undefined {
++  const stack: ('{' | '[')[] = []
++  // The longest prefix that closes into valid JSON, with the stack at that point.
++  let safeEnd = 0
++  let safeStack: ('{' | '[')[] = []
++  let inString = false
++  let stringIsValue = false
++  let escapeAt = -1
++  // The last structural character outside a string, which says whether the
++  // next string is an object key.
++  let previous = ''
++
++  const markSafe = (end: number) => {
++    safeEnd = end
++    safeStack = [...stack]
++  }
++
++  for (let i = 0; i < text.length; i++) {
++    const char = text[i]!
++    if (inString) {
++      if (escapeAt >= 0) {
++        // A \uXXXX escape spans four more characters.
++        if (text[escapeAt + 1] === 'u' && i - escapeAt < 5) continue
++        escapeAt = -1
++      } else if (char === '\\') {
++        escapeAt = i
++      } else if (char === '"') {
++        inString = false
++        previous = '"'
++        if (stringIsValue) markSafe(i + 1)
++      }
++      continue
++    }
++    if (char === '"') {
++      inString = true
++      stringIsValue = stack.at(-1) !== '{' || previous === ':'
++    } else if (char === '{' || char === '[') {
++      stack.push(char)
++      previous = char
++      markSafe(i + 1)
++    } else if (char === '}' || char === ']') {
++      stack.pop()
++      previous = char
++      markSafe(i + 1)
++    } else if (char === ',') {
++      previous = char
++      markSafe(i)
++    } else if (char === ':') {
++      previous = char
++    }
++  }
++
++  let closed: string
++  if (inString && stringIsValue) {
++    const end = escapeAt >= 0 ? escapeAt : text.length
++    closed = text.slice(0, end) + '"' + closers(stack)
++  } else {
++    closed = text.slice(0, safeEnd) + closers(safeStack)
++  }
++  try {
++    const value: unknown = JSON.parse(closed)
++    return value && typeof value === 'object' && !Array.isArray(value)
++      ? (value as Record<string, unknown>)
++      : undefined
++  } catch {
++    return undefined
++  }
++}
++
++function closers(stack: ('{' | '[')[]): string {
++  return stack
++    .map((open) => (open === '{' ? '}' : ']'))
++    .reverse()
++    .join('')
++}
++
++/** One `key: value` line per field, strings as written (newlines kept), for a
++ *  text preview of arguments still being written. */
++export function formatPartialToolInput(text: string): string {
++  const input = parsePartialToolInput(text)
++  if (!input) return text
++  return Object.entries(input)
++    .map(([key, value]) =>
++      `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`,
++    )
++    .join('\n')
++}
+diff --git a/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts b/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
+index bf1f86052..03e3495db 100644
+--- a/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
++++ b/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
+@@ -112,50 +112,73 @@ describe('compactContext in loopAgentSteps', () => {
+       toolCallId: 'old-read',
+       content: [
+         {
+           type: 'json',
+           value: [{ path: 'big.ts', content: body.repeat(10_000) }],
+         },
+       ],
+     },
+   ]
+ 
+   /** The last assistant message landed `gapMinutes` before the live prompt. */
+   const idleHistory = (gapMinutes: number): Message[] => [
+     { ...userMessage('the first request'), sentAt: 1_000_000 },
+     ...bulkyRead(),
+     {
+       ...assistantMessage('DISTINCTIVE PRIOR ANSWER '.repeat(100)),
+       sentAt: 1_000_000,
+     },
+     {
+       ...userMessage('the live question'),
+       tags: ['USER_PROMPT'],
+       sentAt: 1_000_000 + gapMinutes * MINUTE,
+     },
+   ]
+ 
++  /** The turn is under way: the agent answered its prompt with a read. */
++  const midTurn = (history: Message[]): Message[] => [
++    ...history,
++    {
++      role: 'assistant',
++      content: [
++        {
++          type: 'tool-call',
++          toolCallId: 'live-read',
++          toolName: 'read_files',
++          input: { paths: ['live.ts'] },
++        },
++      ],
++      sentAt: 1_000_000,
++    },
++    {
++      role: 'tool',
++      toolName: 'read_files',
++      toolCallId: 'live-read',
++      content: [{ type: 'json', value: [{ path: 'live.ts', content: 'x' }] }],
++    },
++  ]
++
+   /** The provider's count for the last response, as the saved state holds it. */
+   const measured = (tokens: number) => ({
+     contextTokenBaseline: {
+       model: baseTemplate.model,
+       tokens,
+       estimatedTokens: tokens,
+       scale: 1,
+     },
+   })
+ 
+   /** A summary covering everything before the live question. */
+   const readySummary = (history: Message[]): ConversationSummary => ({
+     id: 'ready-summary',
+     text: SUMMARY_TEXT,
+     coveredMessages: history.length - 1,
+     anchor: messageFingerprint(history[history.length - 2]),
+     contextTokens: 55_000,
+     createdAt: 1,
+   })
+ 
+   const runLoop = async (
+     template: AgentTemplate,
+     messageHistory: Message[],
+     options: {
+       prompt?: string
+@@ -723,73 +746,73 @@ describe('compactContext in loopAgentSteps', () => {
+         JSON.stringify(first.agentState.messageHistory),
+       )
+       const lastAssistant = persisted.findLast((m) => m.role === 'assistant')!
+       seenMessages = []
+       await runLoop(optedIn, [
+         ...persisted,
+         {
+           ...userMessage('a question an hour later'),
+           tags: ['USER_PROMPT'],
+           sentAt: (lastAssistant.sentAt ?? 0) + 60 * MINUTE,
+         },
+       ])
+       const sent = joined(seenMessages[0])
+       expect(sent).toContain('MODEL SUMMARY')
+       expect(sent).toContain('a question an hour later')
+       expect(sent).not.toContain('BULKY FILE BODY')
+     })
+   })
+ 
+   describe('at the context limit', () => {
+     const smallBudget = {
+       ...baseTemplate,
+       compactContext: { maxContextLength: 4096 },
+     } as AgentTemplate
+ 
+-    it('makes a summary now when none is ready, then swaps it in', async () => {
+-      const result = await runLoop(smallBudget, idleHistory(0), {
++    it('makes a summary now mid-turn when none is ready, then swaps it in', async () => {
++      const result = await runLoop(smallBudget, midTurn(idleHistory(0)), {
+         state: measured(60_000),
+       })
+       expect(result.output.type).not.toBe('error')
+       expect(summaryRequests).toHaveLength(1)
++      expect(order[0]).toBe('summary')
+       // It summarized the full history...
+       expect(JSON.stringify(summaryRequests[0])).toContain('BULKY FILE BODY')
+       // ...and the agent's request carries only the summary.
+       const sent = joined(seenMessages[0])
+       expect(sent).toContain('MODEL SUMMARY')
+       expect(sent).not.toContain('BULKY FILE BODY')
+     })
+ 
+-    it("keeps the turn's own request after a summary made for it", async () => {
++    it("keeps the turn's own request after compacting for it", async () => {
+       // Without this, the request lived only inside the summary, and an edit
+       // of it later could not find it and cleared the whole chat.
+       const result = await runLoop(smallBudget, idleHistory(0).slice(0, -1), {
+         prompt: 'THE NEW REQUEST',
+         state: measured(60_000),
+       })
+-      expect(summaryRequests).toHaveLength(1)
+-      expect(JSON.stringify(summaryRequests[0])).toContain('THE NEW REQUEST')
++      expect(order[0]).toBe('agent')
+       const sent = seenMessages[0]
+       expect(textOf(sent[1])).toContain('<conversation_summary>')
+       expect(textOf(sent[2])).toBe('THE NEW REQUEST')
+       expect(
+         result.agentState.messageHistory.filter((m) =>
+           m.tags?.includes('USER_PROMPT'),
+         ),
+       ).toHaveLength(1)
+     })
+ 
+     it('decides on the provider count only, never a text estimate', async () => {
+       // ~55k of text and no count for it: no decision until a response.
+       await runLoop(smallBudget, idleHistory(0), { reportedInput: null })
+       await settle()
+       expect(summaryRequests).toHaveLength(0)
+       expect(JSON.stringify(seenMessages[0])).toContain('BULKY FILE BODY')
+     })
+ 
+     it('uses a ready summary while a newer one is still in progress', async () => {
+       // The newer summary never finishes: waiting for it would hang the run.
+       conversationSummaries('thread-1:test-agent-id').start(
+         70_000,
+         () => new Promise(() => {}),
+       )
+       const history = idleHistory(0)
+@@ -811,111 +834,262 @@ describe('compactContext in loopAgentSteps', () => {
+     it('uses a ready summary without waiting for a new one', async () => {
+       const history = idleHistory(0)
+       const budget = {
+         ...baseTemplate,
+         compactContext: { maxContextLength: 60_000 },
+       } as AgentTemplate
+       await runLoop(budget, history, {
+         state: {
+           compactionSummary: readySummary(history),
+           ...measured(55_000),
+         },
+       })
+       expect(summaryRequests).toHaveLength(0)
+       const sent = joined(seenMessages[0])
+       expect(sent).toContain('MODEL SUMMARY')
+       expect(sent).toContain('the live question')
+     })
+ 
+     describe('when no summary can be made', () => {
+       const firstLine = (output: { type: string; message?: string }) =>
+         output.message?.split('\n')[0]
+ 
+       it('points a hosted run at a larger-context model', async () => {
+         summaryFails = true
+         const logged: any[] = []
+-        const result = await runLoop(smallBudget, idleHistory(0), {
++        const result = await runLoop(smallBudget, midTurn(idleHistory(0)), {
+           logged,
+           state: measured(60_000),
+         })
+         expect(seenMessages).toHaveLength(0)
+         const summary = logged.find(
+           (row) => row.axiomEvent === 'compaction_summary',
+         )
+         expect(summary).toMatchObject({ outcome: 'failed' })
+         expect(
+           logged.find((row) => row.axiomEvent === 'context_compaction.attempt'),
+         ).toMatchObject({
+           outcome: 'failed',
+           summary_id: summary.summary_id,
+           generated_foreground: true,
+         })
+         expect(firstLine(result.output)).toBe(
+           "Agent run error: Compaction could not bring this conversation under the model's 4,096-token context budget. History has been preserved. Start a new thread, or switch to a model with a larger context window.",
+         )
+       })
+ 
+       it('keeps the context window hint for a BYOK run', async () => {
+         summaryFails = true
+-        const result = await runLoop(smallBudget, idleHistory(0), {
++        const result = await runLoop(smallBudget, midTurn(idleHistory(0)), {
+           state: measured(60_000),
+           runtimeOverrides: {
+             startAgentRun: async () => `${BYOK_RUN_ID_PREFIX}test-run`,
+           },
+         })
+         expect(firstLine(result.output)).toBe(
+           "Agent run error: Compaction could not bring this conversation under the model's 4,096-token context budget. History has been preserved. Start a new thread, or give a BYOK connection a larger context window if its model supports one.",
+         )
+       })
+     })
+ 
+     it('keeps no message the size guard refused', async () => {
+       const first = await runLoop(smallBudget, [], {
+         prompt: 'REFUSED PROMPT BODY '.repeat(2_000),
+       })
+       expect(seenMessages).toHaveLength(0)
+       expect(first.agentState.messageHistory).toHaveLength(1)
+       expect(textOf(first.agentState.messageHistory[0])).toContain(
+         USER_PROMPT_REFUSED_NOTE,
+       )
+     })
+ 
+     it('gives a refused mid-turn steering message the refusal note', async () => {
+       const result = await runLoop(smallBudget, [], {
+         prompt: 'hello',
+         runtimeOverrides: {
+           drainSteeringMessages: async () => [
+             'REFUSED STEERING '.repeat(2_000),
+           ],
+         },
+       })
+       const history = result.agentState.messageHistory
+       expect(textOf(history.at(-1)!)).toContain(USER_PROMPT_REFUSED_NOTE)
+       expect(JSON.stringify(history)).not.toContain('REFUSED STEERING')
+     })
+   })
+ 
++  // COD-1817: web turns waited p50 109-234 s for a summary before their first
++  // token (6 h to 12:21 PT, 2026-11-28). A turn's first request never waits
++  // on a summary it has to make.
++  describe("before the turn's first response", () => {
++    const smallBudget = {
++      ...baseTemplate,
++      compactContext: { maxContextLength: 4096 },
++    } as AgentTemplate
++    const attemptOf = (logged: any[]) =>
++      logged.find((row) => row.axiomEvent === 'context_compaction.attempt')
++
++    it('answers first, without a summary, when none is ready', async () => {
++      const logged: any[] = []
++      const budget = {
++        ...baseTemplate,
++        compactContext: { maxContextLength: 60_000 },
++      } as AgentTemplate
++      const result = await runLoop(budget, idleHistory(0), {
++        logged,
++        state: measured(55_000),
++      })
++      expect(result.output.type).not.toBe('error')
++      expect(order[0]).toBe('agent')
++      expect(JSON.stringify(seenMessages[0])).toContain('BULKY FILE BODY')
++      expect(attemptOf(logged)).toMatchObject({
++        trigger_reason: 'context_limit',
++        outcome: 'noop',
++        generated_foreground: false,
++        mechanical: false,
++      })
++    })
++
++    it('applies a ready summary over the hard budget before shrinking', async () => {
++      const logged: any[] = []
++      const history = idleHistory(0)
++      await runLoop(smallBudget, history, {
++        logged,
++        state: {
++          compactionSummary: readySummary(history),
++          ...measured(60_000),
++        },
++      })
++      expect(order[0]).toBe('agent')
++      expect(joined(seenMessages[0])).toContain('MODEL SUMMARY')
++      expect(attemptOf(logged)).toMatchObject({
++        outcome: 'applied',
++        summary_id: 'ready-summary',
++        mechanical: false,
++      })
++    })
++
++    it("keeps the turn's own request after a mid-turn summary", async () => {
++      // Without this, the request lived only inside the summary, and an edit
++      // of it later could not find it and cleared the whole chat.
++      summaryDelayMs = 30
++      const multiStep = {
++        ...optedIn,
++        toolNames: ['read_files', 'end_turn'],
++      } as AgentTemplate
++      let call = 0
++      const result = await runLoop(multiStep, idleHistory(0).slice(0, -1), {
++        prompt: 'THE NEW REQUEST',
++        reportedInput: (n) => [250_000, 330_000, 20_000][n - 1] ?? 20_000,
++        state: { stepsRemaining: 10 },
++        step: () => {
++          call++
++          return [
++            call >= 3
++              ? createToolCallChunk('end_turn', {})
++              : createToolCallChunk('read_files', { paths: [`f${call}.ts`] }),
++          ]
++        },
++      })
++      expect(order).toEqual(['agent', 'agent', 'summary', 'agent'])
++      const sent = seenMessages[2]
++      const summaryAt = sent.findIndex((m) =>
++        textOf(m).includes('<conversation_summary>'),
++      )
++      expect(summaryAt).toBeGreaterThanOrEqual(0)
++      expect(textOf(sent[summaryAt + 1])).toBe('THE NEW REQUEST')
++      expect(
++        result.agentState.messageHistory.filter((m) =>
++          m.tags?.includes('USER_PROMPT'),
++        ),
++      ).toHaveLength(1)
++    })
++
++    it('shrinks a turn over the hard budget without a model call', async () => {
++      const logged: any[] = []
++      const result = await runLoop(smallBudget, idleHistory(0), {
++        logged,
++        state: measured(60_000),
++      })
++      expect(result.output.type).not.toBe('error')
++      expect(order[0]).toBe('agent')
++      const sent = JSON.stringify(seenMessages[0])
++      expect(sent).toContain('the live question')
++      expect(sent).not.toContain('BULKY FILE BODY')
++      expect(attemptOf(logged)).toMatchObject({
++        outcome: 'applied',
++        generated_foreground: false,
++        mechanical: true,
++      })
++      expect(
++        logged.filter(
++          (row) => row.axiomEvent === 'context_compaction_completed',
++        ),
++      ).toEqual([
++        expect.objectContaining({
++          trigger_reason: 'context_limit',
++          mid_turn: false,
++          mechanical: true,
++        }),
++      ])
++    })
++
++    it('shrinks a new prompt that takes the request over the budget', async () => {
++      // The last response was small; what was added since is not.
++      const result = await runLoop(smallBudget, idleHistory(0), {
++        state: measured(1_000),
++      })
++      expect(result.output.type).not.toBe('error')
++      expect(order[0]).toBe('agent')
++      expect(JSON.stringify(seenMessages[0])).not.toContain('BULKY FILE BODY')
++    })
++
++    it('ends every turn clearly when the fixed prompt alone is over the budget', async () => {
++      const oversized = {
++        ...smallBudget,
++        systemPrompt: 'Follow the project conventions. '.repeat(1_000),
++      } as AgentTemplate
++      const overBudget =
++        "Agent run error: Compaction could not bring this conversation under the model's 4,096-token context budget."
++      const first = await runLoop(oversized, idleHistory(0), {
++        state: measured(60_000),
++      })
++      expect((first.output as { message?: string }).message).toStartWith(
++        overBudget,
++      )
++      const second = await runLoop(oversized, first.agentState.messageHistory, {
++        prompt: 'try again',
++        state: first.agentState,
++      })
++      expect((second.output as { message?: string }).message).toStartWith(
++        overBudget,
++      )
++      await settle()
++      expect(order).toEqual([])
++    })
++  })
++
+   // Measured 2026-11-10: 416k mid-turn summaries a day, ~107k applied. A
+   // mid-turn summary is made only in the band the limit reads from.
+   describe('the near-limit band', () => {
+     /** A turn of read_files steps whose last step ends it. */
+     const multiStep = {
+       ...optedIn,
+       toolNames: ['read_files', 'end_turn'],
+     } as AgentTemplate
+     const stepsOf = (count: number) => {
+       let call = 0
+       return () => {
+         call++
+         return [
+           { type: 'text' as const, text: `STEP ${call} OUTPUT` },
+           call >= count
+             ? createToolCallChunk('end_turn', {})
+             : createToolCallChunk('read_files', { paths: [`f${call}.ts`] }),
+         ]
+       }
+     }
+     const sizes =
+       (...tokens: number[]) =>
+       (call: number) =>
+         tokens[call - 1] ?? tokens.at(-1)!
+     const wait = (ms: number) =>
+@@ -1271,68 +1445,68 @@ describe('compactContext in loopAgentSteps', () => {
+             'Your session ended before this request started. Send your message again to start a new one.',
+         })
+         expect(seenMessages).toHaveLength(0)
+         expect(joined(result.agentState.messageHistory)).not.toContain(
+           'MODEL SUMMARY',
+         )
+         expect(
+           logged.find((row) => row.axiomEvent === 'compaction_summary'),
+         ).toMatchObject({ trigger_reason: 'manual', outcome: 'failed' })
+         expect(
+           logged.find((row) => row.axiomEvent === 'context_compaction.attempt'),
+         ).toMatchObject({ trigger_reason: 'manual', outcome: 'failed' })
+       })
+ 
+       it('still ends quietly on a summary the model failed to write', async () => {
+         summaryFails = true
+         const result = await runLoop(optedIn, idleHistory(0), {
+           prompt: '/compact',
+         })
+         expect(result.output.type).not.toBe('error')
+         expect(seenMessages).toHaveLength(0)
+       })
+ 
+       it('leaves an automatic summary\'s refusal as it was', async () => {
+         summaryRefusal = sessionEnded()
+-        const result = await runLoop(optedIn, idleHistory(0), {
++        const result = await runLoop(optedIn, midTurn(idleHistory(0)), {
+           state: measured(10_000_000),
+         })
+         expect(summaryRequests).toHaveLength(1)
+         expect(result.output).not.toMatchObject({ statusCode: 409 })
+         expect((result.output as { message?: string }).message).toContain(
+           'Compaction could not bring this conversation',
+         )
+       })
+     })
+ 
+     it('still bills an automatic summary for a chat that small', async () => {
+       const history: Message[] = [
+         { ...userMessage('hi'), sentAt: 1_000_000 },
+         { ...assistantMessage('hello'), sentAt: 1_000_000 },
+         { ...userMessage('next'), tags: ['USER_PROMPT'], sentAt: 1_000_000 },
+       ]
+-      await runLoop(optedIn, history, {
++      await runLoop(optedIn, midTurn(history), {
+         state: measured(10_000_000),
+       })
+       expect(summaryRequests).toHaveLength(1)
+     })
+   })
+ 
+   // Desktop BYOK, 2026-09-24..27 ("compacts every 3-5 turns"): a 32k-default
+   // connection's budget is 25,804 tokens and its threshold 20,643, while the
+   // prompt and tool catalog take ~15k.
+   describe('a small window under a large fixed prompt', () => {
+     const smallWindow = {
+       ...baseTemplate,
+       systemPrompt: 'Follow the project conventions carefully. '.repeat(1_100),
+       compactContext: { maxContextLength: 25_804 },
+     } as AgentTemplate
+     const withReads = (count: number): Message[] => {
+       const history: Message[] = [
+         { ...userMessage('review the files'), tags: ['USER_PROMPT'] },
+       ]
+       for (let i = 0; i < count; i++) {
+         history.push(
+           {
+             role: 'assistant',
+             content: [
+               {
+diff --git a/packages/agent-runtime/src/__tests__/stream-parser-tool-input.test.ts b/packages/agent-runtime/src/__tests__/stream-parser-tool-input.test.ts
+new file mode 100644
+index 000000000..384f7990f
+--- /dev/null
++++ b/packages/agent-runtime/src/__tests__/stream-parser-tool-input.test.ts
+@@ -0,0 +1,207 @@
++/**
++ * A tool call's arguments stream to clients while the model writes them
++ * (COD-1820). Partial arguments are display only: the call runs once, from the
++ * finished tool-call chunk, and every streamed call's preview ends.
++ */
++import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
++import { getInitialSessionState } from '@codebuff/common/types/session-state'
++import {
++  getAxiomOnlyLogEvent,
++  TOOL_CALL_WRITE_EVENT,
++} from '@codebuff/common/util/axiom-only-log'
++import { describe, expect, it } from 'bun:test'
++
++import { mockFileContext } from './test-utils'
++import { processStream } from '../tools/stream-parser'
++
++import type { AgentTemplate } from '../templates/types'
++import type { StreamChunk } from '@codebuff/common/types/contracts/llm'
++import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
++import type { PromptResult } from '@codebuff/common/util/error'
++
++const template: AgentTemplate = {
++  id: 'test-agent',
++  displayName: 'Test Agent',
++  spawnerPrompt: 'Test agent',
++  model: 'deepseek/deepseek-v4-flash',
++  inputSchema: {},
++  outputMode: 'structured_output',
++  includeMessageHistory: true,
++  inheritParentSystemPrompt: false,
++  mcpServers: {},
++  toolNames: ['code_search'],
++  spawnableAgents: [],
++  systemPrompt: 'Test system prompt',
++  instructionsPrompt: 'Test instructions',
++  stepPrompt: '',
++}
++
++const input = (id: string, delta: string): StreamChunk => ({
++  type: 'tool-input',
++  id,
++  toolName: 'code_search',
++  delta,
++})
++
++async function run(chunks: StreamChunk[]) {
++  async function* stream(): AsyncGenerator<
++    StreamChunk,
++    PromptResult<string | null>
++  > {
++    for (const chunk of chunks) yield chunk
++    return { aborted: false, value: 'msg-id' }
++  }
++  const agentState = getInitialSessionState(mockFileContext).mainAgentState
++  agentState.messageHistory = []
++  const events: (string | PrintModeEvent)[] = []
++  const ran: unknown[] = []
++  const logged: Record<string, unknown>[] = []
++  const logger = {
++    ...TEST_AGENT_RUNTIME_IMPL.logger,
++    info: (data: unknown) => {
++      if (data && typeof data === 'object')
++        logged.push(data as Record<string, unknown>)
++    },
++  }
++  await processStream({
++    ...TEST_AGENT_RUNTIME_IMPL,
++    logger,
++    sendAction: () => {},
++    agentContext: {},
++    agentState,
++    agentStepId: 'test-step-id',
++    agentTemplate: template,
++    ancestorRunIds: [],
++    clientSessionId: 'test-session',
++    fileContext: mockFileContext,
++    fingerprintId: 'test-fingerprint',
++    fullResponse: '',
++    localAgentTemplates: { 'test-agent': template },
++    messages: agentState.messageHistory,
++    prompt: 'test prompt',
++    repoId: undefined,
++    repoUrl: undefined,
++    runId: 'test-run-id',
++    signal: new AbortController().signal,
++    stream: stream(),
++    system: 'test system',
++    tools: {},
++    userId: 'test-user',
++    userInputId: 'test-input-id',
++    streamFinishReason: () => 'tool_calls',
++    onCostCalculated: async () => {},
++    onResponseChunk: (chunk: string | PrintModeEvent) => {
++      events.push(chunk)
++    },
++    requestToolCall: async (request: { input: unknown }) => {
++      ran.push(request.input)
++      return { output: [{ type: 'json', value: {} }] }
++    },
++  } as never)
++  const toolEvents = events.flatMap((event) =>
++    typeof event !== 'string' &&
++    (event.type === 'tool_input' || event.type === 'tool_call')
++      ? [
++          event.type === 'tool_input'
++            ? `${event.done ? 'done' : 'input'} ${event.inputId} ${event.delta}`.trim()
++            : `call ${event.toolName}`,
++        ]
++      : [],
++  )
++  return {
++    ran,
++    toolEvents,
++    // As shipped: only the allowlisted fields survive.
++    writes: logged.flatMap((data) => {
++      const event = getAxiomOnlyLogEvent(data)
++      return event?.event === TOOL_CALL_WRITE_EVENT ? [event.data] : []
++    }),
++  }
++}
++
++describe('processStream — streamed tool arguments', () => {
++  it('paints the arguments, ends the preview, then runs the finished call once', async () => {
++    const { ran, toolEvents } = await run([
++      { type: 'text', text: 'Searching.' },
++      input('p1', ''),
++      input('p1', '{"pattern":'),
++      input('p1', '"foo"}'),
++      {
++        type: 'tool-call',
++        toolCallId: 'p1',
++        toolName: 'code_search',
++        input: { pattern: 'foo' },
++      },
++    ])
++    expect(toolEvents).toEqual([
++      'input p1',
++      'input p1 {"pattern":',
++      'input p1 "foo"}',
++      'done p1',
++      'call code_search',
++    ])
++    expect(ran).toHaveLength(1)
++    expect(ran).toMatchObject([{ pattern: 'foo' }])
++  })
++
++  it('never runs arguments that did not finish, and still ends their preview', async () => {
++    const { ran, toolEvents } = await run([
++      input('p1', '{"pattern":"fo'),
++    ])
++    expect(ran).toEqual([])
++    expect(toolEvents).toEqual(['input p1 {"pattern":"fo', 'done p1'])
++  })
++
++  it('skips a chunk type it does not know instead of failing the step', async () => {
++    const { ran } = await run([
++      { type: 'future-chunk' } as unknown as StreamChunk,
++      {
++        type: 'tool-call',
++        toolCallId: 'c1',
++        toolName: 'code_search',
++        input: { pattern: 'bar' },
++      },
++    ])
++    expect(ran).toHaveLength(1)
++    expect(ran).toMatchObject([{ pattern: 'bar' }])
++  })
++
++  it('times the first call after text, streamed or whole', async () => {
++    const { writes } = await run([
++      { type: 'text', text: 'One.' },
++      input('p1', '{"pattern":"foo"}'),
++      {
++        type: 'tool-call',
++        toolCallId: 'p1',
++        toolName: 'code_search',
++        input: { pattern: 'foo' },
++      },
++      // Follows a call, not text: not counted.
++      {
++        type: 'tool-call',
++        toolCallId: 'c2',
++        toolName: 'code_search',
++        input: { pattern: 'bar' },
++      },
++      { type: 'text', text: 'Two.' },
++      {
++        type: 'tool-call',
++        toolCallId: 'c3',
++        toolName: 'code_search',
++        input: { pattern: 'baz' },
++      },
++    ])
++    expect(writes.map((w) => [w.tool_name, w.streamed, w.arg_chars])).toEqual([
++      ['code_search', true, 17],
++      ['code_search', false, 17],
++    ])
++    for (const write of writes) {
++      expect(write.gap_ms).toBeGreaterThanOrEqual(0)
++      expect(write.arg_tokens).toBe(6)
++      expect(write.model).toBe(template.model)
++      expect(write.agent_id).toBe(template.id)
++    }
++    expect(typeof writes[0]!.write_ms).toBe('number')
++    expect(writes[1]!.write_ms).toBeUndefined()
++  })
++})
+diff --git a/packages/agent-runtime/src/run-agent-step.ts b/packages/agent-runtime/src/run-agent-step.ts
+index 7aa43d345..4344ec852 100644
+--- a/packages/agent-runtime/src/run-agent-step.ts
++++ b/packages/agent-runtime/src/run-agent-step.ts
+@@ -21,50 +21,51 @@ import {
+   GRAVITY_REPORT_NUDGE_EVENT,
+   TODO_PROGRESS_REMINDER_EVENT,
+ } from '@codebuff/common/util/axiom-only-log'
+ import { buildArray } from '@codebuff/common/util/array'
+ import {
+   AbortError,
+   FETCH_IDLE_TIMEOUT_USER_MESSAGE,
+   TRANSIENT_NETWORK_ERROR_USER_MESSAGE,
+   extractApiErrorDetails,
+   getErrorObject,
+   isAbortError,
+   isFetchIdleTimeoutError,
+   isTransientNetworkError,
+ } from '@codebuff/common/util/error'
+ import { serializeCacheDebugCorrelation } from '@codebuff/common/util/cache-debug'
+ import {
+   assistantMessage,
+   dropUnansweredToolCalls,
+   systemMessage,
+   userMessage,
+ } from '@codebuff/common/util/messages'
+ import { type ToolSet } from 'ai'
+ import { cloneDeep, mapValues } from 'lodash'
+ import z from 'zod/v4'
+ 
++import { compactHistoryNow } from './compact-history'
+ import type { CompactionTrigger } from './compact-history'
+ import {
+   closeCompactionWindow,
+   openCompactionWindow,
+ } from './compaction-followup'
+ import type { CompactionWindow } from './compaction-followup'
+ import {
+   automaticCompactionIsWorthwhile,
+   automaticCompactionPostCeiling,
+   compactionOverBudgetMessage,
+ } from './compaction'
+ import {
+   applyConversationSummary,
+   CONTINUATION_PROMPT_TAG,
+   manualCompactionIsWorthwhile,
+   conversationSummaries,
+   isIdleReturn,
+   midTurnSummaryIsDue,
+   PERSONAL_TAIL_TOKENS,
+   summarizeAndLog,
+   summaryBandStart,
+   summaryIdleMs,
+   summaryIsDue,
+   summaryRequestHistory,
+   summaryTargetTokens,
+@@ -1789,67 +1790,86 @@ export async function loopAgentSteps(
+       startSummaryIfDue(
+         false,
+         countTokens(system) + countTokensJson(toolsForTokenCount),
+         lastStepUsageTokens,
+       )
+     } catch (error) {
+       logger.warn(
+         { error: getErrorObject(error) },
+         'Starting the summary of a stopped turn failed',
+       )
+     }
+   }
+ 
+   /** The server accepts a request only while its run is open: the run
+    *  finishes after its background work, without holding up the caller. */
+   const finishAfter = async (
+     background: Promise<unknown>[],
+     finish: () => Promise<unknown>,
+   ) => {
+     if (background.length) void Promise.allSettled(background).then(finish)
+     else await finish()
+   }
+ 
+   /**
+    * Replaces the covered history with the newest summary. Waits for a summary
+-   * in progress. At the context limit, or on a manual request, with no usable
+-   * summary it makes one now (the cache is warm). After an idle gap it never
+-   * does: the cache is cold, and the full history costs the same.
++   * in progress. Mid-turn at the context limit, or on a manual request, with
++   * no usable summary it makes one now (the cache is warm). After an idle gap
++   * it never does: the cache is cold, and the full history costs the same.
++   *
++   * Before a turn's first response it never makes one either: the user would
++   * wait out the whole summary, 2–4 minutes on web, before the first token
++   * (COD-1817). Over the hard budget there, the mechanical pass shrinks the
++   * history instead; a background summary replaces it once a response sizes
++   * the context.
+    */
+   const compactWithSummary = async (options: {
+     trigger: CompactionTrigger | 'manual'
+     thresholdTokens: number
+     /** The provider's last count, when known. Reported, never decided on. */
+     preTokens: number | undefined
++    freshTurn: boolean
++    /** Over the hard budget: the request must shrink or the provider refuses. */
++    overBudget: boolean
++    /** System prompt, tools and step prompt, which no compaction shrinks. */
++    fixedTokenCount: number
+   }): Promise<boolean> => {
+-    const { trigger, thresholdTokens, preTokens } = options
++    const {
++      trigger,
++      thresholdTokens,
++      preTokens,
++      freshTurn,
++      overBudget,
++      fixedTokenCount,
++    } = options
+     const started = Date.now()
+     const compactionId = crypto.randomUUID()
+     let outcome: 'applied' | 'noop' | 'failed' | 'cancelled' = 'noop'
+     let readySummary = false
+     let waitedForPending = false
+     let generatedForeground = false
++    let mechanical = false
+     let summaryId: string | undefined
+     let summaryContextTokens: number | undefined
+     const isRoot = !initialAgentState.parentId
+     const before = currentAgentState.messageHistory
+     // This turn's own request (and steering) stays a real message.
+     const keep = (message: Message) =>
+       message.tags?.includes('USER_PROMPT') === true &&
+       !earlierMessages.has(message)
+     // A summary is worth using when it replaces messages. Whether the result
+     // is small enough is not guessed: the next response's count says, and a
+     // context still over the limit then gets a fresh summary.
+     const usable = (
+       applied: ReturnType<typeof applyConversationSummary>,
+     ): applied is NonNullable<typeof applied> =>
+       applied !== null && applied.messages.length < before.length
+     let statusShown = false
+     const showStatus = () => {
+       if (statusShown || !isRoot) return
+       statusShown = true
+       params.onCompactionStart?.({ trigger })
+     }
+     try {
+       let summary = summaries.latest(
+         currentAgentState.compactionSummary,
+         before,
+@@ -1876,164 +1896,198 @@ export async function loopAgentSteps(
+         (trigger === 'context_limit' ||
+           trigger === 'context_limit_and_cache_expiry') &&
+         pending.contextTokens >= bandStart &&
+         (summary?.contextTokens === undefined ||
+           summary.contextTokens < bandStart)
+       if (pending && (!usable(applied) || pendingIsFresher)) {
+         waitedForPending = true
+         showStatus()
+         const completed = await untilAborted(pending.promise, signal)
+         if (!completed) outcome = 'failed'
+         summary = summaries.latest(currentAgentState.compactionSummary, before)
+         applied = summary
+           ? applyConversationSummary({
+             messages: before,
+             summary,
+             keep,
+             tailTokens,
+           })
+           : null
+       }
+       // Never billed for a chat a summary would not shrink, however often the
+       // user asks. The run ends with nothing changed: that is the no-op.
+       const summaryWorthwhile =
+         trigger === 'manual'
+           ? manualCompactionIsWorthwhile({ messages: before, maxContextLength })
+-          : trigger !== 'cache_expiry'
++          : trigger !== 'cache_expiry' && !freshTurn
+       if (!usable(applied) && summaryWorthwhile) {
+         generatedForeground = true
+         summaryId = crypto.randomUUID()
+         showStatus()
+         const fresh = await summarize({
+           summaryId,
+           history: summaryRequestHistory(before),
+           contextTokens: stepUsageTokens,
+           mode: 'foreground',
+           midTurn: false,
+           trigger,
+         })
+         if (fresh) {
+           summary = fresh
+           applied = applyConversationSummary({
+             messages: before,
+             summary: fresh,
+             keep,
+             tailTokens,
+           })
+         } else outcome = 'failed'
+       }
+-      if (!summary || !usable(applied)) return false
+-      summaryId = summary.id
+-      summaryContextTokens = summary.contextTokens
++      let next:
++        | {
++            messages: Message[]
++            summaryText: string
++            summary?: ConversationSummary
++          }
++        | undefined
++      if (summary && usable(applied)) {
++        next = {
++          messages: applied.messages,
++          summaryText: summary.text,
++          summary: applied.summary,
++        }
++        summaryId = summary.id
++        summaryContextTokens = summary.contextTokens
++      } else if (freshTurn && overBudget && trigger !== 'manual') {
++        // When even this cannot fit (the fixed prefix alone over the budget),
++        // the caller ends the turn with the over-budget message.
++        mechanical = true
++        outcome = 'failed'
++        let shrunk: ReturnType<typeof compactHistoryNow> = null
++        try {
++          shrunk = compactHistoryNow({
++            messages: before,
++            maxContextLength,
++            fixedTokenCount,
++            trigger,
++          })
++        } catch (error) {
++          logger.warn(
++            { error: getErrorObject(error), agent_run_id: runId },
++            'Mechanical compaction could not fit the request',
++          )
++        }
++        if (shrunk)
++          next = { messages: shrunk.messages, summaryText: shrunk.summaryText }
++      }
++      if (!next) return false
+ 
+       if (compactionWindow)
+         closeCompactionWindow({
+           window: compactionWindow,
+           messages: before,
+           endedBy: 'compaction',
+           nextTrigger: trigger,
+           logger,
+           runId,
+           model: agentTemplate.model,
+         })
+       compactionWindow = openCompactionWindow({
+         before,
+-        after: applied.messages,
++        after: next.messages,
+         trigger,
+         compactionId,
+       })
+-      currentAgentState.messageHistory = applied.messages
+-      currentAgentState.compactionSummary = applied.summary
+-      summaries.replace(applied.summary)
++      currentAgentState.messageHistory = next.messages
++      if (next.summary) {
++        currentAgentState.compactionSummary = next.summary
++        summaries.replace(next.summary)
++      }
+       currentAgentState.pendingCompactionTelemetry = {
+         id: compactionId,
+         summaryId,
+         trigger,
+       }
+       outcome = 'applied'
+       currentAgentState.contextTokenBaseline = undefined
+       // Not reported, and decides nothing: the next response's count does.
+       currentAgentState.contextTokenCount = estimateContextTokens({
+         agentState: currentAgentState,
+         model: agentTemplate.model,
+         systemPrompt: system,
+         toolsForTokenCount,
+       })
+       try {
+         logger.info(
+           {
+             axiomEvent: CONTEXT_COMPACTION_COMPLETED_EVENT,
+             ...telemetry,
+             compaction_id: compactionId,
+             summary_id: summaryId,
+             agent_run_id: runId,
+             trigger_reason: trigger,
+             context_token_count: preTokens,
+             max_context_length: maxContextLength,
+             message_count: before.length,
+-            mid_turn: before
+-              .slice(
+-                before.findLastIndex((m) => m.tags?.includes('USER_PROMPT')) +
+-                  1,
+-              )
+-              .some((m) => m.role === 'assistant'),
+-            summary_estimated_tokens: countTokens(summary.text),
+-            preserved_fresh_messages: applied.messages.length - 1,
++            mid_turn: !freshTurn,
++            mechanical,
++            summary_estimated_tokens: countTokens(next.summaryText),
++            preserved_fresh_messages: next.messages.length - 1,
+           },
+           'Context compaction completed',
+         )
+       } catch {
+         // Telemetry must never block the compaction.
+       }
+       if (isRoot)
+         params.onCompaction?.({
+           trigger,
+           thresholdTokens,
+-          summary: summary.text,
++          summary: next.summaryText,
+           preTokens,
+           durationMs: Date.now() - started,
+         })
+       return true
+     } catch (error) {
+       outcome = signal.aborted || isAbortError(error) ? 'cancelled' : 'failed'
+       throw error
+     } finally {
+       try {
+         logger.info(
+           {
+             axiomEvent: COMPACTION_ATTEMPT_EVENT,
+             ...telemetry,
+             agent_run_id: runId,
+             model: agentTemplate.model,
+             compaction_id: compactionId,
+             summary_id: summaryId,
+             trigger_reason: trigger,
+             outcome,
+             duration_ms: Date.now() - started,
+             ready_summary: readySummary,
+             waited_for_pending: waitedForPending,
+             generated_foreground: generatedForeground,
++            mechanical,
+             summary_context_tokens: summaryContextTokens,
+             context_token_count: preTokens,
+             max_context_length: maxContextLength,
+           },
+           'Compaction attempt finished',
+         )
+       } catch {
+         // Telemetry must never change the turn's outcome.
+       }
+       if (statusShown) params.onCompactionEnd?.()
+     }
+   }
+ 
+   try {
+     while (true) {
+       totalSteps++
+       if (signal.aborted) {
+         throw new AbortError()
+       }
+ 
+       if (totalSteps === 1 && userPromptMessage) {
+         assertUserContentSize([userPromptMessage], agentTemplate)
+       }
+ 
+       const startTime = new Date()
+@@ -2074,95 +2128,111 @@ export async function loopAgentSteps(
+       ) {
+         const thresholdTokens = compactionThreshold(maxContextLength)
+         const fixedTokenCount =
+           countTokens(system) +
+           countTokensJson(toolsForTokenCount) +
+           (stepPrompt
+             ? countTokensMessages([userMessage({ content: stepPrompt })])
+             : 0)
+         // A summary made before an edit to a message it covers is dropped.
+         currentAgentState.compactionSummary = summaries.latest(
+           currentAgentState.compactionSummary,
+           currentAgentState.messageHistory,
+         )
+         const idle =
+           !idleChecked &&
+           isIdleReturn(
+             currentAgentState.messageHistory,
+             idleMs,
+             undefined,
+             currentAgentState.lastActivityAt,
+           )
+         idleChecked = true
+         // The provider's count for the latest response (input + output),
+         // from this run or the saved state. What was added since (tool
+         // results, a new message) is not guessed: the limit leaves 20% of
+-        // the budget for it. No count yet (a new chat, right after a swap):
+-        // no limit decision until the next response.
++        // the budget for it. Only the hard budget before a turn's first
++        // response reads the estimate (below). No count yet (a new chat,
++        // right after a swap): no limit decision until the next response.
+         const baseline = currentAgentState.contextTokenBaseline
+         const contextTokens =
+           baseline && sameContextModel(baseline.model, agentTemplate.model)
+             ? baseline.tokens
+             : undefined
+-        const overLimit =
++        const history = currentAgentState.messageHistory
++        // No response yet since the latest prompt (a new prompt, steering or a
++        // continuation): the user is waiting for the first token.
++        const freshTurn = !history
++          .slice(
++            history.findLastIndex((m) => m.tags?.includes('USER_PROMPT')) + 1,
++          )
++          .some((m) => m.role === 'assistant')
++        // The provider's count leaves out what was added since. Before the
++        // first response that is the new prompt, which no summary covers now:
++        // the request's own estimate decides.
++        const overBudget =
+           contextTokens !== undefined &&
+-          contextTokens > thresholdTokens &&
+-          // The threshold is a convenience, the budget is not. When even a
+-          // perfect compaction would land back near the threshold (a small
+-          // BYOK window under a large fixed prompt and tool catalog), keep
+-          // working until the hard budget instead.
+           (contextTokens > maxContextLength ||
++            (freshTurn &&
++              currentAgentState.contextTokenCount > maxContextLength))
++        const overLimit =
++          overBudget ||
++          (contextTokens !== undefined &&
++            contextTokens > thresholdTokens &&
++            // The threshold is a convenience, the budget is not. When even a
++            // perfect compaction would land back near the threshold (a small
++            // BYOK window under a large fixed prompt and tool catalog), keep
++            // working until the hard budget instead.
+             automaticCompactionIsWorthwhile({
+               messages: currentAgentState.messageHistory,
+               maxContextLength,
+               thresholdTokens,
+               fixedTokenCount,
+               maxOutputTokens: compactionPolicy.maxOutputTokens,
+             }))
+         const trigger: CompactionTrigger | 'manual' | null = manualCompaction
+           ? 'manual'
+           : overLimit
+             ? idle
+               ? 'context_limit_and_cache_expiry'
+               : 'context_limit'
+             : idle
+               ? 'cache_expiry'
+               : null
+         const compacted = trigger
+           ? await compactWithSummary({
+               trigger,
+               thresholdTokens,
+               preTokens: contextTokens,
++              freshTurn,
++              overBudget,
++              fixedTokenCount,
+             })
+           : false
+         // A manual request is a maintenance operation, never a coding turn.
+         if (manualCompaction) break
+-        if (
+-          !compacted &&
+-          contextTokens !== undefined &&
+-          contextTokens > maxContextLength
+-        ) {
++        if (!compacted && overBudget) {
+           stoppedOverBudget = true
+           throw new Error(
+             compactionOverBudgetMessage({
+               maxContextLength,
+               byok: runId.startsWith(BYOK_RUN_ID_PREFIX),
+             }),
+           )
+         }
+       }
+ 
+       // 1. Run programmatic step first if it exists
+       let n: number | undefined = undefined
+ 
+       if (agentTemplate.handleSteps) {
+         const programmaticResult = await runProgrammaticStep({
+           ...params,
+ 
+           agentState: currentAgentState,
+           localAgentTemplates,
+           nResponses,
+           onCostCalculated: async (credits: number) => {
+             currentAgentState.creditsUsed += credits
+             currentAgentState.directCreditsUsed += credits
+           },
+           prompt: currentPrompt,
+diff --git a/packages/agent-runtime/src/tool-stream-parser.ts b/packages/agent-runtime/src/tool-stream-parser.ts
+index 106df1ae4..67a2be319 100644
+--- a/packages/agent-runtime/src/tool-stream-parser.ts
++++ b/packages/agent-runtime/src/tool-stream-parser.ts
+@@ -23,57 +23,62 @@ export async function* processStreamWithTools(params: {
+       ) => void | Promise<void>
+       onTagEnd: (
+         tagName: string,
+         params: Record<string, any>,
+         providerOptions?: ProviderMetadata,
+       ) => void | Promise<void>
+     }
+   >
+   defaultProcessor: (toolName: string) => {
+     onTagStart: (
+       tagName: string,
+       attributes: Record<string, string>,
+     ) => void | Promise<void>
+     onTagEnd: (
+       tagName: string,
+       params: Record<string, any>,
+       providerOptions?: ProviderMetadata,
+     ) => void | Promise<void>
+   }
+   onResponseChunk: (chunk: PrintModeText | PrintModeError) => void
+   executeXmlToolCall: (params: {
+     toolCallId: string
+     toolName: string
+     input: Record<string, unknown>
+   }) => Promise<void>
++  /** A native tool call arrived whole, before it runs. */
++  onToolCallChunk?: (
++    chunk: Extract<StreamChunk, { type: 'tool-call' }>,
++  ) => Promise<void>
+ }): AsyncGenerator<StreamChunk, PromptResult<string | null>> {
+   const {
+     stream,
+     processors,
+     defaultProcessor,
+     onResponseChunk,
+     executeXmlToolCall,
++    onToolCallChunk,
+   } = params
+   let streamCompleted = false
+   let buffer = ''
+ 
+   // State for parsing XML tool calls from text stream
+   const xmlParserState: StreamParserState = createStreamParserState()
+ 
+   async function processToolCallObject(params: {
+     toolName: string
+     input: any
+     providerOptions?: ProviderMetadata
+   }): Promise<void> {
+     const { toolName, providerOptions } = params
+     let { input } = params
+ 
+     // AI SDK sometimes emits tool-call chunks with a raw JSON string as `input`
+     // when its repair pass can't produce a parsed object. Try to parse; if it
+     // fails, leave as string — the executor surfaces a clear error.
+     if (typeof input === 'string') {
+       try {
+         input = JSON.parse(input)
+       } catch {}
+     }
+ 
+     const processor = processors[toolName] ?? defaultProcessor(toolName)
+@@ -122,50 +127,51 @@ export async function* processStreamWithTools(params: {
+       }
+ 
+       // Flush buffer before yielding tool calls so text event is sent first
+       if (toolCalls.length > 0) {
+         await flush()
+       }
+ 
+       // Then process and yield any XML tool calls found
+       for (const toolCall of toolCalls) {
+         const toolCallId = `xml-${crypto.randomUUID().slice(0, 8)}`
+ 
+         // Execute the tool immediately if callback provided, pausing the stream
+         // The callback handles emitting tool_call and tool_result events
+         await executeXmlToolCall({
+           toolCallId,
+           toolName: toolCall.toolName,
+           input: toolCall.input,
+         })
+       }
+       return
+     } else {
+       await flush()
+     }
+ 
+     if (chunk.type === 'tool-call') {
++      await onToolCallChunk?.(chunk)
+       await processToolCallObject(chunk)
+     }
+ 
+     yield chunk
+   }
+ 
+   let result: PromptResult<string | null> = { aborted: false, value: null }
+   try {
+     while (true) {
+       const { value, done } = await stream.next()
+       if (done) {
+         result = value
+         break
+       }
+       if (streamCompleted) {
+         break
+       }
+       yield* processChunk(value)
+     }
+     if (!streamCompleted) {
+       // After the stream ends, try parsing one last time in case there's leftover text
+       yield* processChunk(undefined)
+     }
+   } finally {
+     // Flush any remaining buffered text so it reaches onResponseChunk even on
+diff --git a/packages/agent-runtime/src/tools/stream-parser.ts b/packages/agent-runtime/src/tools/stream-parser.ts
+index 7b54588a0..c8597331a 100644
+--- a/packages/agent-runtime/src/tools/stream-parser.ts
++++ b/packages/agent-runtime/src/tools/stream-parser.ts
+@@ -1,36 +1,37 @@
+ import { toolNames } from '@codebuff/common/tools/constants'
+ import { buildArray } from '@codebuff/common/util/array'
+ import { STREAM_RECOVERY_EVENT } from '@codebuff/common/util/axiom-only-log'
+ import { AbortError } from '@codebuff/common/util/error'
+ import {
+   assistantMessage,
+   userMessage,
+ } from '@codebuff/common/util/messages'
+ import { generateCompactId } from '@codebuff/common/util/string'
+ 
+ import { processStreamWithTools } from '../tool-stream-parser'
++import { createToolInputStream } from './tool-input-stream'
+ import { INCLUDE_REASONING_IN_MESSAGE_HISTORY } from '../constants'
+ import {
+   executeCustomToolCall,
+   executeToolCall,
+   parseRawToolCall,
+   tryTransformAgentToolCall,
+ } from './tool-executor'
+ import { withSystemTags } from '../util/messages'
+ import {
+   historyLeaksThinkTags,
+   stripThinkScaffolding,
+   ThinkTagStream,
+ } from '../util/think-tag-stream'
+ 
+ import type { CustomToolCall, ExecuteToolCallParams } from './tool-executor'
+ import type { ThinkStreamSegment } from '../util/think-tag-stream'
+ import type { AgentTemplate } from '../templates/types'
+ import type { FileProcessingState } from './handlers/tool/write-file'
+ import type { ToolName } from '@codebuff/common/tools/constants'
+ import type { CodebuffToolCall } from '@codebuff/common/tools/list'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ import type { StreamRecoverySource } from '@codebuff/common/types/contracts/llm'
+ import type { ParamsExcluding } from '@codebuff/common/types/function-params'
+ import type {
+   Message,
+@@ -268,50 +269,59 @@ export async function processStream(
+   const toolCallsToAddToMessageHistory: (CodebuffToolCall | CustomToolCall)[] = []
+   // The provider metadata each native tool call arrived with (e.g. Gemini's
+   // thought signature), stored on its history part so the next request can
+   // replay it. Kept off the tool call itself, which also reaches clients.
+   const toolCallProviderOptions = new Map<string, ProviderMetadata>()
+   const assistantMessages: Message[] = []
+   // Inline agents replace the parent's history with their result. Track which
+   // current-step messages they inherited so finalization does not append them
+   // a second time. Object identity is local to this stream and never serialized.
+   const claimedByInlineAgent = new Set<Message>()
+   let hadToolCallError = false
+   let sawStreamRecovery = false
+   let sawToolCall = false
+   let followupSuggestionCalls = 0
+   let followupSuggestionLimitHit = false
+   let toolCallsInResponse = 0
+   let toolCallLimitHit = false
+   // Either cap ends the response: no more calls run, and the loop stops reading.
+   const responseCutOff = () => followupSuggestionLimitHit || toolCallLimitHit
+   const errorMessages: Message[] = []
+   let resolveStreamDonePromise!: () => void
+   const streamDonePromise = new Promise<void>((resolve) => {
+     resolveStreamDonePromise = resolve
+   })
+   let previousToolCallFinished = streamDonePromise
++  // Tool calls whose arguments are still streaming: painted by clients, never run.
++  const toolInputs = createToolInputStream({
++    emit: onResponseChunk,
++    logger,
++    model: agentTemplate.model,
++    agentTemplateId: agentTemplate.id,
++    agentId: agentState.agentId,
++    parentAgentId: agentState.parentId,
++  })
+   // What the current run of concurrent reads waits for, and how many it holds.
+   let readGate: Promise<void> | null = null
+   let readsBehindGate = 0
+ 
+   const fileProcessingState: FileProcessingState = {
+     promisesByPath: {},
+     allPromises: [],
+     fileChangeErrors: [],
+     fileChanges: [],
+     firstFileProcessed: false,
+   }
+ 
+   // === RESPONSE HANDLER ===
+   // Creates a response handler that captures tool events into assistantMessages.
+   // When isXmlMode=true, also captures tool_result events for interleaved ordering.
+   function createResponseHandler() {
+     return (chunk: string | PrintModeEvent) => {
+       if (typeof chunk !== 'string') {
+         if (chunk.type === 'error') {
+           hadToolCallError = true
+           errorMessages.push(
+             userMessage({
+               content: withSystemTags(
+                 `Error during tool call: ${chunk.message}. Please check the tool name and arguments and try again.`,
+               ),
+@@ -526,50 +536,53 @@ export async function processStream(
+       if (chunk.type === 'text') {
+         if (chunk.text) {
+           // Raw, like fullResponse: the history is where the leak evidence and
+           // the thinking-only turn-end signal live.
+           assistantMessages.push(assistantMessage(chunk.text))
+         }
+         // This event is the CONSOLIDATED fallback for consumers that did not
+         // take the streamed deltas — the desktop harness renders it only when
+         // nothing streamed, which is exactly the thinking-only step where every
+         // delta above went to the thinking box instead. Forwarding it raw would
+         // put the scaffolding back on screen through the side door.
+         const visible = stripThinkScaffolding(chunk.text)
+         if (visible !== chunk.text) {
+           return onResponseChunk({ ...chunk, text: visible })
+         }
+       } else if (chunk.type === 'error') {
+         // do nothing
+       } else {
+         chunk satisfies never
+         throw new Error(
+           `Internal error: unhandled chunk type: ${(chunk as { type: unknown }).type}`,
+         )
+       }
+       return onResponseChunk(chunk)
+     },
++    // Ends the call's streamed preview before it runs, so the preview is gone
++    // before its tool_call card arrives.
++    onToolCallChunk: (chunk) => toolInputs.finished(chunk),
+     // Execute XML-parsed tool calls immediately during streaming
+     executeXmlToolCall: async ({ toolName, input }) => {
+       if (signal.aborted) {
+         return
+       }
+       const callback = createToolExecutionCallback(toolName, true)
+       await callback.onTagEnd(toolName, input as Record<string, string>)
+     },
+   })
+ 
+   // === STREAM CONSUMPTION LOOP ===
+   let messageId: string | null = null
+ 
+   // Wrap in try/finally so that the finalization (message history update) always
+   // runs even when the stream throws an AbortError mid-iteration.
+   try {
+     while (true) {
+       if (signal.aborted) {
+         break
+       }
+       const { value: chunk, done } = await streamWithTags.next()
+       if (responseCutOff() && !done) {
+         // Stop reading the runaway response and cancel the request behind it;
+         // the rest of this step (tool completion, history) proceeds normally.
+         stopStream?.()
+@@ -614,50 +627,53 @@ export async function processStream(
+                   : {}),
+               }),
+             )
+           }
+         }
+         if (chunk.text) {
+           // A lane that populates the native reasoning field is by definition
+           // not putting the thought in `content`, so this step is not leaking
+           // and anything held on speculation is the answer.
+           await emitThinkSegments(thinkTagStream.disarmImplicitOpen())
+           await onResponseChunk({
+             type: 'reasoning_delta',
+             text: chunk.text,
+             ancestorRunIds,
+             runId,
+             agentId: agentState.agentId,
+           })
+         }
+       } else if (chunk.type === 'text') {
+         // Deliberately the RAW text into fullResponse and the message history:
+         // isThinkOnlyResponse reads it to keep a thinking-only step from ending
+         // the turn, and historyLeaksThinkTags reads it to arm the next step.
+         // Stripping it here would erase both signals.
+         await emitThinkSegments(thinkTagStream.push(chunk.text))
+         fullResponseChunks.push(chunk.text)
++        if (chunk.text) toolInputs.text()
++      } else if (chunk.type === 'tool-input') {
++        await toolInputs.delta(chunk)
+       } else if (chunk.type === 'error') {
+         await onResponseChunk(chunk)
+         if (chunk.source) {
+           const recovery = RECOVERY_BY_SOURCE[chunk.source]
+           sawStreamRecovery = true
+           const { count: priorRecoveries } = trailingStreamRecoveryStreak(
+             agentState.messageHistory,
+           )
+           // Every attempt is failing the same way (not the one-off
+           // deploy/network blip or thinking overrun this retry exists for).
+           // Fail the turn with a clear message instead of burning up to
+           // maxAgentSteps (200) requests.
+           if (priorRecoveries >= MAX_CONSECUTIVE_STREAM_RECOVERIES) {
+             logger.error(
+               {
+                 metric: 'stream_recovery_gave_up',
+                 source: chunk.source,
+                 model: agentTemplate.model,
+                 agentId: agentTemplate.id,
+                 userId,
+                 runId,
+                 consecutive: priorRecoveries + 1,
+               },
+               'Giving up after repeated stream recoveries',
+             )
+@@ -673,55 +689,58 @@ export async function processStream(
+           // instead of ending the turn — that next step IS the retry: the
+           // model sees its partial output plus this note and continues. (No
+           // per-retry telemetry: detection in promptAiSdkStream already logs
+           // one stream_recovery_detected per occurrence.)
+           hadToolCallError = true
+           errorMessages.push(
+             userMessage({
+               content: withSystemTags(chunk.message),
+               tags: [recovery.tag],
+             }),
+           )
+         } else {
+           hadToolCallError = true
+           errorMessages.push(
+             userMessage({
+               content: withSystemTags(
+                 `Error during tool call: ${chunk.message}. Please check the tool name and arguments and try again.`,
+               ),
+               tags: ['TOOL_CALL_ERROR'],
+             }),
+           )
+         }
+       } else if (chunk.type === 'tool-call') {
+       } else {
+         chunk satisfies never
+-        throw new Error(
+-          `Unhandled chunk type: ${(chunk as { type: unknown }).type}`,
++        // A chunk type this runtime predates carries nothing it needs.
++        logger.warn(
++          { chunkType: (chunk as { type: unknown }).type },
++          'Skipping unknown stream chunk type',
+         )
+       }
+     }
++    await toolInputs.endAll()
+ 
+     if (followupSuggestionLimitHit) {
+       // Not a tool error: it must not force another step, since a response of
+       // nothing but suggestions should still end the turn.
+       errorMessages.push(
+         userMessage({
+           content: withSystemTags(FOLLOWUP_SUGGESTION_LIMIT_MESSAGE),
+           tags: [FOLLOWUP_SUGGESTION_LIMIT_TAG],
+         }),
+       )
+     }
+     if (toolCallLimitHit) {
+       // The calls that ran return results, so the turn continues on its own;
+       // this tells the model why its response stopped.
+       errorMessages.push(
+         userMessage({
+           content: withSystemTags(TOOL_CALL_LIMIT_MESSAGE),
+           tags: [TOOL_CALL_LIMIT_TAG],
+         }),
+       )
+     }
+ 
+     // The step's content is complete: release anything the split still holds,
+     // before the tool-completion await below, so a released head keeps its
+     // place ahead of this step's tool events. `flush` is idempotent, so the
+@@ -761,50 +780,52 @@ export async function processStream(
+             // info-level fields below ship to Axiom as a shape summary, not
+             // real values.
+             axiomEvent: STREAM_RECOVERY_EVENT,
+             metric: 'stream_recovery_rescued',
+             // The kind resolved by this step specifically; a streak can mix
+             // both kinds, so this is the last note before the success, not
+             // necessarily every note in the streak.
+             source: lastSource,
+             model: agentTemplate.model,
+             agentId: agentTemplate.id,
+             userId,
+             runId,
+             consecutive: recoveredFrom,
+           },
+           'Stream-interruption retry succeeded; turn continued normally',
+         )
+       }
+     }
+ 
+     if (!signal.aborted) {
+       resolveStreamDonePromise()
+       await previousToolCallFinished
+     }
+   } finally {
+     // === FINALIZATION ===
++    // A stream that threw or was aborted leaves no call to finish.
++    await toolInputs.endAll().catch(() => {})
+     // Release anything the think-tag split is still holding — a partial tag
+     // that never completed, or a head held for an orphan `</think>` that never
+     // came. Runs on the abort paths too, so speculation can never lose text.
+     await emitThinkSegments(thinkTagStream.flush())
+ 
+     // Trigger cleanup of the processStreamWithTools generator so it flushes any
+     // remaining buffered text to assistantMessages before we build the history.
+     // On path B (AbortError thrown mid-stream) the generator is already completed
+     // so .return() is a no-op. On path A (cooperative signal.aborted break) the
+     // generator is still suspended and .return() triggers its finally → flush().
+     try {
+       await streamWithTags.return({ aborted: true })
+     } catch {
+       // Generator cleanup failed; assistantMessages may be incomplete but
+       // we must not swallow the original error.
+     }
+ 
+     // This runs even when the stream throws (e.g., AbortError mid-iteration).
+     // Build message history from the current agentState.messageHistory so that
+     // inline agent modifications (e.g. set_messages) are preserved, while
+     // tool_calls and tool_results are still appended in deterministic order.
+     //
+     // When the signal was aborted, tool calls are added synchronously but tool
+     // results arrive asynchronously via .then(). Because we skip awaiting
+     // previousToolCallFinished on abort, some tool calls may not have matching
+diff --git a/packages/agent-runtime/src/tools/tool-input-stream.ts b/packages/agent-runtime/src/tools/tool-input-stream.ts
+new file mode 100644
+index 000000000..db38298a6
+--- /dev/null
++++ b/packages/agent-runtime/src/tools/tool-input-stream.ts
+@@ -0,0 +1,105 @@
++import { TOOL_CALL_WRITE_EVENT } from '@codebuff/common/util/axiom-only-log'
++
++import { countTokens } from '../util/token-counter'
++
++import type { Logger } from '@codebuff/common/types/contracts/logger'
++import type { PrintModeToolInput } from '@codebuff/common/types/print-mode'
++
++type OpenInput = {
++  toolName: string
++  text: string
++  startedAt: number
++}
++
++/**
++ * One model response's tool calls while their arguments are still being
++ * written. Forwards each argument delta for clients to paint, ends each call
++ * exactly once (finished, or the response stopped first), and logs
++ * `tool_call_write` for a call that followed text. Display and measurement
++ * only: nothing here runs a tool or reads the partial arguments as input.
++ */
++export function createToolInputStream(params: {
++  emit: (event: PrintModeToolInput) => Promise<void> | void
++  logger: Logger
++  model: string
++  agentTemplateId: string
++  agentId: string
++  parentAgentId: string | undefined
++  now?: () => number
++}) {
++  const { emit, logger, model, agentTemplateId, agentId, parentAgentId } =
++    params
++  const now = params.now ?? Date.now
++  const open = new Map<string, OpenInput>()
++  let lastTextAt: number | undefined
++
++  const end = (inputId: string, input: OpenInput) => {
++    open.delete(inputId)
++    return emit({
++      type: 'tool_input',
++      inputId,
++      toolName: input.toolName,
++      delta: '',
++      done: true,
++      agentId,
++      parentAgentId,
++    })
++  }
++
++  return {
++    text() {
++      lastTextAt = now()
++    },
++
++    async delta(chunk: { id: string; toolName: string; delta: string }) {
++      let input = open.get(chunk.id)
++      if (!input) {
++        input = { toolName: chunk.toolName, text: '', startedAt: now() }
++        open.set(chunk.id, input)
++      }
++      input.text += chunk.delta
++      await emit({
++        type: 'tool_input',
++        inputId: chunk.id,
++        toolName: input.toolName,
++        delta: chunk.delta,
++        agentId,
++        parentAgentId,
++      })
++    },
++
++    /** The provider finished the call; the runtime runs it next. */
++    async finished(call: { toolCallId: string; toolName: string; input: unknown }) {
++      const at = now()
++      const input = open.get(call.toolCallId)
++      if (lastTextAt !== undefined) {
++        const args =
++          input?.text ??
++          (typeof call.input === 'string'
++            ? call.input
++            : JSON.stringify(call.input ?? {}))
++        logger.info(
++          {
++            axiomEvent: TOOL_CALL_WRITE_EVENT,
++            model,
++            agent_id: agentTemplateId,
++            tool_name: call.toolName,
++            gap_ms: at - lastTextAt,
++            ...(input ? { write_ms: at - input.startedAt } : {}),
++            arg_chars: args.length,
++            arg_tokens: countTokens(args),
++            streamed: Boolean(input?.text),
++          },
++          'Tool call finished after text',
++        )
++        lastTextAt = undefined
++      }
++      if (input) await end(call.toolCallId, input)
++    },
++
++    /** The response is over: no open call will finish now. */
++    async endAll() {
++      for (const [inputId, input] of [...open]) await end(inputId, input)
++    },
++  }
++}
+diff --git a/sdk/src/impl/__tests__/tool-input-stream.test.ts b/sdk/src/impl/__tests__/tool-input-stream.test.ts
+new file mode 100644
+index 000000000..1344f4117
+--- /dev/null
++++ b/sdk/src/impl/__tests__/tool-input-stream.test.ts
+@@ -0,0 +1,101 @@
++/**
++ * The reader yields a tool call's argument text as it streams, so clients can
++ * paint it, and the call itself only once its arguments are complete
++ * (COD-1820). Old readers dropped the deltas, freezing the transcript while
++ * the model wrote a long call.
++ */
++import { afterEach, expect, it } from 'bun:test'
++
++import { promptAiSdkStream } from '../llm'
++
++import type { StreamChunk } from '@codebuff/common/types/contracts/llm'
++
++const sse = (...events: unknown[]) =>
++  events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
++
++const chunk = (delta: Record<string, unknown>, finish: string | null = null) => ({
++  id: 'chatcmpl-1',
++  object: 'chat.completion.chunk',
++  created: 1,
++  model: 'test-model',
++  choices: [{ index: 0, delta, finish_reason: finish }],
++})
++
++const args = (text: string, first = false) =>
++  chunk({
++    tool_calls: [
++      {
++        index: 0,
++        ...(first
++          ? { id: 'call_1', type: 'function', function: { name: 'write_file', arguments: text } }
++          : { function: { arguments: text } }),
++      },
++    ],
++  })
++
++const noop = () => {}
++const logger = { debug: noop, info: noop, warn: noop, error: noop, fatal: noop, trace: noop, child() { return this } }
++
++const originalFetch = globalThis.fetch
++afterEach(() => {
++  globalThis.fetch = originalFetch
++})
++
++it('yields the arguments as they stream, then the finished call once', async () => {
++  globalThis.fetch = (async () =>
++    new Response(
++      `${sse(
++        chunk({ content: 'Writing it.' }),
++        args('', true),
++        args('{"path":"a.ts",'),
++        args('"content":"x'),
++        args('y"}'),
++        chunk({}, 'tool_calls'),
++        {
++          id: 'chatcmpl-1',
++          object: 'chat.completion.chunk',
++          created: 1,
++          model: 'test-model',
++          choices: [],
++          usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
++        },
++      )}data: [DONE]\n\n`,
++      { headers: { 'Content-Type': 'text/event-stream' } },
++    )) as unknown as typeof fetch
++
++  const stream = promptAiSdkStream({
++    apiKey: 'test-key',
++    runId: 'run-1',
++    messages: [{ role: 'user', content: 'hello' }],
++    clientSessionId: 'session-1',
++    fingerprintId: 'fingerprint-1',
++    model: 'openai/gpt-5.6-luna',
++    userId: 'user-1',
++    userInputId: 'input-1',
++    sendAction: async () => undefined,
++    logger,
++    trackEvent: async () => undefined,
++    signal: new AbortController().signal,
++  } as unknown as Parameters<typeof promptAiSdkStream>[0])
++
++  const chunks: StreamChunk[] = []
++  for (;;) {
++    const next = await stream.next()
++    if (next.done) break
++    chunks.push(next.value)
++  }
++
++  const tool = chunks.filter((c) => c.type === 'tool-input' || c.type === 'tool-call')
++  expect(
++    tool.map((c) => (c.type === 'tool-input' ? `input ${c.toolName} ${c.delta}`.trim() : `call ${c.toolName}`)),
++  ).toEqual([
++    'input write_file',
++    'input write_file {"path":"a.ts",',
++    'input write_file "content":"x',
++    'input write_file y"}',
++    'call write_file',
++  ])
++  const call = tool.at(-1) as Extract<StreamChunk, { type: 'tool-call' }>
++  const inputs = tool.filter((c) => c.type === 'tool-input')
++  expect(inputs.every((c) => c.type === 'tool-input' && c.id === call.toolCallId)).toBe(true)
++})
+diff --git a/sdk/src/impl/llm.ts b/sdk/src/impl/llm.ts
+index 7637a431d..9188d279d 100644
+--- a/sdk/src/impl/llm.ts
++++ b/sdk/src/impl/llm.ts
+@@ -467,50 +467,53 @@ export async function* promptAiSdkStream(
+     if (costReported) return
+     const openrouterUsage = providerMetadata?.codebuff?.usage as
+       | OpenRouterUsageAccounting
+       | undefined
+     const costOverrideDollars = openrouterUsage
+       ? (openrouterUsage.cost ?? 0) +
+         (openrouterUsage.costDetails?.upstreamInferenceCost ?? 0)
+       : undefined
+     if (!params.onCostCalculated || !costOverrideDollars) return
+     costReported = true
+     await params.onCostCalculated(
+       calculateUsedCredits({ costDollars: costOverrideDollars }),
+     )
+   }
+ 
+   const stopSequenceHandler = new StopSequenceHandler(params.stopSequences)
+ 
+   // Track if we've yielded any content - if so, we can't safely fall back
+   let hasYieldedContent = false
+   // Native reasoning is not visible answer content, but it distinguishes a
+   // silent model stop from a legitimate empty completion.
+   let hasReceivedReasoning = false
+   // Tool calls tracked separately: a step that produced tool calls is
+   // actionable even with no text, so it is never a silent stop.
+   let hasYieldedToolCall = false
++  // Names of the tool calls whose arguments are streaming, by provider id.
++  // Their deltas are for display; neither flag above counts them.
++  const streamingToolNames = new Map<string, string>()
+ 
+   // A healthy stream always delivers a finish part with a real finishReason
+   // (and usage) before ending; its absence after the loop can mean a cut
+   // connection or an incompatible provider stream. See stream-interruption.ts.
+   let finishInfo: StreamFinishInfo | undefined
+   // Bun/undici can throw when a response body is severed instead of ending the
+   // iterator cleanly. Feed that through the same capped continuation path as a
+   // clean end without a finish marker. A retryable provider error reported in
+   // band (5xx/429 error chunk) takes the same path: see
+   // classifyErrorChunkRecovery.
+   let thrownStreamRecovery: StreamEndRecovery | undefined
+   // Any model output part, including one still held by the stop-sequence
+   // buffer or a tool call's streamed input: once one arrived, the step is not
+   // repeated (see silentTimeoutRetry).
+   let receivedModelOutput = false
+   let retryAfterSilentTimeout = false
+   /**
+    * The runtime's 5-minute fetch inactivity timeout (isFetchIdleTimeoutError)
+    * before this step received any output: nothing reached the user and no tool
+    * call exists, so the same request is sent once more. No other layer retries
+    * it: the AI SDK treats a TimeoutError as an abort. A BYOK request's timeout
+    * is sanitized into a transient network error, which the stream-interrupted
+    * recovery already retries, so it is left to that. The same timeout after
+    * output had arrived is continued instead (idleTimeoutContinuation). A
+    * second silent timeout with no output fails as before.
+@@ -730,50 +733,70 @@ export async function* promptAiSdkStream(
+       }
+     }
+     if (chunkValue.type === 'text-delta') {
+       if (!params.stopSequences) {
+         if (chunkValue.text) {
+           hasYieldedContent = true
+           yield {
+             type: 'text',
+             text: chunkValue.text,
+             ...(agentChunkMetadata ?? {}),
+           }
+         }
+         continue
+       }
+ 
+       const stopSequenceResult = stopSequenceHandler.process(chunkValue.text)
+       if (stopSequenceResult.text) {
+         hasYieldedContent = true
+         yield {
+           type: 'text',
+           text: stopSequenceResult.text,
+           ...(agentChunkMetadata ?? {}),
+         }
+       }
+     }
++    if (chunkValue.type === 'tool-input-start') {
++      streamingToolNames.set(chunkValue.id, chunkValue.toolName)
++      yield {
++        type: 'tool-input',
++        id: chunkValue.id,
++        toolName: chunkValue.toolName,
++        delta: '',
++      }
++    }
++    if (chunkValue.type === 'tool-input-delta' && chunkValue.delta) {
++      const toolName = streamingToolNames.get(chunkValue.id)
++      if (toolName !== undefined) {
++        yield {
++          type: 'tool-input',
++          id: chunkValue.id,
++          toolName,
++          delta: chunkValue.delta,
++        }
++      }
++    }
+     if (chunkValue.type === 'tool-call') {
+       hasYieldedToolCall = true
+       // The call's provider metadata (e.g. Gemini's thought signature) rides
+       // into the history's tool-call part, so the next request replays it.
+       yield chunkValue.providerMetadata
+         ? {
+             ...chunkValue,
+             providerOptions: chunkValue.providerMetadata as ProviderMetadata,
+           }
+         : chunkValue
+     }
+   }
+   if (retryAfterSilentTimeout) {
+     // The abandoned attempt's final-result promises reject with the same
+     // timeout; observe them so none is left unhandled.
+     void Promise.allSettled([
+       response.response,
+       response.request,
+       response.usage,
+       response.providerMetadata,
+     ])
+     logger.warn(
+       {
+         axiomEvent: STREAM_RECOVERY_EVENT,
+         metric: 'stream_silent_timeout_retry',
+diff --git a/sdk/src/run.ts b/sdk/src/run.ts
+index 4d63976b6..7b0ca5652 100644
+--- a/sdk/src/run.ts
++++ b/sdk/src/run.ts
+@@ -66,51 +66,54 @@ import type { TerminalCommandBroker } from './tools/run-terminal-command'
+ 
+ import type { CustomToolDefinition } from './custom-tool'
+ import type { CodebuffRequestHeadersProvider } from './impl/model-provider'
+ import type { RunState } from './run-state'
+ import type { ProjectFence } from './tools/project-confinement'
+ import type { FileFilter } from './tools/read-files'
+ import type { ServerAction } from '@codebuff/common/actions'
+ import type { FileReadWindow } from '@codebuff/common/types/contracts/client'
+ import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
+ import type { ToolName } from '@codebuff/common/tools/constants'
+ import type { PublishedClientToolName } from '@codebuff/common/tools/list'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ import type {
+   AgentUsageData,
+   ContextCompactionData,
+ } from '@codebuff/common/types/contracts/llm'
+ import type { TurnReview } from '@codebuff/common/constants/turn-review'
+ import type { TraceWriter } from '@codebuff/common/types/contracts/trace'
+ import type { DrainSteeringMessages } from '@codebuff/common/types/contracts/steering'
+ import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
+ import type {
+   Message,
+   ToolMessage,
+ } from '@codebuff/common/types/messages/codebuff-message'
+ import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
+-import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
++import type {
++  PrintModeEvent,
++  PrintModeToolInput,
++} from '@codebuff/common/types/print-mode'
+ import type {
+   ConversationSummary,
+   SessionState,
+ } from '@codebuff/common/types/session-state'
+ import type { SkillsMap } from '@codebuff/common/types/skill'
+ import type { Source } from '@codebuff/common/types/source'
+ import type { CodebuffSpawn } from '@codebuff/common/types/spawn'
+ 
+ /**
+  * Client-side replacements for the tools the SDK would otherwise execute
+  * itself, keyed by tool name. `read_files` is EXCLUDED from the mapped half
+  * and declared on its own because its signature differs: it answers a map of
+  * path to content rather than a tool-result array. As an intersection with the
+  * mapped half it was unsatisfiable — an implementation had to be assignable to
+  * both signatures at once — which is why callers cast to `never`.
+  */
+ export type OverrideToolHandlers = {
+   [K in Exclude<PublishedClientToolName, 'read_files'>]?: (
+     input: any,
+     context?: { toolCallId?: string },
+   ) => Promise<ToolResultOutput[]>
+ } & {
+   read_image?: import('@codebuff/common/types/contracts/client').RequestImageFileFn
+   read_files?: (input: {
+     filePaths: string[]
+@@ -205,51 +208,56 @@ export type CodebuffClientOptions = {
+    * Also load the user's `~/.claude/skills` and `~/.agents/skills`. Defaults
+    * to false. Set it only in a process that BELONGS to that user — an
+    * interactive CLI on their own machine. Anything server-side must leave it
+    * unset. See `LoadSkillsOptions.includeHomeSkills`.
+    */
+   includeHomeSkills?: boolean
+   projectFiles?: Record<string, string>
+   /** Precomputed index for exactly these `projectFiles` (build it with
+    *  `computeProjectIndexFromFiles`). Skips the per-run tree-sitter parse;
+    *  ignored when `projectFiles` is absent. */
+   projectIndex?: ComputedProjectIndex
+   /** See `InitialSessionStateOptions.skipSymbolIndex`. */
+   skipSymbolIndex?: boolean
+   knowledgeFiles?: Record<string, string>
+   agentDefinitions?: AgentDefinition[]
+   /** See `InitialSessionStateOptions.agentDirs`: the directories a fresh
+    *  session may import agent modules from when `agentDefinitions` is
+    *  omitted. Defaults to `~/.agents`; never the repository. */
+   agentDirs?: string[]
+   maxAgentSteps?: number
+   env?: Record<string, string>
+   /** Optional host process boundary that keeps terminal tools away from an
+    * interactive console. Headless consumers can omit it. */
+   terminalCommandBroker?: TerminalCommandBroker
+ 
++  /** Every event but `tool_input`, which goes to `handleToolInput` alone. */
+   handleEvent?: (event: PrintModeEvent) => void | Promise<void>
++  /** A tool call's arguments while the model writes them, to paint before the
++   *  call's `tool_call` event. Display only: never run or store them. Every
++   *  call that starts ends with a `done` event. Leave unset to receive none. */
++  handleToolInput?: (event: PrintModeToolInput) => void | Promise<void>
+   handleStreamChunk?: (
+     chunk:
+       | string
+       | {
+           type: 'subagent_chunk'
+           agentId: string
+           agentType: string
+           chunk: string
+         }
+       | {
+           type: 'reasoning_chunk'
+           agentId: string
+           ancestorRunIds: string[]
+           chunk: string
+         },
+   ) => void | Promise<void>
+ 
+   /** Optional filter to classify files before reading (runs before gitignore check) */
+   fileFilter?: FileFilter
+ 
+   overrideTools?: OverrideToolHandlers
+   customToolDefinitions?: CustomToolDefinition[]
+ 
+   fsSource?: Source<CodebuffFileSystem>
+   spawnSource?: Source<CodebuffSpawn>
+@@ -698,50 +706,51 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
+ }
+ 
+ async function runOnce({
+   apiKey,
+   fingerprintId,
+   byok,
+   trustedAgentPublishers,
+   disableAgentRegistry,
+   requestHeaders,
+ 
+   cwd,
+   skillsDir,
+   skillsLoader,
+   includeHomeSkills,
+   projectFiles,
+   projectIndex,
+   skipSymbolIndex,
+   knowledgeFiles,
+   agentDefinitions,
+   agentDirs,
+   maxAgentSteps = MAX_AGENT_STEPS_DEFAULT,
+   env,
+   terminalCommandBroker,
+ 
+   handleEvent,
++  handleToolInput,
+   handleStreamChunk,
+ 
+   fileFilter,
+   overrideTools,
+   customToolDefinitions,
+ 
+   fsSource = () => require('fs').promises,
+   spawnSource,
+   logger,
+   traceWriter,
+ 
+   agent,
+   prompt,
+   userId: requestedUserId,
+   apiKeyUserId,
+   content,
+   params,
+   previousRun,
+   extraToolResults,
+   signal,
+   deadlineAt,
+   drainSteeringMessages,
+   promptIsContinuation,
+   costMode,
+   extraCodebuffMetadata,
+@@ -916,50 +925,52 @@ async function runOnce({
+         type: 'error',
+         message,
+       },
+     }
+   }
+ 
+   const onResponseChunk = async (
+     action: ServerAction<'response-chunk'>,
+   ): Promise<void> => {
+     if (signal?.aborted) {
+       return
+     }
+     const { chunk } = action
+ 
+     if (typeof chunk !== 'string') {
+       if (chunk.type === 'reasoning_delta') {
+         await handleStreamChunk?.({
+           type: 'reasoning_chunk',
+           chunk: chunk.text,
+           // The agent's stable id (matches subagent_start/subagent_chunk), so
+           // subagent reasoning attributes to the right agent. (Previously this
+           // forwarded runId, which no consumer's agent map is keyed by.)
+           agentId: chunk.agentId,
+           ancestorRunIds: chunk.ancestorRunIds,
+         })
++      } else if (chunk.type === 'tool_input') {
++        await handleToolInput?.(chunk)
+       } else {
+         await handleEvent?.(chunk)
+       }
+       return
+     }
+ 
+     if (handleStreamChunk) {
+       await handleStreamChunk(chunk)
+     }
+   }
+   const onSubagentResponseChunk = async (
+     action: ServerAction<'subagent-response-chunk'>,
+   ) => {
+     if (signal?.aborted) {
+       return
+     }
+     const { agentId, agentType, chunk } = action
+ 
+     if (handleStreamChunk && chunk) {
+       await handleStreamChunk({
+         type: 'subagent_chunk',
+         agentId,
+         agentType,
+         chunk,
+       })
