@@ -1,0 +1,1100 @@
+Date: 2026-11-29T00:47:29Z
+Category: CLI
+Areas: CLI
+Commit nature: production
+Stats: +58 / -6
+Analysis notes: CLI changes across 2 file(s) (+58/−6).
+Modified files: cli/src/state/freebuff-session-store.ts, cli/src/utils/freebuff-session-relaunch.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Released on purpose: nothing is left for a later launch to resume. Only now: a quit exits a second after sending this DELETE, and one that never landed left the hour held on the server with no record, so the next launch bought another. - This process no longer holds a resumable hour (ended, released, switched). With `instanceId`, only a record of that instance: a confirmed end of an older claim must not drop the record of the hour this process holds now.
+Subsystem Architecture Documentation (from nearby package guides):
+- From `cli/README.md`:
+```markdown
+# @codebuff/cli
+
+A Terminal User Interface (TUI) package built with OpenTUI and React.
+
+## Installation
+
+```bash
+bun install
+```
+
+## Development
+
+Run the TUI in development mode:
+
+```bash
+bun run dev
+```
+
+## Testing
+
+Run the test suite:
+
+```bash
+bun test
+```
+
+### Interactive E2E Testing
+
+For testing interactive CLI features, install tmux:
+
+```bash
+# macOS
+brew install tmux
+
+# Ubuntu/Debian
+sudo apt-get install tmux
+
+# Windows (via WSL)
+wsl --install
+sudo apt-get install tmux
+```
+
+Then run the proof-of-concept:
+
+```bash
+bun run test:tmux-poc
+```
+
+[freebuff product prompt text omitted]
+
+```bash
+# ❌ Broken: tmux send-keys -t session "hello"
+# ✅ Works:  tmux send-keys -t session $'\e[200~hello\e[201~'
+```
+
+See [tmux.knowledge.md](tmux.knowledge.md) for comprehensive tmux documentation and [src/__tests__/README.md](src/__tests__/README.md) for testing documentation.
+
+## Build
+
+Compile the standalone binary (output in `bin/`):
+
+```bash
+bun run build:binary
+```
+```
+Complete Source of Modified Files (for complete module context):
+- File `cli/src/state/freebuff-session-store.ts` (248 lines):
+```
+import { create } from 'zustand'
+
+import { getAuthTokenDetails } from '../utils/auth'
+import { freebuffCliAttemptId } from '../utils/freebuff-session-identity'
+import {
+  forgetLiveFreebuffSession,
+  saveFreebuffSessionForRelaunch,
+} from '../utils/freebuff-session-relaunch'
+import {
+  callFreebuffSession,
+  holdsLiveFreebuffSlot,
+  FreebuffSessionRequestError,
+} from '../utils/freebuff-session-api'
+
+import type { FreebuffSessionResponse } from '../types/freebuff-session'
+
+export interface FreebuffSessionRetry {
+  /** One-based number of the request that will be made next. */
+  attempt: number
+  /** Absolute client timestamp when the poll loop will retry. */
+  retryAtMs: number
+}
+
+interface FreebuffSessionFailureBase {
+  message: string
+  retry: FreebuffSessionRetry | null
+  /** The server may have committed a mutating request before its result was lost. */
+  outcomeUnknown: boolean
+}
+
+export type FreebuffSessionFailure =
+  | (FreebuffSessionFailureBase & {
+      type: 'http'
+      statusCode: number
+    })
+  | (FreebuffSessionFailureBase & {
+      type: 'timeout' | 'other'
+    })
+
+/**
+ * Shared state for the freebuff free session.
+ *
+ * The hook in `use-freebuff-session.ts` owns the poll loop and writes into
+ * this store; React components subscribe via selectors, and non-React code
+ * reads via `useFreebuffSessionStore.getState()`.
+ *
+ * Navigation controls (force re-POST, mark superseded/ended) live on
+ * the module exports of `use-freebuff-session.ts` rather than on this store —
+ * that way callers don't need to null-check a "driver" slot whose lifetime
+ * is tied to the React tree.
+ */
+interface FreebuffSessionStore {
+  session: FreebuffSessionResponse | null
+  /** A POST may commit without a reply. Exit must cancel that exact attempt. */
+  pendingAdmission: { instanceId: string; token: string } | null
+  setPendingAdmission: (
+    admission: { instanceId: string; token: string } | null,
+  ) => void
+  lastRefund: number | null
+  pendingRefund: { instanceId: string; token: string } | null
+  refreshRefund: () => Promise<void>
+  releaseSlot: (
+    session?: FreebuffSessionResponse,
+    signal?: AbortSignal,
+  ) => Promise<void>
+  /**
+   * This process is being replaced by the launcher's update restart: keep the
+   * held slot instead of ending it on the way out. Every later `releaseSlot`
+   * is a no-op, which covers both exit paths — `exitCliCleanly` and the
+   * session hook's unmount cleanup that renderer teardown triggers.
+   *
+   * A multi-session CLI writes a launcher-scoped handoff and reclaims its exact
+   * instance. Legacy trials find a dead local owner and take over its row.
+   * Thus the user keeps the hour they just bought and never sees
+   * the model picker again. Ending it instead dropped them on the picker with
+   * the full price showing: the hour was still reusable server-side, but
+   * nothing said so, and some bought a different model or left.
+   */
+  keepSlotForRelaunch: () => void
+  /**
+   * The process is exiting for a reason outside the app (terminal closed,
+   * killed, launcher gone): keep an ACTIVE hour the way a crash does, so the
+   * next launch resumes it from the live record (multi-session) or the dead
+   * legacy owner record, instead of ending it. Anything not active (ended,
+   * nothing held, an admission still in flight) is released as before.
+   */
+  keepSlotForResume: () => void
+  slotKeptForRelaunch: boolean
+  failure: FreebuffSessionFailure | null
+
+  setSession: (session: FreebuffSessionResponse | null) => void
+  setFailure: (failure: FreebuffSessionFailure | null) => void
+}
+
+function instanceOf(
+  session: FreebuffSessionResponse | null | undefined,
+): string | undefined {
+  return session && 'instanceId' in session ? session.instanceId : undefined
+}
+
+export const useFreebuffSessionStore = create<FreebuffSessionStore>(
+  (set, get) => {
+    // Coalesce exit, unmount and explicit end for the same authenticated instance.
+    const releases = new Map<string, Promise<void>>()
+    return {
+      session: null,
+      pendingAdmission: null,
+      setPendingAdmission: (pendingAdmission) => set({ pendingAdmission }),
+      lastRefund: null,
+      pendingRefund: null,
+      refreshRefund: async () => {
+        const pending = get().pendingRefund
+        if (!pending || getAuthTokenDetails().token !== pending.token) return
+        const receipt = await callFreebuffSession('DELETE', pending.token, {
+          instanceId: pending.instanceId,
+        })
+        if (
+          get().pendingRefund !== pending ||
+          getAuthTokenDetails().token !== pending.token
+        )
+          return
+        if (receipt.status === 'ended' && !receipt.freebucksRefundPending)
+          // A settled receipt that names no amount is an abandoned settlement,
+          // not a zero: stop polling, but never claim the hour spent its price.
+          set({
+            lastRefund: receipt.freebucksRefund ?? null,
+            pendingRefund: null,
+          })
+      },
+      slotKeptForRelaunch: false,
+      keepSlotForRelaunch: () => {
+        const session = get().session
+        if (
+          freebuffCliAttemptId(
+            instanceOf(session) ?? get().pendingAdmission?.instanceId,
+          )
+        ) {
+          const token = getAuthTokenDetails().token
+          if (
+            session?.status !== 'active' ||
+            !token ||
+            !saveFreebuffSessionForRelaunch(
+              {
+                instanceId: session.instanceId,
+                model: session.model,
+              },
+              token,
+            )
+          )
+            return
+        }
+        set({ slotKeptForRelaunch: true })
+      },
+      keepSlotForResume: () => {
+        if (get().session?.status !== 'active') return
+        set({ slotKeptForRelaunch: true })
+      },
+      releaseSlot: (target = get().session ?? undefined, signal) => {
+        if (get().slotKeptForRelaunch) return Promise.resolve()
+        const pending = get().pendingAdmission
+        const instanceId = holdsLiveFreebuffSlot(target ?? null)
+          ? instanceOf(target)
+          : pending?.instanceId
+        if (!instanceId) {
+          forgetLiveFreebuffSession()
+          return Promise.resolve()
+        }
+        const token =
+          pending?.instanceId === instanceId
+            ? pending.token
+            : getAuthTokenDetails().token
+        if (!token || !instanceId) {
+          return Promise.reject(
+            new Error(
+              'Cannot end the session without authentication and its instance id.',
+            ),
+          )
+        }
+        const key = JSON.stringify([token, instanceId])
+        const existing = releases.get(key)
+        if (existing) return existing
+        const owner = get().session
+        const stillOwned = () =>
+          (get().session === owner ||
+            (instanceOf(owner) !== undefined &&
+              instanceOf(get().session) === instanceOf(owner))) &&
+          getAuthTokenDetails().token === token
+        const release = (async () => {
+          try {
+            const result = await callFreebuffSession('DELETE', token, {
+              instanceId,
+              signal,
+            })
+            if (result.status !== 'ended') {
+              throw new Error(
+                'The server did not confirm that the session ended.',
+              )
+            }
+            // Released on purpose: nothing is left for a later launch to
+            // resume. Only now: a quit exits a second after sending this
+            // DELETE, and one that never landed left the hour held on the
+            // server with no record, so the next launch bought another.
+            forgetLiveFreebuffSession(instanceId)
+            if (get().pendingAdmission === pending)
+              set({ pendingAdmission: null })
+            if (stillOwned())
+              set({
+                lastRefund: result.freebucksRefund ?? null,
+                pendingRefund: result.freebucksRefundPending
+                  ? { instanceId, token }
+                  : null,
+                failure: null,
+              })
+          } catch (error) {
+            if (stillOwned())
+              set({
+                failure: {
+                  type: 'other',
+                  message:
+                    error instanceof Error ? error.message : String(error),
+                  retry: null,
+                  outcomeUnknown:
+                    !(error instanceof FreebuffSessionRequestError) ||
+                    error.statusCode >= 500,
+                },
+              })
+            throw error
+          } finally {
+            releases.delete(key)
+          }
+        })()
+        releases.set(key, release)
+        return release
+      },
+      failure: null,
+      setSession: (session) =>
+        set({
+          session,
+          ...(session === null ? { pendingAdmission: null } : {}),
+          ...(session === null || session.status === 'active'
+            ? { lastRefund: null, pendingRefund: null }
+            : {}),
+        }),
+      setFailure: (failure) => set({ failure }),
+    }
+  },
+)
+```
+- File `cli/src/utils/freebuff-session-relaunch.ts` (251 lines):
+```
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { getConfigDir } from './auth'
+import { getCliEnv } from './env'
+import { freebuffCliAttemptId } from './freebuff-session-identity'
+
+type Handoff = { instanceId: string; model: string }
+const tokenKey = (token: string) =>
+  createHash('sha256').update(token).digest('hex')
+function handoffPath(): string | undefined {
+  const pid = getCliEnv().CODEBUFF_LAUNCHER_PID
+  return pid && /^[1-9]\d*$/.test(pid)
+    ? path.join(getConfigDir(), `freebuff-relaunch-${pid}.json`)
+    : undefined
+}
+
+/** A launcher survives its update restart, unlike the child CLI. Scope the
+ * handoff to that launcher so another terminal cannot inherit its purchase. */
+export function saveFreebuffSessionForRelaunch(
+  handoff: Handoff,
+  token: string,
+): boolean {
+  const file = handoffPath()
+  if (!file) return false
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...handoff,
+        tokenKey: tokenKey(token),
+        savedAt: Date.now(),
+      }),
+      { mode: 0o600 },
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function consumeFreebuffSessionRelaunch(
+  token: string,
+): Handoff | undefined {
+  const file = handoffPath()
+  if (!file) return undefined
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (
+      value.tokenKey === tokenKey(token) &&
+      typeof value.savedAt === 'number' &&
+      Date.now() - value.savedAt >= 0 &&
+      Date.now() - value.savedAt < 120_000 &&
+      typeof value.instanceId === 'string' &&
+      freebuffCliAttemptId(value.instanceId) &&
+      typeof value.model === 'string'
+    )
+      return { instanceId: value.instanceId, model: value.model }
+  } catch {
+    // Missing/stale handoffs are ordinary startup, never an account-wide search.
+  } finally {
+    try {
+      fs.unlinkSync(file)
+    } catch {}
+  }
+  return undefined
+}
+
+// ---------------------------------------------------------------- crash recovery
+//
+// The handoff above only exists when the launcher asked for the restart. A
+// crash (or a closed terminal, or a kill) skips it, so the next launch minted a
+// fresh claim and bought a second hour while the first sat unused on the
+// server until expiry. Each live multi-session CLI therefore keeps one record
+// of the hour it holds, named by its own PID. A later launch on the same
+// account may resume a record ONLY when that PID is no longer running, the
+// hour has not expired, and no live CLI holds the same instance. The claim is
+// an atomic rename, so two terminals opened together cannot both resume it.
+
+type LiveRecord = Handoff & {
+  tokenKey: string
+  ownerPid: number
+  expiresAt: number
+}
+
+const LIVE_PREFIX = 'freebuff-live-'
+
+function livePath(pid: number): string {
+  return path.join(getConfigDir(), `${LIVE_PREFIX}${pid}.json`)
+}
+
+/** Treat only "no such process" as dead. Any other answer (EPERM, an
+ *  unsupported platform, a Windows OpenProcess that failed under memory
+ *  pressure) means alive: that costs at worst a kept record or a late launcher
+ *  check, where "dead" would end a healthy CLI. */
+export function isProcessAlive(
+  pid: number,
+  kill: (pid: number, signal: number) => unknown = process.kill,
+): boolean {
+  try {
+    kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== 'ESRCH'
+  }
+}
+
+export function recordLiveFreebuffSession(
+  session: Handoff & { expiresAt: string },
+  token: string,
+): void {
+  const expiresAt = Date.parse(session.expiresAt)
+  if (!freebuffCliAttemptId(session.instanceId) || !Number.isFinite(expiresAt))
+    return
+  try {
+    fs.mkdirSync(getConfigDir(), { recursive: true })
+    const record: LiveRecord = {
+      instanceId: session.instanceId,
+      model: session.model,
+      tokenKey: tokenKey(token),
+      ownerPid: process.pid,
+      expiresAt,
+    }
+    fs.writeFileSync(livePath(process.pid), JSON.stringify(record), {
+      mode: 0o600,
+    })
+  } catch {
+    // Best effort: without a record a crash costs a new hour, as before.
+  }
+}
+
+/** This process no longer holds a resumable hour (ended, released, switched).
+ *  With `instanceId`, only a record of that instance: a confirmed end of an
+ *  older claim must not drop the record of the hour this process holds now. */
+export function forgetLiveFreebuffSession(instanceId?: string): void {
+  const file = livePath(process.pid)
+  try {
+    if (
+      instanceId !== undefined &&
+      JSON.parse(fs.readFileSync(file, 'utf8')).instanceId !== instanceId
+    )
+      return
+  } catch {
+    return
+  }
+  try {
+    fs.unlinkSync(file)
+  } catch {}
+}
+
+function readLiveRecords(): Array<{ file: string; record: LiveRecord }> {
+  let names: string[]
+  try {
+    names = fs.readdirSync(getConfigDir())
+  } catch {
+    return []
+  }
+  const records: Array<{ file: string; record: LiveRecord }> = []
+  for (const name of names) {
+    if (!name.startsWith(LIVE_PREFIX) || !name.endsWith('.json')) continue
+    const file = path.join(getConfigDir(), name)
+    try {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (
+        typeof value.instanceId === 'string' &&
+        freebuffCliAttemptId(value.instanceId) &&
+        typeof value.model === 'string' &&
+        typeof value.tokenKey === 'string' &&
+        Number.isInteger(value.ownerPid) &&
+        typeof value.expiresAt === 'number'
+      )
+        records.push({ file, record: value as LiveRecord })
+    } catch {}
+  }
+  return records
+}
+
+/**
+ * Resume the unexpired hour a crashed CLI on this account left behind, if any.
+ * Expired records whose owner is gone are deleted on the way.
+ */
+export function consumeCrashedFreebuffSession(
+  token: string,
+  now = Date.now(),
+): Handoff | undefined {
+  const key = tokenKey(token)
+  const records = readLiveRecords()
+  const alive = new Map<number, boolean>()
+  const aliveOf = (pid: number) => {
+    if (!alive.has(pid))
+      alive.set(pid, pid === process.pid || isProcessAlive(pid))
+    return alive.get(pid)!
+  }
+  const heldByLiveOwner = new Set(
+    records
+      .filter(({ record }) => aliveOf(record.ownerPid))
+      .map(({ record }) => record.instanceId),
+  )
+  const candidates = records
+    .filter(({ file, record }) => {
+      if (aliveOf(record.ownerPid)) return false
+      if (record.expiresAt <= now) {
+        try {
+          fs.unlinkSync(file)
+        } catch {}
+        return false
+      }
+      return (
+        record.tokenKey === key && !heldByLiveOwner.has(record.instanceId)
+      )
+    })
+    // The most recently bought hour has the most time left.
+    .sort((a, b) => b.record.expiresAt - a.record.expiresAt)
+  for (const { file, record } of candidates) {
+    const claimed = `${file}.claimed-${process.pid}`
+    try {
+      fs.renameSync(file, claimed)
+    } catch {
+      continue // another launch won this record
+    }
+    try {
+      fs.unlinkSync(claimed)
+    } catch {}
+    forgetDeadRecordsFor(record.instanceId, aliveOf)
+    return { instanceId: record.instanceId, model: record.model }
+  }
+  return undefined
+}
+
+/** A resumed instance must not stay resumable through another dead record. */
+function forgetDeadRecordsFor(
+  instanceId: string,
+  aliveOf: (pid: number) => boolean = isProcessAlive,
+): void {
+  for (const { file, record } of readLiveRecords()) {
+    if (record.instanceId === instanceId && !aliveOf(record.ownerPid)) {
+      try {
+        fs.unlinkSync(file)
+      } catch {}
+    }
+  }
+}
+
+/** After an update handoff resumes an instance, the dead parent's record of the
+ *  same instance must not let a third terminal resume it too. */
+export function forgetCrashRecordsFor(instanceId: string): void {
+  forgetDeadRecordsFor(instanceId)
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/state/freebuff-session-store.test.ts` (22 matching lines):
+```
+admittedAt: '2099-09-07T12:00:00Z',
+  expiresAt: '2099-09-07T13:00:00Z',
+  remainingMs: 300000,
+}
+let fetchSpy: ReturnType<typeof spyOn>
+let authSpy: ReturnType<typeof spyOn>
+
+beforeEach(() => {
+  authSpy = spyOn(auth, 'getAuthTokenDetails').mockReturnValue({
+    token: 'test-token',
+    source: 'environment',
+  })
+  fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async () =>
+    Response.json({
+      status: 'ended',
+      freebucksRefund: 4,
+    })) as unknown as typeof fetch)
+  useFreebuffSessionStore.getState().setSession(activeSession)
+})
+afterEach(() => {
+  fetchSpy.mockRestore()
+  authSpy.mockRestore()
+  useFreebuffSessionStore.getState().setSession(null)
+})
+
+test('release owns the refund receipt and sends the held instance', async () => {
+  await useFreebuffSessionStore.getState().releaseSlot()
+  expect(useFreebuffSessionStore.getState().lastRefund).toBe(4)
+  const [, init] = fetchSpy.mock.calls[0]!
+  expect(init.method).toBe('DELETE')
+  expect(new Headers(init.headers).get('x-freebuff-instance-id')).toBe(
+    'held-cli',
+  )
+  useFreebuffSessionStore.getState().setSession({ status: 'none' })
+  expect(useFreebuffSessionStore.getState().lastRefund).toBe(4)
+  useFreebuffSessionStore.getState().setSession(activeSession)
+  expect(useFreebuffSessionStore.getState().lastRefund).toBeNull()
+  await useFreebuffSessionStore.getState().releaseSlot()
+  useFreebuffSessionStore.getState().setSession(null)
+  expect(useFreebuffSessionStore.getState().lastRefund).toBeNull()
+})
+```
+- File `cli/src/utils/__tests__/freebuff-session-api.test.ts` (21 matching lines):
+```
+freebuffSessionUnreachableMessage,
+  isFreebuffSessionNetworkError,
+  mergeCompactActiveSession,
+} from '../freebuff-session-api'
+import {
+  newFreebuffCliInstanceId,
+  freebuffSessionMetadata,
+} from '../freebuff-session-identity'
+
+let fetchSpy: ReturnType<typeof spyOn> | undefined
+
+afterEach(() => {
+  fetchSpy?.mockRestore()
+  fetchSpy = undefined
+})
+
+test('a full-access pick reaches the session POST header unchanged', async () => {
+  fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ status: 'none' }), {
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  const resolved = resolveFreebuffModelForAccessTier(
+    FREEBUFF_GLM_V53_FLASH_MODEL_ID,
+    'full',
+  )
+
+  await callFreebuffSession('POST', 'test-token', { model: resolved })
+
+  expect(fetchSpy).toHaveBeenCalledTimes(1)
+```
+- File `cli/src/hooks/use-freebuff-session.ts` (13 matching lines):
+```
+import { IS_FREEBUFF } from '../utils/constants'
+import {
+  deadLegacyFreebuffOwner,
+  forgetFreebuffInstanceOwner,
+  isFreebuffInstanceOwnedByDeadLocalProcess,
+  recordFreebuffInstanceOwner,
+} from '../utils/freebuff-instance-owner'
+import { logger } from '../utils/logger'
+import {
+  consumeCrashedFreebuffSession,
+  consumeFreebuffSessionRelaunch,
+  forgetCrashRecordsFor,
+  forgetLiveFreebuffSession,
+  recordLiveFreebuffSession,
+} from '../utils/freebuff-session-relaunch'
+import {
+  freebuffCliAttemptId,
+  newFreebuffCliInstanceId,
+} from '../utils/freebuff-session-identity'
+import { getSystemMessage } from '../utils/message-history'
+import {
+  clearReferralCache,
+  getCachedReferral,
+  rememberReferral,
+} from '../utils/freebuff-referral-cache'
+…
+...(freebucks !== undefined ? { freebucks } : {}),
+    ...(limitedModelOffers.length > 0 ? { limitedModelOffers } : {}),
+    ...(countryCode ? { countryCode } : {}),
+    ...(countryBlockReason ? { countryBlockReason } : {}),
+    ...(ipPrivacySignals ? { ipPrivacySignals } : {}),
+  }
+}
+
+interface RestartOpts {
+  /** Send-time admission owns a queued prompt and has already waited for the run to finish. */
+  preserveQueue?: boolean
+  resetChat?: boolean
+  /** DELETE the held slot before restarting so the next POST starts clean. */
+  releaseSlot?: boolean
+}
+
+async function restartFreebuffSession(
+  mode: RestartMode,
+  opts: RestartOpts = {},
+): Promise<void> {
+  if (!IS_FREEBUFF) return
+  // A reset changes chat ownership. Stop and checkpoint the old run before
+  // resetting its store so late deltas cannot land in the next session.
+  if (opts.resetChat || (opts.releaseSlot && !opts.preserveQueue)) {
+    stopActiveRun('session-transition')
+  }
+  // Halt the running poll loop before we touch local stores or DELETE the
+  // slot. Otherwise an in-flight GET could land mid-reset and overwrite
+  // state, or the next scheduled tick could fire between DELETE and
+  // restart() with stale assumptions. restart() re-aborts and re-arms
+  // below; the extra abort here is cheap.
+  const currentController = controller
+  const currentToken = getAuthTokenDetails().token
+  const currentSession = useFreebuffSessionStore.getState().session
+  const currentAttempt = useFreebuffSessionStore.getState().pendingAdmission
+  const stillCurrent = () =>
+    controller === currentController &&
+    getAuthTokenDetails().token === currentToken &&
+    useFreebuffSessionStore.getState().session === currentSession
+```
+- File `cli/src/utils/__tests__/freebuff-session-api-catalog.test.ts` (11 matching lines):
+```
+} from '../../state/freebuff-catalog-store'
+import {
+  callFreebuffSession,
+  FreebuffSessionRequestError,
+} from '../freebuff-session-api'
+import { catalogFixture, catalogRow, rotateHandles } from './freebuff-catalog-fixtures'
+
+const CATALOG = catalogFixture([catalogRow('m-flash'), catalogRow('m-mimo')])
+
+let fetchSpy: ReturnType<typeof spyOn> | undefined
+
+afterEach(() => {
+  fetchSpy?.mockRestore()
+  fetchSpy = undefined
+  setFreebuffCatalog(null)
+  useFreebuffCatalogStore.setState({ refreshAfterStale: null })
+})
+
+const headersOf = (call: unknown[]) =>
+  new Headers((call[1] as RequestInit | undefined)?.headers)
+
+const stale = () =>
+  new Response(JSON.stringify({ error: 'freebuff_catalog_stale' }), {
+    status: 409,
+    headers: { 'content-type': 'application/json' },
+  })
+
+test('fallback mode sends neither the protocol header nor a handle', async () => {
+  fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValue(
+    Response.json({ status: 'none' }),
+  )
+  await callFreebuffSession('POST', 'tok', { model: 'mimo/mimo-v2.5' })
+  const headers = headersOf(fetchSpy.mock.calls[0]!)
+  expect(headers.get('x-freebuff-catalog-protocol')).toBeNull()
+  expect(headers.get('x-freebuff-model')).toBe('mimo/mimo-v2.5')
+})
+
+test('catalog mode sends the protocol header on every call and the handle for a key', async () => {
+  setFreebuffCatalog(CATALOG)
+  fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async () =>
+    Response.json({ status: 'none' })) as unknown as typeof fetch)
+```
+- File `cli/src/utils/__tests__/freebuff-session-crash-recovery.test.ts` (11 matching lines):
+```
+instanceId: 'cli:closed-terminal',
+    admittedAt: new Date().toISOString(),
+    expiresAt: new Date(hour()).toISOString(),
+    remainingMs: 3_000_000,
+  }
+  let fetchSpy: ReturnType<typeof spyOn>
+  let authSpy: ReturnType<typeof spyOn>
+  beforeEach(() => {
+    authSpy = spyOn(auth, 'getAuthTokenDetails').mockReturnValue({
+      token,
+      source: 'environment',
+    })
+    fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async () =>
+      Response.json({ status: 'ended' })) as unknown as typeof fetch)
+    useFreebuffSessionStore.getState().setSession(held)
+    recordLiveFreebuffSession(held, token)
+  })
+  afterEach(() => {
+    fetchSpy.mockRestore()
+    authSpy.mockRestore()
+    useFreebuffSessionStore.setState({ slotKeptForRelaunch: false })
+    useFreebuffSessionStore.getState().setSession(null)
+  })
+
+  /** What the next launch sees once this process has exited. */
+  function relaunch() {
+    const own = join(configDir, `freebuff-live-${process.pid}.json`)
+    if (!existsSync(own)) return consumeCrashedFreebuffSession(token)
+    const pid = deadPid()
+    const record = JSON.parse(readFileSync(own, 'utf8'))
+    rmSync(own)
+    writeFileSync(
+      join(configDir, `freebuff-live-${pid}.json`),
+      JSON.stringify({ ...record, ownerPid: pid }),
+    )
+    return consumeCrashedFreebuffSession(token)
+  }
+
+  test('terminal closed: no end is sent and the relaunch resumes the hour', async () => {
+    useFreebuffSessionStore.getState().keepSlotForResume()
+    // exitCliCleanly and the session hook's unmount both release on the way out
+    await useFreebuffSessionStore.getState().releaseSlot()
+    await useFreebuffSessionStore.getState().releaseSlot(held)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(relaunch()).toEqual({
+      instanceId: 'cli:closed-terminal',
+      model: 'mimo/mimo-v2.5',
+    })
+  })
+
+  test('an in-app quit still ends the hour, leaving nothing to resume', async () => {
+    await useFreebuffSessionStore.getState().releaseSlot()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy.mock.calls[0]![1].method).toBe('DELETE')
+    expect(relaunch()).toBeUndefined()
+  })
+```
+- File `cli/src/hooks/__tests__/freebuff-model-switch.test.tsx` (8 matching lines):
+```
+import { useFreebuffSessionStore } from '../../state/freebuff-session-store'
+import * as auth from '../../utils/auth'
+import { IS_FREEBUFF } from '../../utils/constants'
+import { startFreebuffSession, useFreebuffSession } from '../use-freebuff-session'
+
+const GLM = 'z-ai/glm-5.3-flash'
+const DEEPSEEK = 'deepseek/deepseek-v4-flash'
+
+/**
+ * The deliberate-switch path: a user on one model picks another, the server
+ * answers `model_locked`, and the CLI ends the held session before re-claiming.
+ *
+ * The DELETE it issues MUST carry the held session's instance id. Ending is
+ * instance-keyed since the 90%-refund settlement (2026-09-07) — the handler
+ * answers 400 `instance_required` without it — and for two days before that
+ * release the switch path sent a bare DELETE, so every pick of a second model
+ * died with "ending it failed" and reverted to the model already running.
+ *
+ * The id has to come off the GET rather than from this process's own state:
+ * the locked row is frequently a stale one from a CLI that crashed, whose
+ * instance this process never saw.
+ *
+ * Run with: FREEBUFF_MODE=true bun test src/hooks/__tests__/freebuff-model-switch.test.tsx
+ */
+describe.skipIf(!IS_FREEBUFF)('freebuff model switch', () => {
+  let authSpy: ReturnType<typeof spyOn>
+  let fetchSpy: ReturnType<typeof spyOn>
+…
+beforeEach(() => {
+    authSpy = spyOn(auth, 'getAuthTokenDetails').mockReturnValue({
+      token: 'test-token',
+      source: 'environment',
+    })
+    useChatStore.getState().reset()
+    useFreebuffModelStore.getState().setSelectedModel(GLM)
+  })
+
+  afterEach(() => {
+    authSpy.mockRestore()
+    fetchSpy?.mockRestore()
+    useFreebuffSessionStore.getState().setSession(null)
+    useFreebuffSessionStore.getState().setFailure(null)
+    useChatStore.getState().reset()
+  })
+
+  test('ends the held session with its instance id, then switches', async () => {
+    const calls: Array<{ method: string; instanceId: string | null }> = []
+    let switched: () => void
+    const switchedToDeepseek = new Promise<void>((resolve) => {
+      switched = resolve
+    })
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `cli/src/utils/__tests__/freebuff-session-crash-recovery.test.ts`
+```
+  // A quit exits a second after sending its DELETE. When that DELETE never
+  // landed, the record was already gone and the hour still held on the
+  // server, so the next launch bought another (2026-11-27).
+  test.each(['still in flight when the process exits', 'failed'] as const)(
+    'an in-app quit whose end is %s leaves the hour for the next launch',
+    async (outcome) => {
+      let exit = () => {}
+      fetchSpy.mockImplementation((() =>
+        outcome === 'failed'
+          ? Promise.reject(new Error('network down'))
+          : new Promise((_, reject) => {
+              exit = () => reject(new Error('process exited'))
+            })) as unknown as typeof fetch)
+      const released = useFreebuffSessionStore
+        .getState()
+        .releaseSlot()
+        .catch(() => {})
+      try {
+        for (let i = 0; i < 100 && fetchSpy.mock.calls.length === 0; i++)
+          await Bun.sleep(1)
+        await Bun.sleep(5)
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(fetchSpy.mock.calls[0]![1].method).toBe('DELETE')
+        expect(relaunch()).toEqual({
+          instanceId: 'cli:closed-terminal',
+          model: 'mimo/mimo-v2.5',
+        })
+      } finally {
+        exit()
+        await released
+      }
+    },
+  )
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/cli/src/state/freebuff-session-store.ts b/cli/src/state/freebuff-session-store.ts
+index 7efc68374..5ee1094a9 100644
+--- a/cli/src/state/freebuff-session-store.ts
++++ b/cli/src/state/freebuff-session-store.ts
+@@ -135,88 +135,94 @@ export const useFreebuffSessionStore = create<FreebuffSessionStore>(
+             instanceOf(session) ?? get().pendingAdmission?.instanceId,
+           )
+         ) {
+           const token = getAuthTokenDetails().token
+           if (
+             session?.status !== 'active' ||
+             !token ||
+             !saveFreebuffSessionForRelaunch(
+               {
+                 instanceId: session.instanceId,
+                 model: session.model,
+               },
+               token,
+             )
+           )
+             return
+         }
+         set({ slotKeptForRelaunch: true })
+       },
+       keepSlotForResume: () => {
+         if (get().session?.status !== 'active') return
+         set({ slotKeptForRelaunch: true })
+       },
+       releaseSlot: (target = get().session ?? undefined, signal) => {
+         if (get().slotKeptForRelaunch) return Promise.resolve()
+-        // Released on purpose: nothing is left for a later launch to resume.
+-        forgetLiveFreebuffSession()
+         const pending = get().pendingAdmission
+         const instanceId = holdsLiveFreebuffSlot(target ?? null)
+           ? instanceOf(target)
+           : pending?.instanceId
+-        if (!instanceId) return Promise.resolve()
++        if (!instanceId) {
++          forgetLiveFreebuffSession()
++          return Promise.resolve()
++        }
+         const token =
+           pending?.instanceId === instanceId
+             ? pending.token
+             : getAuthTokenDetails().token
+         if (!token || !instanceId) {
+           return Promise.reject(
+             new Error(
+               'Cannot end the session without authentication and its instance id.',
+             ),
+           )
+         }
+         const key = JSON.stringify([token, instanceId])
+         const existing = releases.get(key)
+         if (existing) return existing
+         const owner = get().session
+         const stillOwned = () =>
+           (get().session === owner ||
+             (instanceOf(owner) !== undefined &&
+               instanceOf(get().session) === instanceOf(owner))) &&
+           getAuthTokenDetails().token === token
+         const release = (async () => {
+           try {
+             const result = await callFreebuffSession('DELETE', token, {
+               instanceId,
+               signal,
+             })
+             if (result.status !== 'ended') {
+               throw new Error(
+                 'The server did not confirm that the session ended.',
+               )
+             }
++            // Released on purpose: nothing is left for a later launch to
++            // resume. Only now: a quit exits a second after sending this
++            // DELETE, and one that never landed left the hour held on the
++            // server with no record, so the next launch bought another.
++            forgetLiveFreebuffSession(instanceId)
+             if (get().pendingAdmission === pending)
+               set({ pendingAdmission: null })
+             if (stillOwned())
+               set({
+                 lastRefund: result.freebucksRefund ?? null,
+                 pendingRefund: result.freebucksRefundPending
+                   ? { instanceId, token }
+                   : null,
+                 failure: null,
+               })
+           } catch (error) {
+             if (stillOwned())
+               set({
+                 failure: {
+                   type: 'other',
+                   message:
+                     error instanceof Error ? error.message : String(error),
+                   retry: null,
+                   outcomeUnknown:
+                     !(error instanceof FreebuffSessionRequestError) ||
+                     error.statusCode >= 500,
+                 },
+               })
+             throw error
+           } finally {
+diff --git a/cli/src/utils/freebuff-session-relaunch.ts b/cli/src/utils/freebuff-session-relaunch.ts
+index b7567c4a2..83eaed94b 100644
+--- a/cli/src/utils/freebuff-session-relaunch.ts
++++ b/cli/src/utils/freebuff-session-relaunch.ts
+@@ -109,54 +109,66 @@ export function isProcessAlive(
+ 
+ export function recordLiveFreebuffSession(
+   session: Handoff & { expiresAt: string },
+   token: string,
+ ): void {
+   const expiresAt = Date.parse(session.expiresAt)
+   if (!freebuffCliAttemptId(session.instanceId) || !Number.isFinite(expiresAt))
+     return
+   try {
+     fs.mkdirSync(getConfigDir(), { recursive: true })
+     const record: LiveRecord = {
+       instanceId: session.instanceId,
+       model: session.model,
+       tokenKey: tokenKey(token),
+       ownerPid: process.pid,
+       expiresAt,
+     }
+     fs.writeFileSync(livePath(process.pid), JSON.stringify(record), {
+       mode: 0o600,
+     })
+   } catch {
+     // Best effort: without a record a crash costs a new hour, as before.
+   }
+ }
+ 
+-/** This process no longer holds a resumable hour (ended, released, switched). */
+-export function forgetLiveFreebuffSession(): void {
++/** This process no longer holds a resumable hour (ended, released, switched).
++ *  With `instanceId`, only a record of that instance: a confirmed end of an
++ *  older claim must not drop the record of the hour this process holds now. */
++export function forgetLiveFreebuffSession(instanceId?: string): void {
++  const file = livePath(process.pid)
+   try {
+-    fs.unlinkSync(livePath(process.pid))
++    if (
++      instanceId !== undefined &&
++      JSON.parse(fs.readFileSync(file, 'utf8')).instanceId !== instanceId
++    )
++      return
++  } catch {
++    return
++  }
++  try {
++    fs.unlinkSync(file)
+   } catch {}
+ }
+ 
+ function readLiveRecords(): Array<{ file: string; record: LiveRecord }> {
+   let names: string[]
+   try {
+     names = fs.readdirSync(getConfigDir())
+   } catch {
+     return []
+   }
+   const records: Array<{ file: string; record: LiveRecord }> = []
+   for (const name of names) {
+     if (!name.startsWith(LIVE_PREFIX) || !name.endsWith('.json')) continue
+     const file = path.join(getConfigDir(), name)
+     try {
+       const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+       if (
+         typeof value.instanceId === 'string' &&
+         freebuffCliAttemptId(value.instanceId) &&
+         typeof value.model === 'string' &&
+         typeof value.tokenKey === 'string' &&
+         Number.isInteger(value.ownerPid) &&
+         typeof value.expiresAt === 'number'
+       )
+         records.push({ file, record: value as LiveRecord })
+
+```
