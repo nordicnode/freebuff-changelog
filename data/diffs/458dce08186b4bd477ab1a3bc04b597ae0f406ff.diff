@@ -1,0 +1,1519 @@
+diff --git a/common/src/sites/__tests__/asset-upload.test.ts b/common/src/sites/__tests__/asset-upload.test.ts
+new file mode 100644
+index 000000000..ff51d5645
+--- /dev/null
++++ b/common/src/sites/__tests__/asset-upload.test.ts
+@@ -0,0 +1,274 @@
++import { afterEach, expect, test } from 'bun:test'
++import { createHash } from 'node:crypto'
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++import {
++  SITE_UPLOAD_CHUNK_FILES,
++  SITE_UPLOAD_CHUNK_PATH_BYTES,
++  SITE_UPLOAD_TARGET_BYTES,
++  siteUploadChunks,
++} from '../assets'
++import { SitesClient } from '../client'
++import { bundleSiteFiles } from '../local-files'
++
++const MiB = 1024 * 1024
++const siteId = 'fb44f955-0d10-4f7c-9415-b378c9a5c67c'
++const roots: string[] = []
++afterEach(async () => {
++  await Promise.all(
++    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
++  )
++})
++const sha256 = (bytes: Buffer) =>
++  createHash('sha256').update(bytes).digest('hex')
++
++/** A site whose public files are `files` (path → bytes). */
++async function site(files: Record<string, Buffer>) {
++  const root = await mkdtemp(join(tmpdir(), 'site-assets-'))
++  roots.push(root)
++  await writeFile(join(root, 'worker.js'), 'export default {}')
++  await writeFile(
++    join(root, 'manifest.json'),
++    JSON.stringify({
++      entrypoint: 'worker.js',
++      compatibilityDate: '2026-10-01',
++      modules: [{ name: 'worker.js', type: 'esm', path: 'worker.js' }],
++      assetsDirectory: 'public',
++    }),
++  )
++  for (const [path, bytes] of Object.entries(files)) {
++    await mkdir(join(root, 'public', path, '..'), { recursive: true })
++    await writeFile(join(root, 'public', path), bytes)
++  }
++  return root
++}
++
++type Call = { path: string; body: any; key: string | null }
++function hosting(
++  answer: (call: Call) => Response | Promise<Response> = () =>
++    Response.json({ operation: { id: 'receipt', state: 'succeeded' } }),
++) {
++  const calls: Call[] = []
++  const client = new SitesClient({
++    getToken: () => 'token',
++    host: 'https://sites.test',
++    originApp: 'desktop',
++    fetcher: async (url, init) => {
++      const call = {
++        path: url.replace(
++          `https://sites.test/api/v1/sites/${siteId}/environments/preview`,
++          '',
++        ),
++        body: JSON.parse(String(init.body)),
++        key: new Headers(init.headers).get('Idempotency-Key'),
++      }
++      calls.push(call)
++      return answer(call)
++    },
++  })
++  const deploy = (root: string) =>
++    client.runToolWithContext(
++      'sites_deploy',
++      {
++        siteId,
++        environment: 'preview',
++        requestId: 'request-1234',
++        manifestPath: 'manifest.json',
++      },
++      root,
++      'build',
++    )
++  return { calls, deploy }
++}
++
++test('the bundle lists static files by hash and size, and carries asset rules inline', async () => {
++  const root = await site({
++    'index.html': Buffer.from('<title>Home</title>'),
++    _headers: Buffer.from('/*\n  X-Frame-Options: DENY\n'),
++  })
++  const { deployment, assetsDirectory } = await bundleSiteFiles(
++    root,
++    'manifest.json',
++  )
++  expect(assetsDirectory).toBe('public')
++  expect(deployment.assets).toEqual([
++    {
++      path: '/_headers',
++      contentBase64: Buffer.from('/*\n  X-Frame-Options: DENY\n').toString(
++        'base64',
++      ),
++    },
++    {
++      path: '/index.html',
++      hash: sha256(Buffer.from('<title>Home</title>')),
++      size: 19,
++    },
++  ])
++})
++
++test('a small site is still sent whole, in one deploy request', async () => {
++  const root = await site({ 'index.html': Buffer.from('<h1>hi</h1>') })
++  const { calls, deploy } = hosting()
++  expect(JSON.stringify(await deploy(root))).toContain('receipt')
++  expect(calls.map((call) => call.path)).toEqual(['/deployments'])
++  expect(calls[0].body.assets).toEqual([
++    {
++      path: '/index.html',
++      contentBase64: Buffer.from('<h1>hi</h1>').toString('base64'),
++    },
++  ])
++})
++
++test('a large site uploads only the files hosting lacks, then deploys by hash with the inline files the server named', async () => {
++  const big = (fill: string) => Buffer.alloc(6 * MiB, fill)
++  const files = {
++    'index.html': Buffer.from('<title>Home</title>'),
++    'a.bin': big('a'),
++    'b.bin': big('b'),
++    'c.bin': big('c'),
++    'kept.bin': big('k'),
++  }
++  const root = await site(files)
++  const { calls, deploy } = hosting((call) => {
++    if (call.path === '/assets')
++      return Response.json({
++        missing: ['/a.bin', '/b.bin', '/c.bin'],
++        inline: ['/index.html'],
++      })
++    if (call.path === '/assets/upload')
++      return Response.json({ uploaded: call.body.files.length })
++    return Response.json({ operation: { id: 'receipt', state: 'succeeded' } })
++  })
++  expect(JSON.stringify(await deploy(root))).toContain('receipt')
++  expect(calls.map((call) => call.path)).toEqual([
++    '/assets',
++    // 6 MiB each: a 16 MiB request holds two.
++    '/assets/upload',
++    '/assets/upload',
++    '/deployments',
++  ])
++  // The check names every file by hash and sends no bytes.
++  expect(calls[0].body.assets).toHaveLength(5)
++  expect(JSON.stringify(calls[0].body)).not.toContain('contentBase64')
++  const uploaded = calls
++    .filter((call) => call.path === '/assets/upload')
++    .flatMap((call) => call.body.files)
++  expect(uploaded.map((file: { path: string }) => file.path)).toEqual([
++    '/a.bin',
++    '/b.bin',
++    '/c.bin',
++  ])
++  expect(Buffer.from(uploaded[2].contentBase64, 'base64')).toEqual(
++    files['c.bin'],
++  )
++  // Neither the check nor an upload is an operation.
++  expect(calls.slice(0, 3).every((call) => call.key === null)).toBe(true)
++  const deployment = calls.at(-1)!
++  expect(deployment.key).toBe('request-1234')
++  const assets = Object.fromEntries(
++    deployment.body.assets.map((asset: { path: string }) => [
++      asset.path,
++      asset,
++    ]),
++  )
++  expect(assets['/index.html']).toEqual({
++    path: '/index.html',
++    hash: sha256(files['index.html']),
++    size: files['index.html'].length,
++    contentBase64: files['index.html'].toString('base64'),
++  })
++  expect(assets['/kept.bin']).toEqual({
++    path: '/kept.bin',
++    hash: sha256(files['kept.bin']),
++    size: 6 * MiB,
++  })
++})
++
++test('a file that changes after it was hashed is not uploaded', async () => {
++  const root = await site({
++    'a.bin': Buffer.alloc(9 * MiB, 'a'),
++  })
++  const { calls, deploy } = hosting(async (call) => {
++    if (call.path === '/assets') {
++      // The build rewrites the file between the bundle and its upload.
++      await writeFile(join(root, 'public', 'a.bin'), Buffer.alloc(9 * MiB, 'z'))
++      return Response.json({ missing: ['/a.bin'], inline: [] })
++    }
++    throw new Error('nothing may be uploaded or deployed')
++  })
++  expect(await deploy(root)).toEqual({
++    error: 'invalid_site_request',
++    message: 'Site file changed during upload. Rebuild and retry.',
++  })
++  expect(calls.map((call) => call.path)).toEqual(['/assets'])
++})
++
++test('a backend without uploads gets the site whole; a briefly rate-limited upload waits and retries', async () => {
++  const root = await site({ 'a.bin': Buffer.alloc(9 * MiB, 'a') })
++  const old = hosting((call) =>
++    call.path === '/assets'
++      ? Response.json(
++          { error: 'route_not_found', message: 'Sites route not found.' },
++          { status: 404 },
++        )
++      : Response.json({ operation: { id: 'receipt', state: 'succeeded' } }),
++  )
++  expect(JSON.stringify(await old.deploy(root))).toContain('receipt')
++  expect(old.calls.map((call) => call.path)).toEqual([
++    '/assets',
++    '/deployments',
++  ])
++  expect(old.calls[1].body.assets[0].contentBase64).toBeDefined()
++
++  let refused = false
++  const limited = hosting((call) => {
++    if (call.path === '/assets')
++      return Response.json({ missing: ['/a.bin'], inline: [] })
++    if (call.path === '/assets/upload' && !refused) {
++      refused = true
++      return Response.json(
++        { error: 'sites_upload_rate_limited', message: 'Too many.' },
++        { status: 429, headers: { 'Retry-After': '1' } },
++      )
++    }
++    if (call.path === '/assets/upload') return Response.json({ uploaded: 1 })
++    return Response.json({ operation: { id: 'receipt', state: 'succeeded' } })
++  })
++  expect(JSON.stringify(await limited.deploy(root))).toContain('receipt')
++  expect(limited.calls.map((call) => call.path)).toEqual([
++    '/assets',
++    '/assets/upload',
++    '/assets/upload',
++    '/deployments',
++  ])
++})
++
++test('upload requests stay within their file, byte and path budgets', () => {
++  const files = (count: number, size: number, path = (i: number) => `/f${i}`) =>
++    Array.from({ length: count }, (_, i) => ({ path: path(i), size }))
++  // A file larger than the target still goes, alone.
++  expect(
++    siteUploadChunks([
++      { path: '/a', size: 1 },
++      { path: '/big', size: 25 * MiB },
++      { path: '/b', size: 1 },
++    ]).map((chunk) => chunk.map((file) => file.path)),
++  ).toEqual([['/a'], ['/big'], ['/b']])
++  for (const chunk of siteUploadChunks(files(2_500, 1)))
++    expect(chunk.length).toBeLessThanOrEqual(SITE_UPLOAD_CHUNK_FILES)
++  for (const chunk of siteUploadChunks(files(40, MiB)))
++    expect(chunk.reduce((sum, file) => sum + file.size, 0)).toBeLessThanOrEqual(
++      SITE_UPLOAD_TARGET_BYTES,
++    )
++  const long = siteUploadChunks(
++    files(400, 1, (i) => `/${'長'.repeat(100)}${i}`),
++  )
++  expect(long.length).toBeGreaterThan(1)
++  for (const chunk of long)
++    expect(
++      chunk.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
++    ).toBeLessThanOrEqual(SITE_UPLOAD_CHUNK_PATH_BYTES)
++  expect(siteUploadChunks([])).toEqual([])
++})
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 17b66330c..4f1f772d0 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -264,50 +264,51 @@ describe('a rejected argument says which one', () => {
+ 
+   test('arguments that are not an object say so instead of a bare check name', async () => {
+     const result = await run(
+       'sites_deploy',
+       JSON.stringify({ siteId: '11111111-1111-4111-8111-111111111111' }),
+     )
+     expect(result.error).toBe('invalid_site_request')
+     expect(result.message).toContain('the arguments object (invalid_type)')
+     expect(result.message).not.toContain('11111111')
+   })
+ 
+   test('a Zod failure while preparing files is not blamed on the arguments', async () => {
+     // Cloud's bundler parsed a VM refusal as `undefined` (2026-11-08):
+     // "Sites rejected these arguments: invalid_type" for valid arguments.
+     const requests: string[] = []
+     const client = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       fetcher: async (url) => {
+         requests.push(url)
+         return Response.json({})
+       },
+       files: {
+         bundle: async () => z.object({}).parse(undefined) as never,
++        read: async () => [],
+         secret: async () => z.string().max(1).parse('too long'),
+       },
+     })
+     const target = {
+       siteId: 'e77a6cb3-0814-431c-83fe-60f8371253e2',
+       environment: 'preview',
+       requestId: '0f1d3c52-8a4b-4a3e-9d0e-6a8f1f0b7c21',
+     }
+     const deployed = (await client.runToolWithContext(
+       'sites_deploy',
+       { ...target, manifestPath: 'deploy/sites-manifest.json' },
+       '/workspace',
+       'build',
+     )) as { error?: string; message?: string }
+     expect(deployed.error).toBe('invalid_site_request')
+     expect(deployed.message).not.toContain('rejected these arguments')
+     expect(deployed.message).toContain('Could not read the site files')
+     const secret = (await client.runToolWithContext(
+       'sites_set_secret',
+       { ...target, name: 'API_KEY', valueFile: '.secret' },
+       '/workspace',
+       'build',
+     )) as { error?: string; message?: string }
+     expect(secret.message).toContain('Could not read the secret file')
+     expect(secret.message).not.toContain('too long')
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+new file mode 100644
+index 000000000..bf29b5033
+--- /dev/null
++++ b/common/src/sites/assets.ts
+@@ -0,0 +1,88 @@
++import { createHash } from 'node:crypto'
++
++/**
++ * Static asset limits of a Sites deployment. A deploy names its files by
++ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
++ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
++ * (docs/freebuff-sites-backend.md, "Deployment payload").
++ *
++ * The count and per-file size are Cloudflare's own limits for one Worker
++ * version's static assets on Workers Free (20,000 files, 25 MiB each).
++ */
++export const SITE_MAX_ASSETS = 20_000
++export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
++/** Worker modules, private cache records and inline files, decoded, in one deploy body. */
++export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
++/** Worker modules after gzip: Cloudflare's Worker size limit. */
++export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
++/** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
++export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
++/** What a client packs into one request; a larger file goes alone. */
++export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
++export const SITE_UPLOAD_CHUNK_FILES = 1_000
++/**
++ * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
++ * with one VM command that carries their paths, and Linux caps one argument
++ * at 128 KiB.
++ */
++export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
++
++export const SITE_TOO_MANY_FILES_MESSAGE =
++  'A site may contain at most 20,000 files.'
++export const SITE_FILE_TOO_LARGE_MESSAGE =
++  'Each site file may be at most 25 MiB.'
++export const siteFileTooLargeMessage = (path: string) =>
++  `Each site file may be at most 25 MiB: ${path}`
++export const SITE_INLINE_TOO_LARGE_MESSAGE =
++  'Worker code and Next.js cache files may total at most 32 MiB.'
++export const SITE_WORKER_TOO_LARGE_MESSAGE =
++  'Worker code may be at most 10 MiB compressed.'
++export const SITE_FILE_CHANGED_MESSAGE =
++  'Site file changed during upload. Rebuild and retry.'
++
++/** One static file of a deployment, by content. */
++export type SiteAssetEntry = { path: string; hash: string; size: number }
++
++export const sha256Hex = (bytes: Uint8Array) =>
++  createHash('sha256').update(bytes).digest('hex')
++
++/**
++ * Asset rules Cloudflare reads as configuration, never as served files. They
++ * always travel inline with the deploy.
++ */
++export const SITE_ASSET_CONFIG_PATHS = ['/_headers', '/_redirects'] as const
++export const isSiteAssetConfig = (path: string) =>
++  (SITE_ASSET_CONFIG_PATHS as readonly string[]).includes(path)
++
++/**
++ * Groups files into upload requests in their order: each request holds at
++ * most SITE_UPLOAD_CHUNK_FILES files and SITE_UPLOAD_CHUNK_PATH_BYTES of
++ * paths, and SITE_UPLOAD_TARGET_BYTES decoded unless one file alone is larger.
++ */
++export function siteUploadChunks<T extends { path: string; size: number }>(
++  files: readonly T[],
++): T[][] {
++  const chunks: T[][] = []
++  let chunk: T[] = []
++  let bytes = 0
++  let pathBytes = 0
++  for (const file of files) {
++    const length = Buffer.byteLength(file.path, 'utf8')
++    if (
++      chunk.length &&
++      (chunk.length >= SITE_UPLOAD_CHUNK_FILES ||
++        bytes + file.size > SITE_UPLOAD_TARGET_BYTES ||
++        pathBytes + length > SITE_UPLOAD_CHUNK_PATH_BYTES)
++    ) {
++      chunks.push(chunk)
++      chunk = []
++      bytes = 0
++      pathBytes = 0
++    }
++    chunk.push(file)
++    bytes += file.size
++    pathBytes += length
++  }
++  if (chunk.length) chunks.push(chunk)
++  return chunks
++}
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 48371c777..566224bed 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -1,28 +1,40 @@
+ import { AsyncLocalStorage } from 'node:async_hooks'
+ import { z } from 'zod/v4'
+-import { bundleSite, readSiteSecret } from './local-files'
++import {
++  isSiteAssetConfig,
++  sha256Hex,
++  SITE_FILE_CHANGED_MESSAGE,
++  siteUploadChunks,
++  type SiteAssetEntry,
++} from './assets'
++import {
++  bundleSiteFiles,
++  readSiteFiles,
++  readSiteSecret,
++  type SiteBundle,
++} from './local-files'
+ import { prepareNextSite } from './next-prepare'
+ import { prepareRealtimeSite } from './realtime-prepare'
+ import { SITE_ARGS } from './tools'
+ 
+ import { SitesClientError } from './errors'
+ export { SitesClientError } from './errors'
+ // The SAME objects the tools publish as their input schemas, so a constraint
+ // cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+ const uuid = SITE_ARGS.siteId
+ const environment = SITE_ARGS.environment
+ const key = SITE_ARGS.requestId
+ const name = SITE_ARGS.bindingName
+ const target = z.object({ siteId: uuid, environment })
+ const invalid = (message: string) =>
+   new SitesClientError(400, 'invalid_site_request', message)
+ 
+ /**
+  * Parse ONE argument, keeping its name on the issue.
+  *
+  * `schema.parse(args.name)` produces an issue with an empty path, so a refusal
+  * could only ever name the failing CHECK and not the argument — the half of
+  * this that a model cannot work around.
+  */
+ function field<T>(schema: z.ZodType<T>, argName: string, value: unknown): T {
+   return z.object({ [argName]: schema }).parse({ [argName]: value })[
+@@ -58,100 +70,120 @@ function rejectedArguments(error: z.ZodError): string {
+   ]
+   return named.length > 0
+     ? `Sites rejected these arguments: ${named.join(', ')}. Read the tool's input schema and send values that match it.`
+     : 'Could not prepare the Sites request. Check arguments and workspace files.'
+ }
+ 
+ /**
+  * Run workspace preparation (bundling, reading a secret file, a framework
+  * build) so that a Zod failure INSIDE it is never reported as a bad argument.
+  *
+  * Cloud's bundler parsed its VM script's refusal as `undefined`, and the
+  * root-level issue read as "Sites rejected these arguments: invalid_type", so
+  * models and people kept retrying an argument-perfect call (2026-11).
+  */
+ async function preparing<T>(
+   work: () => Promise<T>,
+   message = 'Could not read the site files in this workspace. Rebuild the site, then check the deploy manifest and the files it lists.',
+ ): Promise<T> {
+   try {
+     return await work()
+   } catch (error) {
+     if (error instanceof z.ZodError) throw invalid(message)
+     throw error
+   }
+ }
++/**
++ * A deploy whose static files total at most this is sent whole, in one body,
++ * as before uploads existed: one Cloudflare upload session, none extra.
++ * Larger sites check which files hosting lacks and upload only those.
++ */
++export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
++/** Upload attempts per request, for a busy, rate-limited or dropped one. */
++const UPLOAD_ATTEMPTS = 4
++const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
++/** A rate-limit wait longer than this fails the deploy instead. */
++const MAX_UPLOAD_WAIT_MS = 60_000
++const planSchema = z.object({
++  missing: z.array(z.string()),
++  inline: z.array(z.string()),
++})
+ const IDEMPOTENT_TOOLS = new Set([
+   'sites_deploy',
+   'sites_add_storage',
+   'sites_set_secret',
+   'sites_set_published',
+ ])
+ 
+ /** Attribution sent with every request; a Cloud chat also names itself. */
+ export type SiteRequestContext = {
+   originProjectId: string
+   originProjectType: 'local' | 'cloud'
+   originChatId?: string
+ }
+ 
+ export class SitesClient {
+   private context = new AsyncLocalStorage<SiteRequestContext>()
+   constructor(
+     private options: {
+       getToken: () => string | null | undefined
+       originApp: 'desktop' | 'web'
+-      files?: { bundle: typeof bundleSite; secret: typeof readSiteSecret }
++      files?: {
++        bundle: typeof bundleSiteFiles
++        read: typeof readSiteFiles
++        secret: typeof readSiteSecret
++      }
+       prepareNext?: typeof prepareNextSite
+       prepareRealtime?: typeof prepareRealtimeSite
+       host: string
+       fetcher?: (url: string, init: RequestInit) => Promise<Response>
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+     idempotencyKey?: string,
+     signal?: AbortSignal,
++    timeoutMs = 120_000,
+   ): Promise<unknown> {
+     const token = this.options.getToken()
+     if (!token)
+       throw new SitesClientError(
+         401,
+         'sites_sign_in_required',
+         'Sign in to Freebuff to view and deploy sites.',
+       )
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     try {
+       const response = await (this.options.fetcher ?? fetch)(
+         `${this.options.host}/api/v1/sites${path}`,
+         {
+           method,
+           redirect: 'error',
+           signal: AbortSignal.any([
+-            AbortSignal.timeout(120000),
++            AbortSignal.timeout(timeoutMs),
+             ...(signal ? [signal] : []),
+           ]),
+           headers: {
+             Authorization: `Bearer ${token}`,
+             'Content-Type': 'application/json',
+             'X-Freebuff-Product-Context': JSON.stringify({
+               originApp: this.options.originApp,
+               ...this.context.getStore(),
+             }),
+             ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+           },
+           body: body === undefined ? undefined : JSON.stringify(body),
+         },
+       )
+       const data = (await response.json()) as {
+         message?: string
+         error?: string
+         operation?: unknown
+       }
+       if (!response.ok && !data.operation) {
+         const knownErrors: Record<string, string> = {
+           sites_usage_limit:
+             'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+           sites_usage_unavailable:
+             'Hosting usage is being checked. Try again shortly.',
+@@ -169,65 +201,77 @@ export class SitesClient {
+             'This site was not published because it appears to break the Freebuff hosting rules. If you think this is a mistake, contact support@freebuff.com.',
+           binding_exists:
+             'That name is already used by a database or storage binding.',
+           secret_not_found: 'This variable no longer exists. Refresh the list.',
+           // The server's refusal says which operation holds the environment and
+           // what to do: wait for it, retry in so many minutes, or ask support.
+           environment_busy:
+             data.message ??
+             'An operation is still running, or an earlier one ended without Cloudflare confirming it. Try again in 10 minutes. If this keeps happening, contact support@freebuff.com.',
+           site_deletion_needs_reconciliation:
+             data.message ??
+             'An earlier operation on this site never reported its result, so deletion is held until it is reconciled. Contact support@freebuff.com to have the site removed.',
+           site_deleting: 'This site is being deleted.',
+           subdomain_taken: 'This subdomain is already taken. Try another name.',
+           subdomain_unavailable: "That name isn't available. Choose a different domain.",
+           invalid_subdomain: data.message ?? 'Use 1–63 letters, numbers or hyphens. Start and end with a letter or number. Some names are reserved.',
+           production_subdomain_only: 'Switch to Production to customize your Freebuff address.',
+           invalid_domain: 'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
+           domain_claimed: 'This domain is already connected or being verified. Remove it from the other site or contact support to recover access.',
+           domain_limit: 'Remove the existing domain before connecting another.',
+           domain_not_ready: 'Wait for DNS and HTTPS verification before making this domain primary.',
+           domain_dns_unavailable: 'DNS could not be checked. Try again shortly.',
+           domain_dns_changed: 'Restore the active domain’s DNS or remove it to return to the Freebuff URL.',
+           domain_reconciliation_required: 'A provider registration needs reconciliation. Contact support before retrying.',
+           domains_not_configured: 'Custom-domain hosting is not configured for this deployment.',
++          // Our own limit refusals name the limit; they carry no request value.
++          site_too_large: data.message ?? 'This site is over a hosting size limit.',
++          sites_upload_rate_limited:
++            data.message ?? 'Too many site file uploads. Try again shortly.',
++          site_files_not_inline:
++            data.message ?? 'Update Freebuff, then deploy again.',
++          sites_busy: 'Sites is busy. Try again shortly.',
+         }
+         const messages: Record<number, string> = {
+           401: 'Sign in to Freebuff to use Sites.',
+           403: 'Your account cannot access Sites.',
+           404: 'Sites is not enabled on this backend, or this site was not found.',
+           409: 'The environment is busy or the request conflicts with an earlier operation.',
+           429: 'Sites usage limit reached. Try again later.',
+           503: 'Sites is not configured or is temporarily busy.',
+         }
++        const retryAfter = Number(response.headers.get('retry-after'))
+         throw new SitesClientError(
+           response.status,
+           'sites_request_failed',
+           knownErrors[data.error ?? ''] ??
+             messages[response.status] ??
+             'The Sites request failed. Check the deployment manifest and operation status.',
++          typeof data.error === 'string' ? data.error : undefined,
++          Number.isFinite(retryAfter) && retryAfter > 0
++            ? retryAfter * 1000
++            : undefined,
+         )
+       }
+       return data
+     } catch (error) {
+       if (error instanceof SitesClientError) throw error
+       throw new SitesClientError(
+         502,
+         'sites_connection_failed',
+         'Couldn’t reach Sites. Check your connection and try again.',
+       )
+     }
+   }
+   async setSubdomain(siteId: string, env: string, raw: unknown, requestId: string) {
+     const input = z.strictObject({ subdomain: z.string().min(1).max(100) }).safeParse(raw)
+     if (!uuid.safeParse(siteId).success || !environment.safeParse(env).success || !key.safeParse(requestId).success || !input.success) throw invalid('Invalid subdomain request.')
+     return this.request(`/${siteId}/environments/${env}/subdomain`, 'POST', input.data, requestId)
+   }
+   async domainAction(siteId: string, env: string, raw: unknown, requestId: string) {
+     const input = z.discriminatedUnion('action', [
+       z.strictObject({ action: z.literal('connect'), hostname: z.string().min(1).max(253) }),
+       z.strictObject({ action: z.enum(['verify', 'primary', 'remove']), domainId: uuid }),
+     ]).safeParse(raw)
+     if (!uuid.safeParse(siteId).success || !environment.safeParse(env).success || !key.safeParse(requestId).success || !input.success) throw invalid('Invalid domain request.')
+     return this.request(`/${siteId}/environments/${env}/domains`, 'POST', input.data, requestId)
+   }
+@@ -310,50 +354,206 @@ export class SitesClient {
+           ['operations', 'analytics', 'domains', 'subdomain'].includes(suffix[0])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'auth' &&
+           ['analytics', 'users'].includes(suffix[1])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'operations' &&
+           uuid.safeParse(suffix[1]).success) ||
+         (suffix.length === 3 &&
+           suffix[0] === 'storage' &&
+           name.safeParse(suffix[1]).success &&
+           ['tables', 'rows', 'objects'].includes(suffix[2]))
+       )
+     )
+       throw invalid('Unknown Sites path.')
+     const search = new URLSearchParams()
+     for (const field of ['table', 'offset', 'cursor', 'q', 'days', 'name']) {
+       const value = query.get(field)
+       if (value !== null && value.length <= 2000) search.set(field, value)
+     }
+     return this.request(
+       '/' +
+         parts.map(encodeURIComponent).join('/') +
+         (search.size ? '?' + search : ''),
+     )
+   }
++  /** Reads static files by asset path and checks each against its hash. */
++  private async readAssets(
++    cwd: string,
++    bundle: SiteBundle,
++    assets: readonly SiteAssetEntry[],
++  ) {
++    const files = []
++    for (const chunk of siteUploadChunks(assets)) {
++      const read = await preparing(() =>
++        (this.options.files?.read ?? readSiteFiles)(
++          cwd,
++          bundle.assetsDirectory!,
++          chunk.map((asset) => asset.path),
++        ),
++      )
++      for (const [i, asset] of chunk.entries()) {
++        const file = read[i]
++        if (
++          file?.path !== asset.path ||
++          sha256Hex(Buffer.from(file.contentBase64, 'base64')) !== asset.hash
++        )
++          throw invalid(SITE_FILE_CHANGED_MESSAGE)
++      }
++      files.push(read)
++    }
++    return files
++  }
++  /** One upload request, retried while Sites is busy or briefly rate-limited. */
++  private async uploadChunk(
++    path: string,
++    files: { path: string; contentBase64: string }[],
++    signal?: AbortSignal,
++  ) {
++    for (let attempt = 1; ; attempt++) {
++      try {
++        // A 16 MiB request on a slow uplink takes minutes.
++        return await this.request(
++          path + '/assets/upload',
++          'POST',
++          { files },
++          undefined,
++          signal,
++          5 * 60_000,
++        )
++      } catch (error) {
++        signal?.throwIfAborted()
++        if (
++          !(error instanceof SitesClientError) ||
++          attempt >= UPLOAD_ATTEMPTS ||
++          !(
++            [429, 502, 503].includes(error.status) &&
++            (error.retryAfterMs ?? 0) <= MAX_UPLOAD_WAIT_MS
++          )
++        )
++          throw error
++        const wait = error.retryAfterMs ?? UPLOAD_RETRY_MS[attempt - 1]
++        await new Promise<void>((resolve, reject) => {
++          const abort = () => {
++            clearTimeout(timer)
++            reject(signal!.reason)
++          }
++          const timer = setTimeout(() => {
++            signal?.removeEventListener('abort', abort)
++            resolve()
++          }, wait)
++          signal?.addEventListener('abort', abort, { once: true })
++        })
++      }
++    }
++  }
++  /**
++   * The deployment body for a bundle. A small site is sent whole. A larger one
++   * asks which files hosting lacks, uploads only those, and is deployed by
++   * hash, carrying inline only the files the server asks for (asset rules,
++   * and the pages and scripts its content check reads).
++   */
++  private async stageAssets(
++    path: string,
++    cwd: string,
++    bundle: SiteBundle,
++    signal?: AbortSignal,
++  ) {
++    const deployment = bundle.deployment
++    const hashed = (deployment.assets ?? []).flatMap((asset) =>
++      asset.hash !== undefined && asset.size !== undefined
++        ? [{ path: asset.path, hash: asset.hash, size: asset.size }]
++        : [],
++    )
++    if (!hashed.length || bundle.assetsDirectory === undefined)
++      return deployment
++    const inlineAll = async () => {
++      const read = new Map(
++        (await this.readAssets(cwd, bundle, hashed))
++          .flat()
++          .map((file) => [file.path, file.contentBase64]),
++      )
++      return {
++        ...deployment,
++        assets: deployment.assets!.map((asset) => {
++          const contentBase64 = read.get(asset.path)
++          return contentBase64 === undefined
++            ? asset
++            : { path: asset.path, contentBase64 }
++        }),
++      }
++    }
++    if (
++      hashed.reduce((sum, asset) => sum + asset.size, 0) <=
++      SITE_WHOLE_DEPLOY_BYTES
++    )
++      return inlineAll()
++    let plan: z.infer<typeof planSchema>
++    try {
++      plan = planSchema.parse(
++        await this.request(
++          path + '/assets',
++          'POST',
++          { assets: hashed },
++          undefined,
++          signal,
++        ),
++      )
++    } catch (error) {
++      // A backend from before uploads: send the site whole, as it expects.
++      if (
++        error instanceof SitesClientError &&
++        error.serverCode === 'route_not_found'
++      )
++        return inlineAll()
++      throw error
++    }
++    const byPath = new Map(hashed.map((asset) => [asset.path, asset]))
++    const listed = (paths: string[]) =>
++      paths.flatMap((assetPath) => {
++        const asset = byPath.get(assetPath)
++        if (!asset && !isSiteAssetConfig(assetPath))
++          throw invalid('Sites asked for a file this deployment does not have.')
++        return asset ? [asset] : []
++      })
++    for (const chunk of siteUploadChunks(listed(plan.missing))) {
++      const [files] = await this.readAssets(cwd, bundle, chunk)
++      await this.uploadChunk(path, files, signal)
++    }
++    const inline = new Map(
++      (await this.readAssets(cwd, bundle, listed(plan.inline)))
++        .flat()
++        .map((file) => [file.path, file.contentBase64]),
++    )
++    return {
++      ...deployment,
++      assets: deployment.assets!.map((asset) => {
++        const contentBase64 = inline.get(asset.path)
++        return contentBase64 === undefined ? asset : { ...asset, contentBase64 }
++      }),
++    }
++  }
+   async runToolWithContext(
+     tool: string,
+     raw: unknown,
+     cwd: string,
+     mode: string,
+     signal?: AbortSignal,
+     context?: SiteRequestContext,
+   ) {
+     const run = () => this.runTool(tool, raw, cwd, mode, signal)
+     return context ? this.context.run(context, run) : run()
+   }
+   private async runTool(
+     tool: string,
+     raw: unknown,
+     cwd: string,
+     mode: string,
+     signal?: AbortSignal,
+   ) {
+     try {
+       if (mode === 'plan' && !['sites_list', 'sites_inspect'].includes(tool))
+         throw invalid('Sites mutations are unavailable in plan mode.')
+       if (tool === 'sites_list')
+         return await this.request('', 'GET', undefined, undefined, signal)
+       if (tool === 'sites_prepare_realtime') {
+         const args = z
+@@ -425,56 +625,56 @@ export class SitesClient {
+           ),
+         ])
+         return { environment, activity }
+       }
+       if (tool === 'sites_enable_auth') {
+         const input = target
+           .extend({ localOrigin: z.string().url().optional() })
+           .strict()
+           .parse(raw)
+         return await this.request(
+           path + '/auth',
+           'POST',
+           { localOrigin: input.localOrigin },
+           undefined,
+           signal,
+         )
+       }
+       const requestId = field(key, 'requestId', args.requestId)
+       if (tool === 'sites_deploy') {
+         const manifestPath = field(
+           SITE_ARGS.workspacePath,
+           'manifestPath',
+           args.manifestPath,
+         )
+         const bundle = await preparing(() =>
+-          (this.options.files?.bundle ?? bundleSite)(cwd, manifestPath),
++          (this.options.files?.bundle ?? bundleSiteFiles)(cwd, manifestPath),
+         )
+         return await this.request(
+           path + '/deployments',
+           'POST',
+-          bundle,
++          await this.stageAssets(path, cwd, bundle, signal),
+           requestId,
+           signal,
+         )
+       }
+       if (tool === 'sites_add_storage') {
+         const kind = field(z.enum(['d1', 'r2']), 'kind', args.kind)
+         return await this.request(
+           path + '/' + kind,
+           'POST',
+           { name: field(name, 'name', args.name) },
+           requestId,
+           signal,
+         )
+       }
+       if (tool === 'sites_set_secret') {
+         const binding = field(name, 'name', args.name)
+         const valueFile = field(
+           SITE_ARGS.workspacePath,
+           'valueFile',
+           args.valueFile,
+         )
+         const value = await preparing(
+           () => (this.options.files?.secret ?? readSiteSecret)(cwd, valueFile),
+           'Could not read the secret file. Use a non-empty UTF-8 file of at most 5 KB inside this workspace.',
+         )
+diff --git a/common/src/sites/errors.ts b/common/src/sites/errors.ts
+index 68115ba45..b91194148 100644
+--- a/common/src/sites/errors.ts
++++ b/common/src/sites/errors.ts
+@@ -1,9 +1,13 @@
+ export class SitesClientError extends Error {
+   constructor(
+     public status: number,
+     public code: string,
+     message: string,
++    /** The server's own error code, when it sent one. */
++    public serverCode?: string,
++    /** From a 429's Retry-After header. */
++    public retryAfterMs?: number,
+   ) {
+     super(message)
+   }
+ }
+diff --git a/common/src/sites/local-files.ts b/common/src/sites/local-files.ts
+index 0a9de8af2..e8ad9f36a 100644
+--- a/common/src/sites/local-files.ts
++++ b/common/src/sites/local-files.ts
+@@ -1,28 +1,39 @@
+ import { realpath, readdir, open } from 'node:fs/promises'
+ import { isAbsolute, relative, resolve, dirname, extname, sep } from 'node:path'
+ import { z } from 'zod/v4'
++import {
++  isSiteAssetConfig,
++  sha256Hex,
++  SITE_FILE_CHANGED_MESSAGE,
++  SITE_INLINE_TOO_LARGE_MESSAGE,
++  SITE_MAX_ASSET_BYTES,
++  SITE_MAX_ASSETS,
++  SITE_MAX_INLINE_BYTES,
++  SITE_TOO_MANY_FILES_MESSAGE,
++  siteFileTooLargeMessage,
++} from './assets'
+ import { SitesClientError } from './errors'
+ 
+ const ENTRYPOINT =
+   'entrypoint must match an ESM module name in modules (the module name, not its local path)'
+ const manifestSchema = z
+   .object({
+     runtime: z.literal('opennext').optional(),
+     realtime: z.literal(true).optional(),
+     entrypoint: z.string(),
+     compatibilityDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+     compatibilityFlags: z.array(z.string()).optional(),
+     modules: z
+       .array(
+         z.object({
+           name: z.string(),
+           type: z.enum(['esm', 'text', 'wasm']),
+           path: z.string(),
+         }),
+       )
+       .min(1)
+       .max(100),
+     assetsDirectory: z.string().optional(),
+     cache: z
+       .array(
+         z
+@@ -162,171 +173,323 @@ const invalid = (message: string) =>
+   new SitesClientError(400, 'invalid_site_request', message)
+ 
+ const outside = (rel: string) =>
+   !rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)
+ const missing = (error: unknown) =>
+   (error as NodeJS.ErrnoException)?.code === 'ENOENT' ||
+   (error as NodeJS.ErrnoException)?.code === 'ENOTDIR'
+ 
+ async function localPath(root: string, path: string) {
+   const requested = resolve(root, path)
+   const absolute = await realpath(requested).catch((error: unknown) => {
+     // realpath fails before containment can be checked. Name only a path
+     // inside the workspace, relative, so the agent can fix it.
+     const rel = relative(root, requested)
+     if (!missing(error)) throw error
+     if (outside(rel))
+       throw invalid('Site files must be inside this thread’s workspace.')
+     throw invalid(
+       `Site file not found in this chat’s workspace: ${rel.split(sep).join('/')}`,
+     )
+   })
+   if (outside(relative(root, absolute)))
+     throw invalid('Site files must be inside this thread’s workspace.')
+   return absolute
+ }
+-async function readBounded(path: string, limit: number): Promise<Buffer> {
++async function readBounded(
++  path: string,
++  limit: number,
++  /** Says which limit an oversized file is over. */
++  tooLarge = 'Site file exceeds the upload limit or is not a regular file.',
++): Promise<Buffer> {
+   const file = await open(path, 'r')
+   try {
+     const stat = await file.stat()
+-    if (!stat.isFile() || stat.size > limit)
++    if (!stat.isFile())
+       throw invalid(
+         'Site file exceeds the upload limit or is not a regular file.',
+       )
++    if (stat.size > limit) throw invalid(tooLarge)
+     const buffer = Buffer.alloc(Math.min(stat.size + 1, limit + 1))
+     let used = 0
+     while (used < buffer.length) {
+       const { bytesRead } = await file.read(
+         buffer,
+         used,
+         buffer.length - used,
+         null,
+       )
+       if (!bytesRead) break
+       used += bytesRead
+     }
+     if (used > limit || used > stat.size)
+-      throw invalid('Site file changed during upload. Rebuild and retry.')
++      throw invalid(SITE_FILE_CHANGED_MESSAGE)
+     return buffer.subarray(0, used)
+   } finally {
+     await file.close()
+   }
+ }
+ const unsafeAsset = (part: string) =>
+   part.startsWith('.') ||
+   /\.(?:pem|key|p12|pfx|map)$/i.test(part) ||
+   part === 'node_modules'
+ 
+-export async function bundleSite(cwd: string, manifestPath: string) {
++/** A deployment's bundle: inline Worker code and cache, and its static files by hash. */
++export type SiteBundle = {
++  deployment: {
++    runtime?: 'opennext'
++    realtime?: true
++    entrypoint: string
++    compatibilityDate: string
++    compatibilityFlags: string[]
++    modules: {
++      name: string
++      type: 'esm' | 'text' | 'wasm'
++      contentBase64: string
++    }[]
++    /** Asset rules inline; every other file by SHA-256 and size. */
++    assets?: {
++      path: string
++      contentBase64?: string
++      hash?: string
++      size?: number
++    }[]
++    cache?: { key: string; contentBase64: string }[]
++    spa: boolean
++  }
++  /** The static files' directory, relative to the workspace, for readSiteFiles. */
++  assetsDirectory?: string
++}
++
++const relativeSlash = (root: string, path: string) =>
++  relative(root, path).split(sep).join('/')
++
++/**
++ * Reads a deploy manifest and hashes its static files. Worker modules and
++ * private cache records are read inline (SITE_MAX_INLINE_BYTES together);
++ * each static file may be up to SITE_MAX_ASSET_BYTES, and there may be up to
++ * SITE_MAX_ASSETS of them. Their bytes are read again, only where hosting
++ * lacks them, by readSiteFiles.
++ */
++export async function bundleSiteFiles(
++  cwd: string,
++  manifestPath: string,
++): Promise<SiteBundle> {
+   const root = await realpath(cwd)
+   const path = await localPath(root, manifestPath)
+   let input: unknown
+   try {
+     input = JSON.parse((await readBounded(path, 512 * 1024)).toString('utf8'))
+   } catch (error) {
+     if (!(error instanceof SyntaxError)) throw error
+     // The parser's message quotes the file; say only that it is not JSON.
+     throw invalid('Invalid deploy manifest: the file is not valid JSON.')
+   }
+   const parsed = manifestSchema.safeParse(input)
+   if (!parsed.success) throw invalid(manifestProblem(parsed.error, input))
+   const manifest = parsed.data
+-  let remaining = (manifest.runtime === 'opennext' ? 32 : 10) * 1024 * 1024
++  let remaining = SITE_MAX_INLINE_BYTES
+   const read = async (file: string) => {
+-    const data = await readBounded(file, remaining)
++    const data = await readBounded(
++      file,
++      remaining,
++      SITE_INLINE_TOO_LARGE_MESSAGE,
++    )
+     remaining -= data.length
+     return data.toString('base64')
+   }
+   const modules = []
+   for (const module of manifest.modules) {
+     const file = await localPath(root, resolve(dirname(path), module.path))
+     if (
+       relative(root, file).split(/[\\/]/).some(unsafeAsset) ||
+       !['.js', '.mjs', '.txt', '.json', '.html', '.wasm'].includes(
+         extname(file),
+       )
+     )
+       throw invalid(
+         'Only built JS, text, JSON and WASM modules may be uploaded.',
+       )
+     modules.push({
+       name: module.name,
+       type: module.type,
+       contentBase64: await read(file),
+     })
+   }
+-  let assets: { path: string; contentBase64: string }[] | undefined
++  let assets: SiteBundle['deployment']['assets']
++  let assetsDirectory: string | undefined
+   if (manifest.assetsDirectory !== undefined) {
+     const directory = await localPath(
+       root,
+       resolve(dirname(path), manifest.assetsDirectory),
+     )
+     if (relative(root, directory).split(/[\\/]/).some(unsafeAsset))
+       throw invalid(
+         'Use a dedicated public build directory, not a hidden or private directory.',
+       )
+-    assets = []
++    assetsDirectory = relativeSlash(root, directory)
++    const found: NonNullable<SiteBundle['deployment']['assets']> = []
+     const walk = async (
+       folder: string,
+       prefix: string,
+       depth = 0,
+     ): Promise<void> => {
+       if (depth > 20) throw invalid('Static assets are nested too deeply.')
+       // Name order, like Cloud's bundler (`sorted(os.listdir())` in
+       // web/src/server/desktop-cloud/sites-files.ts): readdir's order is the
+       // filesystem's, so the same build could otherwise bundle differently.
+       const entries = (await readdir(folder, { withFileTypes: true })).sort(
+         (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+       )
+       for (const entry of entries) {
+         if (unsafeAsset(entry.name) || entry.isSymbolicLink())
+           throw invalid(
+             'Assets must contain only public build output: no hidden files, source maps, private keys, dependencies, or symlinks.',
+           )
+         const file = await localPath(root, resolve(folder, entry.name))
+         const assetPath = `${prefix}/${entry.name}`
+         if (entry.isDirectory()) await walk(file, assetPath, depth + 1)
+         else {
+-          if (assets!.length >= 1000)
+-            throw invalid('A deployment may have at most 1,000 assets.')
+-          assets!.push({ path: assetPath, contentBase64: await read(file) })
++          if (found.length >= SITE_MAX_ASSETS)
++            throw invalid(SITE_TOO_MANY_FILES_MESSAGE)
++          if (isSiteAssetConfig(assetPath)) {
++            found.push({ path: assetPath, contentBase64: await read(file) })
++            continue
++          }
++          const data = await readBounded(
++            file,
++            SITE_MAX_ASSET_BYTES,
++            siteFileTooLargeMessage(relativeSlash(root, file)),
++          )
++          found.push({
++            path: assetPath,
++            hash: sha256Hex(data),
++            size: data.length,
++          })
+         }
+       }
+     }
+     await walk(directory, '')
++    assets = found
+   }
+   const cache = manifest.cache
+     ? ([] as { key: string; contentBase64: string }[])
+     : undefined
+   for (const entry of manifest.cache ?? []) {
+     const file = await localPath(root, resolve(dirname(path), entry.path))
+     if (
+       relative(root, file).split(/[\\/]/).some(unsafeAsset) ||
+       extname(file) !== '.json'
+     )
+       throw invalid(
+         'OpenNext cache entries must be dedicated private build JSON files.',
+       )
+     cache!.push({ key: entry.key, contentBase64: await read(file) })
+   }
+   return {
+-    ...(manifest.runtime ? { runtime: manifest.runtime } : {}),
+-    ...(manifest.realtime ? { realtime: true as const } : {}),
+-    entrypoint: manifest.entrypoint,
+-    compatibilityDate: manifest.compatibilityDate,
+-    compatibilityFlags: manifest.compatibilityFlags ?? [],
+-    modules,
+-    ...(assets !== undefined ? { assets } : {}),
+-    ...(cache !== undefined ? { cache } : {}),
+-    spa: manifest.spa ?? false,
++    deployment: {
++      ...(manifest.runtime ? { runtime: manifest.runtime } : {}),
++      ...(manifest.realtime ? { realtime: true as const } : {}),
++      entrypoint: manifest.entrypoint,
++      compatibilityDate: manifest.compatibilityDate,
++      compatibilityFlags: manifest.compatibilityFlags ?? [],
++      modules,
++      ...(assets !== undefined ? { assets } : {}),
++      ...(cache !== undefined ? { cache } : {}),
++      spa: manifest.spa ?? false,
++    },
++    ...(assetsDirectory !== undefined ? { assetsDirectory } : {}),
++  }
++}
++
++/**
++ * The bytes of static files bundleSiteFiles listed, by their asset paths,
++ * with the same refusals as its walk.
++ */
++export async function readSiteFiles(
++  cwd: string,
++  assetsDirectory: string,
++  paths: readonly string[],
++): Promise<{ path: string; contentBase64: string }[]> {
++  const root = await realpath(cwd)
++  const directory = await localPath(root, assetsDirectory)
++  const files = []
++  for (const assetPath of paths) {
++    const parts = assetPath.split('/').slice(1)
++    if (
++      !assetPath.startsWith('/') ||
++      parts.some((part) => !part || part === '..' || unsafeAsset(part))
++    )
++      throw invalid(
++        'Assets must contain only public build output: no hidden files, source maps, private keys, dependencies, or symlinks.',
++      )
++    const expected = resolve(directory, ...parts)
++    const file = await localPath(root, expected)
++    // realpath resolves links; any difference means a link along the way.
++    if (file !== expected)
++      throw invalid(
++        'Assets must contain only public build output: no hidden files, source maps, private keys, dependencies, or symlinks.',
++      )
++    const data = await readBounded(
++      file,
++      SITE_MAX_ASSET_BYTES,
++      siteFileTooLargeMessage(relativeSlash(root, file)),
++    )
++    files.push({ path: assetPath, contentBase64: data.toString('base64') })
++  }
++  return files
++}
++
++/**
++ * The whole deployment inline, as one request body: the form every Sites
++ * backend accepts. Clients upload large sites in parts instead
++ * (SitesClient); this remains for scripts and fixtures.
++ */
++export async function bundleSite(
++  cwd: string,
++  manifestPath: string,
++): Promise<
++  Omit<SiteBundle['deployment'], 'assets'> & {
++    assets?: { path: string; contentBase64: string }[]
++  }
++> {
++  const { deployment, assetsDirectory } = await bundleSiteFiles(
++    cwd,
++    manifestPath,
++  )
++  if (!deployment.assets || assetsDirectory === undefined) {
++    const { assets: _none, ...code } = deployment
++    return code
++  }
++  const files = new Map(
++    (
++      await readSiteFiles(
++        cwd,
++        assetsDirectory,
++        deployment.assets.flatMap((asset) =>
++          asset.hash !== undefined ? [asset.path] : [],
++        ),
++      )
++    ).map((file) => [file.path, file.contentBase64]),
++  )
++  return {
++    ...deployment,
++    assets: deployment.assets.map((asset) => {
++      if (asset.hash === undefined)
++        return { path: asset.path, contentBase64: asset.contentBase64! }
++      const contentBase64 = files.get(asset.path)!
++      if (sha256Hex(Buffer.from(contentBase64, 'base64')) !== asset.hash)
++        throw invalid(SITE_FILE_CHANGED_MESSAGE)
++      return { path: asset.path, contentBase64 }
++    }),
+   }
+ }
+ 
+ export async function readSiteSecret(cwd: string, path: string) {
+   const root = await realpath(cwd)
+   const file = await localPath(root, path)
+   const value = (await readBounded(file, 5120))
+     .toString('utf8')
+     .replace(/\r?\n$/, '')
+   if (!value) throw invalid('Secret file is empty.')
+   return value
+ }
+diff --git a/common/src/sites/next-prepare.ts b/common/src/sites/next-prepare.ts
+index 7f730e4ac..2406b608c 100644
+--- a/common/src/sites/next-prepare.ts
++++ b/common/src/sites/next-prepare.ts
+@@ -423,57 +423,57 @@ try {
+   await generated('freebuff.wrangler.jsonc', JSON.stringify(localConfig, null, 2) + '\n');
+   const ignorePath = join(project, '.gitignore');
+   if (await exists(ignorePath) && (await lstat(ignorePath)).isSymbolicLink()) throw safeError('The project .gitignore must be a regular file.');
+   const ignore = await exists(ignorePath) ? await readFile(ignorePath, 'utf8') : '';
+   const missingIgnores = ['/freebuff-sites-build/','/.open-next/','/.wrangler/'].filter((line) => !ignore.split(/\r?\n/).includes(line));
+   if (missingIgnores.length) await writeFile(ignorePath, ignore + (ignore.endsWith('\n') || !ignore ? '' : '\n') + missingIgnores.join('\n') + '\n');
+   stage = 'building Next.js for Workers';
+   const adapterCli = join(packageRoot('@opennextjs/cloudflare'), 'dist/cli/index.js');
+   await run(process.execPath, [adapterCli,'build','--config','freebuff.wrangler.jsonc','--openNextConfigPath','freebuff.open-next.config.ts']);
+   stage = 'preparing the Worker and public assets';
+   const walk = async (folder, fn, prefix = '', depth = 0) => {
+     if (depth > 20) throw safeError('The Next.js build output is nested too deeply.');
+     for (const entry of (await readdir(folder,{withFileTypes:true})).sort((a,b) => a.name.localeCompare(b.name))) {
+       if (entry.isSymbolicLink()) throw safeError('Next.js build output cannot contain symlinks.');
+       const path = join(folder,entry.name), name = prefix ? prefix + '/' + entry.name : entry.name;
+       if (entry.isDirectory()) await walk(path,fn,name,depth+1); else if (entry.isFile()) await fn(path,name); else throw safeError('Next.js build output must contain regular files.');
+     }
+   };
+   const assets = [];
+   const publicDir = join(out,'assets');
+   await rm(publicDir,{recursive:true,force:true});
+   await mkdir(publicDir);
+   await walk(join(project,'.open-next/assets'), async (path,name) => {
+     if (name.endsWith('.map')) return;
+     if (name.split('/').some((part) => part.startsWith('.') || part === 'node_modules' || /\.(pem|key|p12|pfx)$/i.test(part))) throw safeError('Next.js static output contains a private or hidden file. Remove it from public/ before publishing.');
+-    if (assets.length >= 1000) throw safeError('A site may contain at most 1,000 static assets.');
++    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files.');
+     await mkdir(dirname(join(publicDir,name)),{recursive:true});
+     await copyFile(path,join(publicDir,name));
+     assets.push('/' + name);
+   });
+   if (!assets.includes('/_headers')) {
+-    if (assets.length >= 1000) throw safeError('A site may contain at most 1,000 static assets, including its asset headers configuration.');
++    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files, including its asset headers configuration.');
+     await writeFile(join(publicDir,'_headers'),'/_next/static/*\n  Cache-Control: public,max-age=31536000,immutable\n');
+     assets.push('/_headers');
+   }
+   const buildId=(await readFile(join(project,'.next/BUILD_ID'),'utf8')).trim();
+   const previewModeId=(await json(join(project,'.next/prerender-manifest.json'))).preview?.previewModeId;
+   if(!/^[A-Za-z0-9_-]{1,200}$/.test(buildId)||typeof previewModeId!=='string'||!/^[a-f0-9]{32}$/.test(previewModeId))throw safeError('Next.js did not produce valid revalidation metadata.');
+   // Worker-first routing must preserve OpenNext's ordinary asset-first semantics.
+   // Ask ASSETS first so native redirects, headers and HTML normalization work.
+   // Only an unmatched asset 404 falls through to Next; no SPA fallback is set.
+   const entry = (local) => [
+     'import next from "../.open-next/worker.js";',
+     'const assets = new Set(' + JSON.stringify(assets.filter((path) => !['/_headers','/_redirects'].includes(path))) + ');',
+     'const nextMetadata='+JSON.stringify({buildId,previewModeId})+';',
+     'const environments=new WeakMap();',
+     'function runtimeEnv(env,ctx){let target=environments.get(env);if(!target){const queue=env.NEXT_CACHE_DO_QUEUE;target={...env,NEXT_CACHE_DO_QUEUE:{idFromName(name){return queue.idFromName(name)},get(id,options){const stub=queue.get(id,options);return {revalidate(message){return stub.revalidate({...message,freebuffNext:nextMetadata})}}}}};environments.set(env,target)}'+(local?'target.WORKER_SELF_REFERENCE=ctx.exports.default;':'')+'return target}',
+     'export default {async fetch(request,env,ctx){',
+     'const url=new URL(request.url);',
+     'let pathname;try{pathname=decodeURI(url.pathname)}catch{return new Response("Bad request",{status:400})}',
+     'if(request.method==="GET"||request.method==="HEAD"){const asset=await env.ASSETS.fetch(request);if(asset.status!==404||assets.has(pathname))return asset;await asset.body?.cancel()}',
+     'return next.fetch(request,runtimeEnv(env,ctx),ctx);}};',
+   ].join('\n');
+   await writeFile(join(out,'entry.js'),entry(true)+'\nexport {DOQueueHandler,DOShardedTagCache} from "../.open-next/worker.js";\n');
+   await writeFile(join(out,'deploy-entry.js'),entry(false));
+   // Point the final local preview at the exact staged assets sent to Sites.
+   localConfig.assets.directory = 'freebuff-sites-build/assets';
+diff --git a/common/src/sites/publish.ts b/common/src/sites/publish.ts
+index 5e8e926c1..e92394ce1 100644
+--- a/common/src/sites/publish.ts
++++ b/common/src/sites/publish.ts
+@@ -578,51 +578,51 @@ try {
+     child.once('error', reject);
+     child.once('close', (code) => code === 0 ? resolve() : reject(new Error('command failed')));
+   });
+   let manager = typeof pkg?.packageManager === 'string' ? pkg.packageManager.split('@')[0] : null;
+   if (!manager) for (const [lock, name] of [['bun.lock','bun'], ['bun.lockb','bun'], ['pnpm-lock.yaml','pnpm'], ['yarn.lock','yarn'], ['package-lock.json','npm']]) if (await exists(join(project, lock))) { manager = name; break; }
+   manager ||= 'npm';
+   if (pkg && !['bun','npm','pnpm','yarn'].includes(manager)) throw safeError('Use npm, Bun, pnpm or Yarn to install this project.');
+   const packageManager = (action) => {
+     const invocation = input.commands[process.platform === 'win32' ? 'win32' : 'posix'][manager][action];
+     return run(invocation.command === 'cmd.exe' ? (childEnv.ComSpec || 'cmd.exe') : invocation.command, invocation.args, invocation.windowsVerbatimArguments);
+   };
+   if (pkg && !await exists(join(project, 'node_modules'))) { stage = 'installing dependencies'; await packageManager('install'); }
+   if (build) { stage = 'running the build script'; await packageManager('build'); }
+ 
+   const copyPublic = async (source, target) => {
+     await rm(target, { recursive: true, force: true });
+     await mkdir(target, { recursive: true });
+     let count = 0;
+     const walk = async (folder, depth) => {
+       if (depth > 20) throw safeError('The site files are nested too deeply.');
+       for (const entry of (await readdir(folder, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+         if (privateName(entry.name) || entry.isSymbolicLink()) continue;
+         const path = join(folder, entry.name);
+         if (entry.isDirectory()) { await walk(path, depth + 1); continue; }
+         if (!entry.isFile()) continue;
+-        if (++count > 1000) throw safeError('A site may contain at most 1,000 files.');
++        if (++count > 20000) throw safeError('A site may contain at most 20,000 files.');
+         const destination = join(target, relative(source, path));
+         await mkdir(dirname(destination), { recursive: true });
+         await copyFile(path, destination);
+       }
+     };
+     await walk(source, 0);
+     if (!count) throw safeError('The build produced no website files.');
+   };
+   const staticWorker = async (assetsSource, spa) => {
+     stage = 'collecting the website files';
+     await copyPublic(assetsSource, join(out, 'assets'));
+     await writeFile(join(out, 'worker.js'), 'export default { fetch(request, env) { return env.ASSETS.fetch(request); } };\n');
+     return { entrypoint: 'worker.js', compatibilityDate: input.compatibilityDate, compatibilityFlags: [], modules: [{ name: 'worker.js', type: 'esm', path: 'worker.js' }], assetsDirectory: 'assets', spa };
+   };
+   const writeManifest = async (manifest) => {
+     await writeFile(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+     return slash(relative(root, join(out, 'manifest.json')));
+   };
+ 
+   if (kind === 'manifest') {
+     await log.close(); log = undefined;
+     emit({ kind, manifestPath: manifestFile, storage: await declaredStorage(), logPath });
+   } else if (kind === 'static') {
+     const source = pkg ? join(project, 'dist') : project;
+     if (!await exists(join(source, 'index.html'))) throw safeError('The build did not produce dist/index.html. Freebuff publishes the default Vite output directory.');
+diff --git a/common/src/sites/tools.ts b/common/src/sites/tools.ts
+index 84d099a40..b67bc511c 100644
+--- a/common/src/sites/tools.ts
++++ b/common/src/sites/tools.ts
+@@ -123,43 +123,43 @@ export const SITE_TOOL_SPECS: SiteToolSpec[] = [
+         .optional()
+         .describe(
+           'Application directory inside the workspace; defaults to the workspace root.',
+         ),
+     },
+   ),
+   spec(
+     'sites_prepare_next',
+     'Automatically prepare a Next.js project for Freebuff Sites. Installs the supported OpenNext and Wrangler versions with the project package manager, preserves user configs, creates dedicated Freebuff build configs, builds Next.js, and validates/bundles its Worker with Wrangler. Returns manifestPath, localWranglerConfigPath, and a private build log path. Pass projectDirectory for a nested app. It uses no Cloudflare credentials, does not deploy, and does not start a server. If the app uses auth/D1/R2 bindings in next dev, you must read its Next config and add/update one development initOpenNextCloudflareForDev({configPath:"./freebuff.wrangler.jsonc"}) call; preserve module syntax and existing exports/options, avoid duplicate imports/calls, and use only local bindings/development auth variables. Restart next dev and verify a bound route before showing the preview. Run the separate local Wrangler preview and auth/data tests, then pass manifestPath to sites_deploy. Next.js versions outside the supported adapter range return an actionable upgrade error; this tool never silently upgrades Next.js.',
+     {
+       realtime: z
+         .literal(true)
+         .optional()
+         .describe(
+           'Include Freebuff Sites realtime, generate its local helper files and add the platform REALTIME binding. Existing realtime stays enabled on rebuilds.',
+         ),
+       projectDirectory: SITE_ARGS.workspacePath
+         .optional()
+         .describe(
+           'Next.js application directory inside this workspace; defaults to the workspace root.',
+         ),
+     },
+   ),
+   spec(
+     'sites_deploy',
+-    'Deploy prebuilt Worker code and static assets from this workspace. For Next.js, first call sites_prepare_next and use its returned manifestPath; Sites automatically provisions its isolated framework cache on the first deployment. Build/test locally first. Other Workers use a JSON manifest: {entrypoint:"index.js",compatibilityDate:"YYYY-MM-DD",modules:[{name:"index.js",type:"esm",path:"./worker.js"}],assetsDirectory:"./public",spa:true}. Paths resolve relative to the manifest. types: esm/text/wasm. Upload only dedicated public build output (no secrets, hidden files, symlinks, dependencies or source maps); max 10 MiB/1000 assets (OpenNext:32 MiB including private cache,10 MiB compressed code). Worker handles API routes then env.ASSETS.fetch(request). Omit assetsDirectory to preserve assets; an empty directory removes them. D1/R2 bindings attach and existing secrets survive. Add realtime:true to the manifest for managed room broadcast/presence through env.REALTIME; first use sites_prepare_realtime and read its README. Enabled realtime remains attached on later deployments; arbitrary Durable Object classes are not supported. Returns a durable operation receipt; succeeded confirms deployment, not publication. Inspect published status before reporting the environment as published. An unpublished environment stays offline until explicitly republished with sites_set_published. running requires inspection, never a new requestId to retry. After unknown, wait 10 minutes, then deploy again with a new requestId: Sites first settles the earlier one with Cloudflare. Deploy only when publishing is authorized by the user.',
++    'Deploy prebuilt Worker code and static assets from this workspace. For Next.js, first call sites_prepare_next and use its returned manifestPath; Sites automatically provisions its isolated framework cache on the first deployment. Build/test locally first. Other Workers use a JSON manifest: {entrypoint:"index.js",compatibilityDate:"YYYY-MM-DD",modules:[{name:"index.js",type:"esm",path:"./worker.js"}],assetsDirectory:"./public",spa:true}. Paths resolve relative to the manifest. types: esm/text/wasm. Upload only dedicated public build output (no secrets, hidden files, symlinks, dependencies or source maps); up to 20,000 static files of 25 MiB each, uploaded only when changed; Worker code at most 10 MiB compressed; code plus private cache at most 32 MiB. Worker handles API routes then env.ASSETS.fetch(request). Omit assetsDirectory to preserve assets; an empty directory removes them. D1/R2 bindings attach and existing secrets survive. Add realtime:true to the manifest for managed room broadcast/presence through env.REALTIME; first use sites_prepare_realtime and read its README. Enabled realtime remains attached on later deployments; arbitrary Durable Object classes are not supported. Returns a durable operation receipt; succeeded confirms deployment, not publication. Inspect published status before reporting the environment as published. An unpublished environment stays offline until explicitly republished with sites_set_published. running requires inspection, never a new requestId to retry. After unknown, wait 10 minutes, then deploy again with a new requestId: Sites first settles the earlier one with Cloudflare. Deploy only when publishing is authorized by the user.',
+     { ...mutation, manifestPath: SITE_ARGS.workspacePath },
+   ),
+   spec(
+     'sites_set_secret',
+     'Set or rotate a server-side Worker API key from a UTF-8 file within the workspace (max 5120 bytes, one trailing newline removed). Deploy once first. Never ask the user to paste keys in chat, read/print the file with other tools, or put the value in tool arguments. Use an existing user-provided secret file, exclude it from public assets and version control, and send only its path. A new value requires a fresh requestId.',
+     {
+       ...mutation,
+       name: SITE_ARGS.bindingName,
+       valueFile: SITE_ARGS.workspacePath,
+     },
+   ),
+   spec(
+     'sites_set_published',
+     'Publish or unpublish an existing site environment when the user requests it. published=false stops new requests within 30 seconds; code, data, secrets and URL are retained. Unpublishing is not deletion: if the user wants the site and its data gone, say that Delete site in the Sites panel removes the whole project — its code and secrets, its D1 database, its R2 bucket and its objects, and its custom domains — and that deleting their account removes all of it. No tool here deletes anything, so never tell the user there is no way to. If Delete site is refused because an earlier operation never reported its result, relay the refusal: Sites checks that operation with Cloudflare 10 minutes after it ended, so deleting again after that usually works; if the refusal names support@freebuff.com, that site needs support to remove it. Never say it cannot be removed. Preview and Production are independent and both public. The allowance is 6 published sites; either published environment counts its site once. Unpublish every published environment of a site to free its slot; saved unpublished sites do not use a publication slot. Deploying new code does not republish an unpublished environment. published=true resumes the saved deployment subject to hosting limits. Reuse requestId for a retry and check the receipt.',
+     { ...mutation, published: z.boolean() },
+   ),
+ ]
