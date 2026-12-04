@@ -1,0 +1,614 @@
+Date: 2026-12-04T11:48:26Z
+Category: Agent Runtime
+Areas: Agent Runtime
+Commit nature: production
+Stats: +74 / -2
+Analysis notes: Agent Runtime changes across 1 file(s) (+74/−2).
+Modified files: packages/agent-runtime/src/process-file-block.ts
+Key facts (ground the WHY and DETAIL sentences in these): - The patch in the file's own line ending. jsdiff's "\ No newline at end of file" marker, and the line just before it, keep a bare `\n`: given CRLF there, every patch for a CRLF file without a final newline failed to apply.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "keeps an applicable patch when a CRLF file loses its final newline"
+Complete Source of Modified Files (for complete module context):
+- File `packages/agent-runtime/src/process-file-block.ts` (212 lines):
+```
+import {
+  promptSuccess,
+  type PromptResult,
+} from '@codebuff/common/util/error'
+import { cleanMarkdownCodeBlock } from '@codebuff/common/util/file'
+import { FILE_WRITE_GUARD_EVENT } from '@codebuff/common/util/axiom-only-log'
+import { applyPatch } from 'diff'
+
+import { createBoundedPatch } from './util/bounded-patch'
+import {
+  detectTruncatedRewrite,
+  truncatedRewriteMessage,
+} from './util/truncated-write-guard'
+
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+type WriteFileSuccess = {
+  tool: 'write_file'
+  path: string
+  content: string
+  patch: string | undefined
+  messages: string[]
+}
+
+type WriteFileError = {
+  tool: 'write_file'
+  path: string
+  error: string
+}
+
+export type WriteFileResult = WriteFileSuccess | WriteFileError
+
+/** Answering a no-op write plainly matters: a model re-sending the file's
+ * current content read the bare "skipping" as an invitation to retry. */
+export const FILE_CONTENT_UNCHANGED_MESSAGE =
+  'The new content was the same as the old content, skipping. The file already has exactly this content, so do not send this write again: continue with the next task, or end your turn.'
+
+/**
+ * Processes a file block, replacing the file content entirely or creating a new file.
+ * This is fully deterministic — the content parameter is always written as-is.
+ *
+ * Returns a PromptResult wrapping the result:
+ * - `{ aborted: false, value: WriteFileResult }` on success or recoverable error
+ */
+export async function processFileBlock(
+  params: {
+    path: string
+    initialContentPromise: Promise<string | null>
+    newContent: string
+    logger: Logger
+  },
+): Promise<PromptResult<WriteFileResult>> {
+  const {
+    path,
+    initialContentPromise,
+    newContent,
+    logger,
+  } = params
+  const initialContent = await initialContentPromise
+
+  if (initialContent === null) {
+    const cleanContent = cleanMarkdownCodeBlock(newContent)
+
+    logger.debug(
+      { path, cleanContent },
+      `processFileBlock: Created new file ${path}`,
+    )
+    return promptSuccess({
+      tool: 'write_file' as const,
+      path,
+      content: cleanContent,
+      patch: undefined,
+      messages: [`Created new file ${path}`],
+    })
+  }
+
+  if (newContent === initialContent) {
+    logger.info(
+      { newContent },
+      `processFileBlock: New was same as old, skipping ${path}`,
+    )
+    return promptSuccess({
+      tool: 'write_file' as const,
+      path,
+      error: FILE_CONTENT_UNCHANGED_MESSAGE,
+    })
+  }
+
+  const lineEnding = initialContent.includes('\r\n') ? '\r\n' : '\n'
+  const normalizeLineEndings = (str: string) => str.replace(/\r\n/g, '\n')
+  const normalizedInitialContent = normalizeLineEndings(initialContent)
+  const normalizedNewContent = normalizeLineEndings(newContent)
+
+  // A much shorter copy of the file that stops mid-expression is a cut-off
+  // write, not a rewrite: refuse it rather than replace the file with it.
+  const truncatedRewrite = detectTruncatedRewrite(
+    normalizedInitialContent,
+    normalizedNewContent,
+  )
+  if (truncatedRewrite) {
+    logger.warn(
+      {
+        axiomEvent: FILE_WRITE_GUARD_EVENT,
+        metric: 'truncated_rewrite_refused',
+        toolName: 'write_file',
+        oldLines: truncatedRewrite.oldLines,
+        newLines: truncatedRewrite.newLines,
+        openBrackets: truncatedRewrite.openBrackets,
+      },
+      'Refused a write_file that would replace a file with a cut-off copy',
+    )
+    return promptSuccess({
+      tool: 'write_file' as const,
+      path,
+      error: truncatedRewriteMessage(path, truncatedRewrite),
+    })
+  }
+
+  let patch = createBoundedPatch(
+    path,
+    normalizedInitialContent,
+    normalizedNewContent,
+  )
+  const lines = patch.split('\n')
+  const hunkStartIndex = lines.findIndex((line) => line.startsWith('@@'))
+  if (hunkStartIndex !== -1) {
+    patch = lines.slice(hunkStartIndex).join('\n')
+  } else {
+    logger.debug(
+      {
+        path,
+        initialContent,
+        changes: newContent,
+        patch,
+      },
+      `processFileBlock: No change to ${path}`,
+    )
+    return promptSuccess({
+      tool: 'write_file' as const,
+      path,
+      error: FILE_CONTENT_UNCHANGED_MESSAGE,
+    })
+  }
+  logger.debug(
+    {
+      path,
+      newContent,
+      patch,
+    },
+    `processFileBlock: Updated file ${path}`,
+  )
+
+  const patchOriginalLineEndings = withPatchLineEndings(patch, lineEnding)
+  const updatedContentOriginalLineEndings = normalizedNewContent.replaceAll(
+    '\n',
+    lineEnding,
+  )
+
+  // The client applies this patch to the file it just sent us. A file that
+  // mixes CRLF and LF lines gets CRLF context lines its LF lines never match,
+  // and the client answered a bare "Failed to apply patch." to a write that
+  // replaces the whole file anyway: send the whole file instead.
+  if (applyPatch(initialContent, patchOriginalLineEndings) === false) {
+    logger.warn(
+      {
+        axiomEvent: FILE_WRITE_GUARD_EVENT,
+        metric: 'patch_replaced_by_full_write',
+        toolName: 'write_file',
+        mixedLineEndings:
+          initialContent.includes('\r\n') && /(^|[^\r])\n/.test(initialContent),
+        noFinalNewline: !initialContent.endsWith('\n'),
+      },
+      'write_file sent the whole file because its patch did not apply to the current content',
+    )
+    return promptSuccess({
+      tool: 'write_file' as const,
+      path,
+      content: updatedContentOriginalLineEndings,
+      patch: undefined,
+      messages: [],
+    })
+  }
+
+  return promptSuccess({
+    tool: 'write_file' as const,
+    path,
+    content: updatedContentOriginalLineEndings,
+    patch: patchOriginalLineEndings,
+    messages: [],
+  })
+}
+
+/**
+ * The patch in the file's own line ending. jsdiff's "\ No newline at end of
+ * file" marker, and the line just before it, keep a bare `\n`: given CRLF
+ * there, every patch for a CRLF file without a final newline failed to apply.
+ */
+function withPatchLineEndings(patch: string, lineEnding: string) {
+  if (lineEnding === '\n') return patch
+  const lines = patch.split('\n')
+  return lines
+    .map((line, i) => {
+      if (i === lines.length - 1) return line
+      const ending =
+        line.startsWith('\\') || lines[i + 1].startsWith('\\')
+          ? '\n'
+          : lineEnding
+      return line + ending
+    })
+    .join('')
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `packages/agent-runtime/src/__tests__/process-file-block.test.ts` (28 matching lines):
+```
+})
+
+  afterAll(() => {
+    clearMockedModules()
+  })
+
+  beforeEach(() => {
+    agentRuntimeImpl = { ...TEST_AGENT_RUNTIME_IMPL }
+  })
+
+  describe('cleanMarkdownCodeBlock', () => {
+    it('should remove markdown code block syntax with language tag', () => {
+      const input = '```typescript\nconst x = 1;\n```'
+      expect(cleanMarkdownCodeBlock(input)).toBe('const x = 1;')
+    })
+
+    it('should remove markdown code block syntax without language tag', () => {
+      const input = '```\nconst x = 1;\n```'
+      expect(cleanMarkdownCodeBlock(input)).toBe('const x = 1;')
+    })
+
+    it('should return original content if not a code block', () => {
+      const input = 'const x = 1;'
+      expect(cleanMarkdownCodeBlock(input)).toBe('const x = 1;')
+    })
+
+    it('should handle multiline code blocks', () => {
+      const input = '```javascript\nconst x = 1;\nconst y = 2;\n```'
+      expect(cleanMarkdownCodeBlock(input)).toBe('const x = 1;\nconst y = 2;')
+    })
+  })
+
+  describe('processFileBlock', () => {
+    it('should handle markdown code blocks when creating new files', async () => {
+      const newContent =
+        '```typescript\nfunction test() {\n  return true;\n}\n```'
+      const expectedContent = 'function test() {\n  return true;\n}'
+
+      const result = await processFileBlock({
+        path: 'test.ts',
+```
+- File `packages/agent-runtime/src/__tests__/process-str-replace.test.ts` (19 matching lines):
+```
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+const logger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
+
+describe('processStrReplace', () => {
+  it('should replace exact string matches', async () => {
+    const initialContent = 'const x = 1;\nconst y = 2;\n'
+    const oldStr = 'const y = 2;'
+    const newStr = 'const y = 3;'
+
+    const result = await processStrReplace({
+      path: 'test.ts',
+      replacements: [
+        { oldString: oldStr, newString: newStr, allowMultiple: false },
+      ],
+      initialContentPromise: Promise.resolve(initialContent),
+      logger,
+    })
+
+    expect(result).not.toBeNull()
+    expect('content' in result).toBe(true)
+    if ('content' in result) {
+      expect(result.content).toBe('const x = 1;\nconst y = 3;\n')
+      expect(result.path).toBe('test.ts')
+      expect(result.tool).toBe('str_replace')
+    }
+  })
+
+  it('should handle Windows line endings', async () => {
+    const initialContent = 'const x = 1;\r\nconst y = 2;\r\n'
+    const oldStr = 'const y = 2;\r\n'
+    const newStr = 'const y = 3;\r\n'
+
+    const result = await processStrReplace({
+      path: 'test.ts',
+      replacements: [
+        { oldString: oldStr, newString: newStr, allowMultiple: false },
+      ],
+      initialContentPromise: Promise.resolve(initialContent),
+      logger,
+    })
+```
+- File `packages/agent-runtime/src/__tests__/propose-tools.test.ts` (3 matching lines):
+```
+agentState.messageHistory.push(successResult)
+      } else if (toolName === 'propose_write_file') {
+        const { path, content: newContent } = input as {
+          path: string
+          instructions: string
+          content: string
+        }
+
+        const originalContent = mockFiles[path] ?? ''
+        const isNewFile = !(path in mockFiles)
+
+        // Generate unified diff
+        const diff = generateSimpleDiff(path, originalContent, newContent)
+
+        // Store proposed content
+        mockFiles[path] = newContent
+
+        const successResult: ToolMessage = {
+          role: 'tool',
+          toolName: 'propose_write_file',
+          toolCallId: `${toolName}-call-id`,
+          content: [
+            {
+              type: 'json',
+              value: {
+                file: path,
+                message: isNewFile
+                  ? `Proposed new file ${path}`
+…
+})
+
+/**
+ * Simple diff generator for testing purposes.
+ * In production, the actual handlers use the 'diff' library.
+ */
+function generateSimpleDiff(
+  path: string,
+  oldContent: string,
+  newContent: string,
+): string {
+  const oldLines = oldContent.split('\n')
+  const newLines = newContent.split('\n')
+
+  const diffLines: string[] = []
+  const maxLen = Math.max(oldLines.length, newLines.length)
+
+  let inChange = false
+  let _changeStart = 0
+
+  for (let i = 0; i < maxLen; i++) {
+    const oldLine = oldLines[i]
+    const newLine = newLines[i]
+
+    if (oldLine !== newLine) {
+```
+- File `packages/agent-runtime/src/util/truncated-write-guard.ts` (3 matching lines):
+```
+* All three conditions must hold, so a legitimate rewrite — a shorter file
+ * that is still a complete program — is never refused. The failure this
+ * catches is the one users reported on 2026-09-29: a 316-line file replaced by
+ * a fragment ending in `ui.horizontal_wrapped(ui`.
+ */
+export function detectTruncatedRewrite(
+  oldContent: string,
+  newContent: string,
+): TruncatedRewrite | null {
+  const oldLines = lineCount(oldContent)
+  if (oldLines < TRUNCATED_REWRITE_MIN_EXISTING_LINES) return null
+  if (
+    newContent.length >=
+    oldContent.length * TRUNCATED_REWRITE_MAX_SIZE_RATIO
+  ) {
+    return null
+  }
+  if (netOpenBrackets(oldContent) !== 0) return null
+  const openBrackets = netOpenBrackets(newContent)
+  if (openBrackets <= 0) return null
+
+  const trimmed = newContent.trimEnd()
+  const lastLine = trimmed.slice(trimmed.lastIndexOf('\n') + 1).trim()
+  return {
+    oldLines,
+    newLines: lineCount(newContent),
+    openBrackets,
+    lastLine: lastLine.length > 120 ? `…${lastLine.slice(-120)}` : lastLine,
+  }
+}
+
+export function truncatedRewriteMessage(
+  path: string,
+  rewrite: TruncatedRewrite,
+```
+- File `sdk/src/tools/change-file.ts` (3 matching lines):
+```
+try {
+    const exists = await fileExists({ filePath: fullPath, fs })
+    if (!exists) {
+      const dirPath = path.dirname(fullPath)
+      await ensureDirectoryExists({ baseDir: dirPath, fs })
+    }
+
+    if (type === 'file') {
+      await fs.writeFile(fullPath, content)
+    } else {
+      const oldContent = await fs.readFile(fullPath, 'utf-8')
+      const newContent = applyPatch(oldContent, content)
+      if (newContent === false) {
+        return { status: 'patchFailed', file: relativePath, patch: content }
+      }
+      await fs.writeFile(fullPath, newContent)
+    }
+
+    return { status: exists ? 'modified' : 'created', file: relativePath }
+  } catch (error) {
+    console.error(`Failed to apply patch to ${relativePath}:`, error, content)
+    return { status: 'invalid', file: relativePath }
+  }
+}
+```
+- File `common/src/desktop-cloud/artifact-kinds/doc-ops.test.ts` (2 matching lines):
+```
+const body = 'Alpha\n\nBeta\n'
+    const hash = docBlockHash('Beta')
+    for (const given of [`${hash}:`, '', null, `b-${hash}`]) {
+      const next = applyDocOp(body, { op: 'replaceBlock', block: 1, hash: given, markdown: 'Beta 2' })
+      expect(next.ok, JSON.stringify(given)).toBe(true)
+      if (next.ok) expect(sources(next.body)[1]).toBe('Beta 2')
+    }
+  })
+
+  test('an unclosed fence becomes a whole code block and leaves the next paragraph', () => {
+    const body = 'Line one.\nLine two.\n\nEnd\n'
+    const next = ok(applyDocOp(body, { op: 'replaceBlock', block: 0, hash: docBlockHash('Line one.\nLine two.'), markdown: '```js\nconst a = 1' }))
+    expect(sources(next)).toEqual(['```js\nconst a = 1\n```', 'End'])
+    const closed = ok(applyDocOp(body, { op: 'replaceBlock', block: 0, hash: docBlockHash('Line one.\nLine two.'), markdown: '```js\nconst a = 1\n```' }))
+    expect(sources(closed)[0]).toBe('```js\nconst a = 1\n```')
+    const list = '- a\n- b\n- c\n\nNext\n'
+    const split = ok(applyDocOp(list, {
+      op: 'replaceText',
+      block: 0,
+      hash: docBlockHash('- a\n- b\n- c'),
+      find: '- b',
+      replace: '- b\n\n```\ncode',
+    }))
+    expect(sources(split)).toEqual(['- a\n- b', '```\ncode\n```', '- c', 'Next'])
+  })
+
+  test('later ops in one patch may keep the hash from the read, including after an insert shifts indexes', () => {
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `packages/agent-runtime/src/__tests__/process-file-block.test.ts`: "keeps an applicable patch when a CRLF file loses its final newline"
+```
+    // A CRLF file with no newline after its last line.
+    const crlfNoFinalNewline = 'const a = 1\r\nconst b = 2\r\nconst c = 3'
+    it.each([
+      ['a middle line', 'const a = 1\nconst B = 2\nconst c = 3'],
+      ['the last line', 'const a = 1\nconst b = 2\nconst C = 3'],
+      ['a final newline', 'const a = 1\nconst b = 2\nconst c = 3\n'],
+      [
+        'a line at the end',
+        'const a = 1\nconst b = 2\nconst c = 3\nconst d = 4',
+      ],
+    ])(
+      'keeps an applicable patch for a CRLF file without a final newline (%s)',
+      async (_, newContent) => {
+        const result = await processFileBlock({
+          path: 'no-eol.ts',
+          initialContentPromise: Promise.resolve(crlfNoFinalNewline),
+          newContent,
+          logger: agentRuntimeImpl.logger,
+        })
+        if (result.aborted || 'error' in result.value) {
+          throw new Error('Expected a write')
+        }
+        const expected = newContent.replaceAll('\n', '\r\n')
+        expect(result.value.content).toBe(expected)
+        expect(result.value.patch).toBeDefined()
+        expect(applyPatch(crlfNoFinalNewline, result.value.patch!)).toBe(
+          expected,
+        )
+      },
+    )
+    it('keeps an applicable patch when a CRLF file loses its final newline', async () => {
+      const initial = 'const a = 1\r\nconst b = 2\r\n'
+      const result = await processFileBlock({
+        path: 'drop-eol.ts',
+        initialContentPromise: Promise.resolve(initial),
+        newContent: 'const a = 1\nconst b = 2',
+        logger: agentRuntimeImpl.logger,
+      })
+      if (result.aborted || 'error' in result.value) {
+        throw new Error('Expected a write')
+      }
+      expect(result.value.patch).toBeDefined()
+      expect(applyPatch(initial, result.value.patch!)).toBe(
+        'const a = 1\r\nconst b = 2',
+      )
+    })
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/packages/agent-runtime/src/process-file-block.ts b/packages/agent-runtime/src/process-file-block.ts
+index 8cd650718..5fef8332d 100644
+--- a/packages/agent-runtime/src/process-file-block.ts
++++ b/packages/agent-runtime/src/process-file-block.ts
+@@ -128,62 +128,84 @@ export async function processFileBlock(
+   } else {
+     logger.debug(
+       {
+         path,
+         initialContent,
+         changes: newContent,
+         patch,
+       },
+       `processFileBlock: No change to ${path}`,
+     )
+     return promptSuccess({
+       tool: 'write_file' as const,
+       path,
+       error: FILE_CONTENT_UNCHANGED_MESSAGE,
+     })
+   }
+   logger.debug(
+     {
+       path,
+       newContent,
+       patch,
+     },
+     `processFileBlock: Updated file ${path}`,
+   )
+ 
+-  const patchOriginalLineEndings = patch.replaceAll('\n', lineEnding)
++  const patchOriginalLineEndings = withPatchLineEndings(patch, lineEnding)
+   const updatedContentOriginalLineEndings = normalizedNewContent.replaceAll(
+     '\n',
+     lineEnding,
+   )
+ 
+   // The client applies this patch to the file it just sent us. A file that
+   // mixes CRLF and LF lines gets CRLF context lines its LF lines never match,
+   // and the client answered a bare "Failed to apply patch." to a write that
+   // replaces the whole file anyway: send the whole file instead.
+   if (applyPatch(initialContent, patchOriginalLineEndings) === false) {
+     logger.warn(
+       {
+         axiomEvent: FILE_WRITE_GUARD_EVENT,
+         metric: 'patch_replaced_by_full_write',
+         toolName: 'write_file',
+-        mixedLineEndings: /(^|[^\r])\n/.test(initialContent),
++        mixedLineEndings:
++          initialContent.includes('\r\n') && /(^|[^\r])\n/.test(initialContent),
++        noFinalNewline: !initialContent.endsWith('\n'),
+       },
+       'write_file sent the whole file because its patch did not apply to the current content',
+     )
+     return promptSuccess({
+       tool: 'write_file' as const,
+       path,
+       content: updatedContentOriginalLineEndings,
+       patch: undefined,
+       messages: [],
+     })
+   }
+ 
+   return promptSuccess({
+     tool: 'write_file' as const,
+     path,
+     content: updatedContentOriginalLineEndings,
+     patch: patchOriginalLineEndings,
+     messages: [],
+   })
+ }
++
++/**
++ * The patch in the file's own line ending. jsdiff's "\ No newline at end of
++ * file" marker, and the line just before it, keep a bare `\n`: given CRLF
++ * there, every patch for a CRLF file without a final newline failed to apply.
++ */
++function withPatchLineEndings(patch: string, lineEnding: string) {
++  if (lineEnding === '\n') return patch
++  const lines = patch.split('\n')
++  return lines
++    .map((line, i) => {
++      if (i === lines.length - 1) return line
++      const ending =
++        line.startsWith('\\') || lines[i + 1].startsWith('\\')
++          ? '\n'
++          : lineEnding
++      return line + ending
++    })
++    .join('')
++}
+
+```
