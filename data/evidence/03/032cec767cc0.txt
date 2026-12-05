@@ -1,0 +1,554 @@
+Date: 2026-12-05T22:48:06Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +50 / -3
+Analysis notes: Shared/Core changes across 1 file(s) (+50/−3).
+Modified files: common/src/util/promise.ts
+Key facts (ground the WHY and DETAIL sentences in these): - The timer pair `withTimeout` waits on. Production uses the event loop. Narrower than `typeof setTimeout` so a test can pass a plain function (the Node timer overloads include `__promisify__`). - Looked up at the call, not at import: a test that spies on clearTimeout, and the process fake clock, keep seeing the event loop. An explicit `timers` does not. - returns: promise that resolves with the result of the original promise or rejects with a timeout error
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports added: TimeoutTimers
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "rejects from the timers it is given, not the process clock"
+Complete Source of Modified Files (for complete module context):
+- File `common/src/util/promise.ts` (151 lines):
+```
+export const INITIAL_RETRY_DELAY = 1000 // 1 second
+
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  options: {
+    maxRetries?: number
+    retryIf?: (error: any) => boolean
+    onRetry?: (error: any, attempt: number) => void
+    retryDelayMs?: number
+  } = {},
+): Promise<T> {
+  const {
+    maxRetries = 3,
+    retryIf = (error) => error?.type === 'APIConnectionError',
+    onRetry = () => {},
+    retryDelayMs = INITIAL_RETRY_DELAY,
+  } = options
+
+  let lastError: any = null
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      return await operation()
+    } catch (error) {
+      lastError = error
+
+      if (!retryIf(error) || attempt === maxRetries - 1) {
+        throw error
+      }
+
+      onRetry(error, attempt + 1)
+
+      // Exponential backoff with jitter (±20%) to prevent thundering herd
+      const baseDelayMs = retryDelayMs * Math.pow(2, attempt)
+      const jitter = 0.8 + Math.random() * 0.4 // Random multiplier between 0.8 and 1.2
+      const delayMs = Math.round(baseDelayMs * jitter)
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+
+  throw lastError
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * `AbortSignal.any([signal, AbortSignal.timeout(ms)])` that fires on Node.
+ * `any` holds its sources weakly, so GC can collect an inline
+ * `AbortSignal.timeout` (an awaiting function keeps only the variables it reads
+ * later) and the deadline never fires (Node 22; Bun is unaffected). Here the
+ * timer's closure holds the controller, and with it its signal. Call `clear()`
+ * when the work is done.
+ */
+export function deadlineSignal(
+  ms: number,
+  signal?: AbortSignal,
+): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException('The operation timed out.', 'TimeoutError'),
+      ),
+    ms,
+  )
+  return {
+    signal: signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal,
+    clear: () => clearTimeout(timer),
+  }
+}
+
+/**
+ * Wraps a promise with a timeout
+ * @param promise The promise to wrap
+ * @param timeoutMs Timeout in milliseconds
+ * @param timeoutMessage Optional message for the timeout error
+ * @returns A promise that resolves with the result of the original promise or rejects with a timeout error
+ */
+/**
+ * The timer pair `withTimeout` waits on. Production uses the event loop.
+ * Narrower than `typeof setTimeout` so a test can pass a plain function
+ * (the Node timer overloads include `__promisify__`).
+ */
+export type TimeoutTimers = {
+  setTimeout(callback: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string = `Operation timed out after ${timeoutMs}ms`,
+  timers?: TimeoutTimers,
+): Promise<T> {
+  // Looked up at the call, not at import: a test that spies on clearTimeout,
+  // and the process fake clock, keep seeing the event loop. An explicit
+  // `timers` does not.
+  const active = timers ?? {
+    setTimeout: (callback: () => void, ms: number) =>
+      globalThis.setTimeout(callback, ms),
+    clearTimeout: (handle: unknown) => {
+      globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>)
+    },
+  }
+  let timeoutId: unknown
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = active.setTimeout(() => {
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+  })
+
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timeoutId !== undefined) {
+      active.clearTimeout(timeoutId)
+    }
+  }
+}
+
+/**
+ * {@link withTimeout} for callers that fail open: settles to `fallback`
+ * instead of rejecting when `timeoutMs` passes first. A rejection of `promise`
+ * before the deadline still rejects; to treat that as the fallback too, pass
+ * `promise.catch(() => fallback)`. The timer is cleared either way, and a
+ * late rejection after the fallback won is handled by the race, never
+ * reported as unhandled.
+ */
+export async function withTimeoutOr<T, F>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: F,
+): Promise<T | F> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+  const timeoutPromise = new Promise<F>((resolve) => {
+    timeoutId = setTimeout(() => resolve(fallback), timeoutMs)
+  })
+
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId)
+    }
+  }
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/hooks/use-timeout.ts` (9 matching lines):
+```
+const timeoutsRef = useRef<Map<string, NodeJS.Timeout>>(new Map())
+
+  const setTimeout = useCallback((key: string, callback: () => void, delay: number) => {
+    const timeouts = timeoutsRef.current
+
+    // Clear existing timeout for this key if it exists
+    const existingTimeout = timeouts.get(key)
+    if (existingTimeout) {
+      globalThis.clearTimeout(existingTimeout)
+    }
+
+    // Set new timeout with automatic cleanup after execution
+    const timeoutId = globalThis.setTimeout(() => {
+      callback()
+      timeouts.delete(key)
+    }, delay)
+    timeouts.set(key, timeoutId)
+  }, [])
+
+  const clearTimeout = useCallback((key?: string) => {
+    const timeouts = timeoutsRef.current
+
+    if (key) {
+      // Clear specific timeout
+      const timeoutId = timeouts.get(key)
+      if (timeoutId) {
+        globalThis.clearTimeout(timeoutId)
+        timeouts.delete(key)
+      }
+    } else {
+      // Clear all timeouts
+      timeouts.forEach((timeoutId) => {
+        globalThis.clearTimeout(timeoutId)
+      })
+      timeouts.clear()
+    }
+  }, [])
+```
+- File `cli/src/utils/connection-monitor.ts` (5 matching lines):
+```
+// Registered before any caller awaits `request`, so it runs first and the slot is free
+      // by the time a continuation might schedule the next probe. Callers await `request`
+      // itself, so sharing adds no extra microtask hops to a check.
+      const release = () => {
+        if (inFlight === request) inFlight = null
+      }
+      request.then(release, release)
+    }
+    return inFlight
+  }
+
+  const clearTimer = (): void => {
+    if (timeoutId) {
+      clearTimeout(timeoutId)
+      timeoutId = null
+    }
+  }
+
+  const scheduleNext = (interval: number, gen: number): void => {
+    if (stopped || gen !== generation) return
+    clearTimer()
+    timeoutId = setTimeout(() => void check(gen), interval)
+    timeoutId.unref?.()
+  }
+
+  const emit = (next: boolean): void => {
+    connected = next
+```
+- File `cli/src/chat.tsx` (4 matching lines):
+```
+const headerTop = header.screenY
+    const headerBottom = headerTop + header.height
+    const viewportTop = viewport.screenY
+    const viewportBottom = viewportTop + viewport.height
+    const visible = headerTop < viewportBottom && headerBottom > viewportTop
+    setIsHeaderVisible((current) => (current === visible ? current : visible))
+  }, [scrollRef])
+
+  useEffect(() => {
+    const scrollbox = scrollRef.current
+    if (!scrollbox) return
+
+    const timeoutId = setTimeout(updateHeaderVisibility, 0)
+    scrollbox.verticalScrollBar.on('change', updateHeaderVisibility)
+    return () => {
+      clearTimeout(timeoutId)
+      scrollbox.verticalScrollBar.off('change', updateHeaderVisibility)
+    }
+  }, [scrollRef, updateHeaderVisibility])
+
+  useEffect(() => {
+    const timeoutId = setTimeout(updateHeaderVisibility, 0)
+    return () => clearTimeout(timeoutId)
+  }, [messages, terminalHeight, terminalWidth, updateHeaderVisibility])
+
+  // Surface server capacity deferrals (free-mode tier shedding under peak
+  // demand): the SDK's retry loop absorbs the 429s silently, so without this
+  // the user just sees a longer unexplained "thinking". The stream-chunk
+  // handlers clear the flag (via setIsRetrying(false)) as soon as real
+  // output resumes.
+  useEffect(() => {
+    setFreeModeCapacityDeferralListener(() => {
+      useChatStore.getState().noteCapacityDeferral()
+    })
+```
+- File `cli/src/utils/terminal-color-detection.ts` (4 matching lines):
+```
+let ttyWriteFd: number | null = null
+    let timeoutId: NodeJS.Timeout | null = null
+    let resolved = false
+    let response = ''
+    let wasRawMode = false
+    let dataHandler: ((data: Buffer) => void) | null = null
+
+    const cleanup = () => {
+      if (resolved) return
+      resolved = true
+
+      if (timeoutId) {
+        clearTimeout(timeoutId)
+        timeoutId = null
+      }
+
+      // Remove data handler from stdin
+      if (dataHandler) {
+        process.stdin.removeListener('data', dataHandler)
+        dataHandler = null
+      }
+
+      // Restore raw mode state
+      if (process.stdin.isTTY && process.stdin.setRawMode) {
+        try {
+          process.stdin.setRawMode(wasRawMode)
+```
+- File `cli/src/hooks/use-activity-query.ts` (3 matching lines):
+```
+}
+    }, 5000)
+
+    return () => {
+      unsubscribe()
+      clearInterval(checkIdle)
+    }
+  }, [enabled, refetchOnActivity, idleThreshold, staleTime, serializedKey, doFetch])
+
+  // Garbage collection
+  useEffect(() => {
+    return () => {
+      const timeoutId = setTimeout(() => {
+        if (getRefCount(serializedKey) === 0) {
+          deleteCacheEntry(serializedKey)
+          gcTimeouts.delete(serializedKey)
+        }
+      }, gcTime)
+
+      gcTimeouts.set(serializedKey, timeoutId)
+    }
+  }, [serializedKey, gcTime])
+
+  return {
+    data,
+    isLoading,
+    isFetching,
+    isSuccess: cachedEntry != null && cachedEntry.error == null && cachedEntry.dataUpdatedAt !== 0,
+    error,
+    refetch,
+  }
+}
+…
+setCacheEntry(key, {
+    data,
+    dataUpdatedAt: Date.now(),
+    error: null,
+    errorUpdatedAt: null,
+  })
+}
+
+/**
+ * Reset the activity query cache (mainly for testing).
+ */
+export function resetActivityQueryCache(): void {
+  for (const timeoutId of gcTimeouts.values()) clearTimeout(timeoutId)
+  gcTimeouts.clear()
+
+  for (const t of retryTimeouts.values()) clearTimeout(t)
+  retryTimeouts.clear()
+  retryCounts.clear()
+
+  cache.entries.clear()
+  cache.keyListeners.clear()
+  cache.refCounts.clear()
+  cache.fetchingKeys.clear()
+
+  inFlight.clear()
+```
+- File `cli/src/utils/codebuff-api.ts` (3 matching lines):
+```
+// Determine retry config
+    const shouldRetry = retryConfig !== false
+    const retryOpts = shouldRetry
+      ? { ...mergedDefaultRetry, ...retryConfig }
+      : null
+
+    let lastError: unknown
+    const maxAttempts = shouldRetry ? (retryOpts?.maxRetries ?? 0) + 1 : 1
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // Create abort controller for timeout
+      const controller = new AbortController()
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+
+      try {
+        const response = await fetchFn(url, {
+          ...fetchOptions,
+          signal: controller.signal,
+        })
+
+        clearTimeout(timeoutId)
+
+        if (response.ok) {
+          try {
+            const responseBody = await response.json()
+            const data = responseBody as T
+            return { ok: true, status: response.status, data }
+          } catch {
+            // Response was OK but no JSON body (e.g., 204 No Content)
+            return { ok: true, status: response.status }
+          }
+        }
+…
+errorMessage =
+            errorBody?.error || errorBody?.message || response.statusText
+        } catch {
+          try {
+            errorMessage = sanitizeTerminalText(await response.text())
+          } catch {
+            errorMessage = response.statusText
+          }
+        }
+
+        return { ok: false, status: response.status, error: errorMessage, errorData: errorData as Record<string, unknown> | undefined }
+      } catch (error) {
+        clearTimeout(timeoutId)
+        lastError = error
+
+        // Check if we should retry on this error
+        if (
+          shouldRetry &&
+          retryOpts &&
+          isRetryableError(error) &&
+          attempt < maxAttempts - 1
+        ) {
+          const delay = calculateBackoffDelay(
+            attempt,
+            retryOpts.initialDelayMs,
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/util/__tests__/promise.test.ts`: "rejects from the timers it is given, not the process clock"
+```
+  it('rejects from the timers it is given, not the process clock', async () => {
+    let fire: (() => void) | undefined
+    const pending = withTimeout(
+      new Promise<string>(() => {}),
+      1,
+      'from the clock',
+      {
+        setTimeout: (fn) => {
+          fire = fn
+          return 1
+        },
+        clearTimeout: () => {},
+      },
+    )
+    const rejected = pending.then(
+      () => false,
+      () => true,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(await Promise.race([rejected, Promise.resolve('still')])).toBe(
+      'still',
+    )
+    fire!()
+    await expect(pending).rejects.toThrow('from the clock')
+  })
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/util/promise.ts b/common/src/util/promise.ts
+index a9b008d3f..25cf81e0c 100644
+--- a/common/src/util/promise.ts
++++ b/common/src/util/promise.ts
+@@ -56,68 +56,89 @@ export function deadlineSignal(
+   signal?: AbortSignal,
+ ): { signal: AbortSignal; clear: () => void } {
+   const controller = new AbortController()
+   const timer = setTimeout(
+     () =>
+       controller.abort(
+         new DOMException('The operation timed out.', 'TimeoutError'),
+       ),
+     ms,
+   )
+   return {
+     signal: signal
+       ? AbortSignal.any([signal, controller.signal])
+       : controller.signal,
+     clear: () => clearTimeout(timer),
+   }
+ }
+ 
+ /**
+  * Wraps a promise with a timeout
+  * @param promise The promise to wrap
+  * @param timeoutMs Timeout in milliseconds
+  * @param timeoutMessage Optional message for the timeout error
+  * @returns A promise that resolves with the result of the original promise or rejects with a timeout error
+  */
++/**
++ * The timer pair `withTimeout` waits on. Production uses the event loop.
++ * Narrower than `typeof setTimeout` so a test can pass a plain function
++ * (the Node timer overloads include `__promisify__`).
++ */
++export type TimeoutTimers = {
++  setTimeout(callback: () => void, ms: number): unknown
++  clearTimeout(handle: unknown): void
++}
++
+ export async function withTimeout<T>(
+   promise: Promise<T>,
+   timeoutMs: number,
+   timeoutMessage: string = `Operation timed out after ${timeoutMs}ms`,
++  timers?: TimeoutTimers,
+ ): Promise<T> {
+-  let timeoutId: ReturnType<typeof setTimeout> | undefined
++  // Looked up at the call, not at import: a test that spies on clearTimeout,
++  // and the process fake clock, keep seeing the event loop. An explicit
++  // `timers` does not.
++  const active = timers ?? {
++    setTimeout: (callback: () => void, ms: number) =>
++      globalThis.setTimeout(callback, ms),
++    clearTimeout: (handle: unknown) => {
++      globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>)
++    },
++  }
++  let timeoutId: unknown
+ 
+   const timeoutPromise = new Promise<never>((_, reject) => {
+-    timeoutId = setTimeout(() => {
++    timeoutId = active.setTimeout(() => {
+       reject(new Error(timeoutMessage))
+     }, timeoutMs)
+   })
+ 
+   try {
+     return await Promise.race([promise, timeoutPromise])
+   } finally {
+     if (timeoutId !== undefined) {
+-      clearTimeout(timeoutId)
++      active.clearTimeout(timeoutId)
+     }
+   }
+ }
+ 
+ /**
+  * {@link withTimeout} for callers that fail open: settles to `fallback`
+  * instead of rejecting when `timeoutMs` passes first. A rejection of `promise`
+  * before the deadline still rejects; to treat that as the fallback too, pass
+  * `promise.catch(() => fallback)`. The timer is cleared either way, and a
+  * late rejection after the fallback won is handled by the race, never
+  * reported as unhandled.
+  */
+ export async function withTimeoutOr<T, F>(
+   promise: Promise<T>,
+   timeoutMs: number,
+   fallback: F,
+ ): Promise<T | F> {
+   let timeoutId: ReturnType<typeof setTimeout> | undefined
+ 
+   const timeoutPromise = new Promise<F>((resolve) => {
+     timeoutId = setTimeout(() => resolve(fallback), timeoutMs)
+   })
+ 
+   try {
+     return await Promise.race([promise, timeoutPromise])
+
+```
