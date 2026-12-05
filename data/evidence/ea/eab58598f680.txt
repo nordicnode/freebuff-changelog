@@ -1,0 +1,598 @@
+Date: 2026-12-04T21:51:00Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +7 / -9
+Analysis notes: Shared/Core changes across 1 file(s) (+7/−9).
+Modified files: common/src/desktop-bundle-feed.ts
+Key facts (ground the WHY and DETAIL sentences in these): - The daily release's input. Null or absent: no bundle to judge, or no health for it.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports removed: CanaryHealth
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/desktop-bundle-feed.ts`:
+```
+/**
+ * `latest.json` in an environment's Desktop bundle bucket (infra/aws-storage cdn.tf): what the
+ * bundle publish workflow writes and the feed route (web/src/app/api/desktop/orchestrator-bundles)
+ * reads through CloudFront. docs/desktop/hot-bundles.md describes the whole flow.
+ *
+ * The feed only routes: it never verifies `manifest` or `signature`. Desktop does, against the keys
+ * it ships with, so a wrong file here can at worst offer a bundle every client refuses.
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/desktop-bundle-feed.ts` (145 lines):
+```
+import { createHash } from 'node:crypto'
+
+import { z } from 'zod/v4'
+
+/**
+ * `latest.json` in an environment's Desktop bundle bucket (infra/aws-storage cdn.tf): what the
+ * bundle publish workflow writes and the feed route (web/src/app/api/desktop/orchestrator-bundles)
+ * reads through CloudFront. docs/desktop/hot-bundles.md describes the whole flow.
+ *
+ * The feed only routes: it never verifies `manifest` or `signature`. Desktop does, against the keys
+ * it ships with, so a wrong file here can at worst offer a bundle every client refuses.
+ */
+
+/** Same shape as orchestrator-bundle.cjs VERSION_PATTERN, so the feed never offers a version a client rejects. */
+export const DESKTOP_BUNDLE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/
+
+const version = z.string().regex(DESKTOP_BUNDLE_VERSION_PATTERN)
+
+/** A Desktop app version: x.y.z, optionally -tag.N (0.0.209, 0.0.209-test.1). */
+export const DESKTOP_APP_VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+
+const installIds = z.array(z.string().min(1).max(128)).max(200).default([])
+const timestamp = z.iso.datetime()
+
+export const desktopBundleFeedSchema = z.object({
+  format: z.literal(1),
+  /**
+   * The stable bundle, offered to `rolloutPercent` of installs, or null to offer nothing (the
+   * revoked list still reaches clients). Only a promotion of the canary changes which bundle it is:
+   * the daily release (`release` in freebuff-desktop/scripts/orchestrator-bundle-feed.ts), at most
+   * at most every 12 hours, or a person.
+   */
+  current: z
+    .object({
+      version,
+      /** ORCHESTRATOR_SHELL_ABI it was built for: only a shell asking with the same value is offered it. */
+      shellAbi: z.number().int().nonnegative(),
+      /** 0-100. Installs are bucketed by `desktopBundleRolloutBucket`, so a ramp only adds installs. */
+      rolloutPercent: z.number().min(0).max(100),
+      /** Installs offered it whatever the percentage: internal machines first, the staging test. */
+      installIds,
+      /**
+       * The oldest Desktop app the percentage reaches; listed installs get it whatever they run. For
+       * a fix that is in the app, not the bundle: applying a bundle on an app without it repeats the
+       * bug (an idle restart before 0.0.209 closed and reopened the workspace in front, 2026-12-01).
+       * Absent: every app version.
+       */
+      minAppVersion: z.string().max(64).regex(DESKTOP_APP_VERSION_PATTERN).optional(),
+      /** When a promotion made it current. Absent: published straight to current, before canaries. */
+      promotedAt: timestamp.optional(),
+      /** When `rolloutPercent` last changed: the daily release waits between ramp steps from it. */
+      rampedAt: timestamp.optional(),
+      /** A failed health check stopped its ramp. Only a person resumes it: a rollout or a promotion. */
+      halted: z.object({ at: timestamp, reason: z.string().max(500) }).optional(),
+      /** manifest.json, base64: the exact bytes the signature covers. */
+      manifest: z.string().min(1),
+      /** manifest.sig, base64. */
+      signature: z.string().min(1),
+    })
+    .nullable(),
+  /**
+   * The newest bundle, waiting for its promotion to `current`: every publish lands here, auto-publish
+   * on each merge to main included, so a merge never changes a bundle mid-ramp. The listed installs
+   * (`installIds`, the same list as `current`'s) get it early, but do not gate its promotion. Null
+   * until one is published.
+   */
+  canary: z
+    .object({
+      version,
+      shellAbi: z.number().int().nonnegative(),
+      installIds,
+      manifest: z.string().min(1),
+      signature: z.string().min(1),
+      publishedAt: timestamp,
+    })
+    .nullable()
+    .default(null),
+  /** Versions every client drops and never installs again, offered or not (the kill switch). */
+  revoked: z.array(version).max(500).default([]),
+})
+
+export type DesktopBundleFeed = z.infer<typeof desktopBundleFeedSchema>
+
+/**
+ * How the current bundle did since its promotion, on installs outside the listed ones, counted in
+ * installs (scripts/logs/desktop-bundle-health.ts): what the daily release ramps or halts it on.
+ */
+export type BundleHealth = {
+  version: string
+  /** Installs a launch or an idle restart offered it to. */
+  offered: number
+  passed: number
+  /** Installs whose trial dropped it, and those of them for a crash rather than a stall. */
+  dropped: number
+  crashDrops: number
+  /** Installs that applied it by idle restart, and those that saw "Couldn't open Freebuff" within 2 minutes after one. */
+  idleRestarts: number
+  errorScreens: number
+}
+
+/** The daily release's input. Null or absent: no bundle to judge, or no health for it. */
+export type ReleaseHealth = { current?: BundleHealth | null }
+
+/**
+ * An install's place in [0, 100) for one version. Salted with the version, so each bundle's first
+ * 1% is a different 1%, and fixed for that version, so raising the percentage only ever adds
+ * installs: one inside at 10% is still inside at 20%.
+ */
+export function desktopBundleRolloutBucket(installId: string, bundleVersion: string): number {
+  const digest = createHash('sha256').update(`${bundleVersion}\n${installId}`).digest()
+  return (digest.readUInt32BE(0) / 0x1_0000_0000) * 100
+}
+
+/**
+ * Whether Desktop app `version` is `min` or newer, in the order Desktop's own updater uses
+ * (freebuff-desktop/electron/pending-update.cjs `compareVersions`): semver, a prerelease before its
+ * release, so 0.0.209-test.1 is older than 0.0.209. An unreadable `version` is not.
+ */
+export function desktopAppVersionAtLeast(version: string | null | undefined, min: string): boolean {
+  const parse = (value: string) => {
+    const match = DESKTOP_APP_VERSION_PATTERN.exec(value)
+    return match ? { core: match.slice(1, 4).map(Number), pre: match[4]?.split('.') ?? null } : null
+  }
+  const x = version ? parse(version) : null
+  const y = parse(min)
+  if (!x || !y) return false
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i]! > y.core[i]!
+  if (!x.pre || !y.pre) return !x.pre
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const [a, b] = [x.pre[i], y.pre[i]]
+    if (a === undefined) return false
+    if (b === undefined) return true
+    if (a === b) continue
+    return /^\d+$/.test(a) && /^\d+$/.test(b) ? Number(a) > Number(b) : a > b
+  }
+  return true
+}
+
+/** The S3 key, under the bucket or its CloudFront origin, of a version's files. */
+export function desktopBundleFilesPrefix(bundleVersion: string): string {
+  return `bundles/${bundleVersion}/`
+}
+
+export const DESKTOP_BUNDLE_FEED_KEY = 'latest.json'
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/utils/connection-monitor.ts` (4 matching lines):
+```
+import { getCodebuffClient } from './codebuff-client'
+import { logger } from './logger'
+import { failedPollDelayMs, jitterPollIntervalMs } from './polling-backoff'
+
+// Adaptive health check interval configuration.
+// Progressively increases polling interval based on consecutive successful checks.
+const HEALTH_CHECK_CONFIG = {
+  // Healthy startup cadence (ms).
+  INITIAL_INTERVAL: 10_000, // 10 seconds
+  // Interval thresholds based on consecutive successful checks
+  INTERVALS: [
+    { successCount: 3, interval: 30_000 }, // 30 seconds after 3 successes
+    { successCount: 6, interval: 60_000 }, // 1 minute after 6 successes
+    { successCount: 10, interval: 120_000 }, // 2 minutes after 10 successes
+    { successCount: 15, interval: 300_000 }, // 5 minutes after 15 successes
+    { successCount: 20, interval: 600_000 }, // 10 minutes after 20 successes
+  ],
+  // While connected and a real request is in flight, skip redundant probes.
+  // Recheck on this short cadence without hitting the network. Offline monitors
+  // keep their failure-backoff probes so they can recover during an active turn.
+  BUSY_RECHECK_INTERVAL: 5_000,
+} as const
+
+/**
+ * Calculates the next health check interval based on consecutive successful checks.
+ * Exported for testing purposes.
+ */
+export function getNextInterval(consecutiveSuccesses: number): number {
+  // Find the highest threshold that we've passed
+  for (let i = HEALTH_CHECK_CONFIG.INTERVALS.length - 1; i >= 0; i--) {
+    const { successCount, interval } = HEALTH_CHECK_CONFIG.INTERVALS[i]
+    if (consecutiveSuccesses >= successCount) {
+      return interval
+    }
+  }
+  return HEALTH_CHECK_CONFIG.INITIAL_INTERVAL
+}
+…
+/** swapped in tests; the default asks the Codebuff backend through the SDK client */
+  checkConnection?: () => Promise<boolean>
+  busyRecheckIntervalMs?: number
+}
+
+const defaultCheckConnection = async (): Promise<boolean> => {
+  const client = await getCodebuffClient()
+  if (!client) return false
+  return client.checkConnection()
+}
+
+/**
+ * Creates one health-check loop. Dependency-injected (mirrors
+ * `freebuff-desktop/src/server/services/reachability.ts`'s `createReachability`) so tests can
+ * swap `checkConnection` instead of mocking the `codebuff-client` module.
+ *
+ * Production code does not call this directly — see the singleton helpers below. The loop here
+ * owns its own timer and backoff state, independent of any caller's lifecycle: subscribing adds
+ * a listener only, and never resets the timer or the backoff counters. That matters because this
+ * used to live inside `useConnectionStatus`'s `useEffect`, keyed on an `onReconnect` callback
+ * identity. A render during active streaming recreated that closure and tore down/restarted the
+ * effect — resetting the adaptive backoff to its 10s floor and firing an immediate probe on every
+ * render. During active token streaming that is many renders a second, which is what flooded
+ * `/api/healthz` (1.17B GETs/week, ~74% of all requests to the `web` Render service).
+ */
+```
+- File `cli/src/utils/windows-terminal-health.ts` (3 matching lines):
+```
+}
+
+  if (!queuedByAnalytics) {
+    try {
+      deps.enqueueClientLog({
+        level: 'info',
+        event,
+        message: event,
+        client_session_id: deps.getAnonymousId(),
+        data: properties,
+      })
+    } catch {
+      // Terminal-health reporting must never affect terminal behavior.
+    }
+  }
+
+  try {
+    await deps.drainClientLogs()
+  } catch {
+    // The shipper is best-effort and owns retry/drop behavior.
+  }
+}
+
+/**
+ * Emit a bounded Windows terminal-health failure and start its Axiom mirror
+ * immediately. Both terminal components use this path so their platform gate,
+ * version handling, privacy envelope, and delivery behavior cannot drift.
+ */
+export function reportWindowsTerminalFailure(
+  event: WindowsTerminalFailureEvent,
+  failure: WindowsTerminalFailure,
+): void {
+  const env = getCliEnv()
+  if (process.platform !== 'win32' || env.FREEBUFF_MODE !== 'true') return
+
+  const properties: WindowsTerminalFailureProperties = {
+    version: sanitizeWindowsCliVersion(env.CODEBUFF_CLI_VERSION ?? ''),
+    platform: 'win32',
+    stage: failure.stage,
+    failureCode: failure.failureCode,
+  }
+
+  deliverCliHealthEvent(event, properties)
+}
+
+/**
+ * Lazily load the telemetry stack and deliver one bounded health event through
+ * the PostHog + Axiom mirror (or straight to the Axiom shipper when analytics
+ * is unavailable), draining the shipper immediately. Never throws, never
+ * blocks the caller.
+ */
+function deliverCliHealthEvent(
+  event: CliHealthEvent,
+  properties: Record<string, unknown>,
+): void {
+  void Promise.all([
+    import('./analytics').catch(() => null),
+    import('./anonymous-id'),
+    import('./log-shipper'),
+```
+- File `common/src/util/axiom-only-log.ts` (3 matching lines):
+```
+export type AdsExternalConversionSelectedRail =
+  (typeof ADS_EXTERNAL_CONVERSION_SELECTED_RAILS)[number]
+
+/** The payload field names `replay_mismatch_fields` may carry. */
+export const ADS_EXTERNAL_CONVERSION_REPLAY_MISMATCH_FIELDS = [
+  'event_type',
+  'value',
+  'currency',
+  'plan',
+  'occurred_at',
+] as const
+/**
+ * Durable campaign-health evidence. This stream also carries an opaque
+ * campaign identifier, beyond the postback census's authenticated advertiser, so
+ * the health reader can distinguish independent ingress binding from a join
+ * learned only after click resolution. Raw click ids, event ids, credentials,
+ * email, IP and user-agent data are never fields on this event.
+ */
+export const ADS_CAMPAIGN_INGRESS_EVIDENCE_EVENT =
+  'ads.campaign_ingress_evidence_v1' as const
+export const ADS_ADVERTISER_REPORTING_READ_EVENT =
+  'ads.advertiser_reporting_read' as const
+/** Content-free advertiser MCP operation census; never arguments or results. */
+export const ADS_MCP_TOOL_CALL_EVENT = 'ads.mcp_tool_call' as const
+/** Settlement-time click quality features. Opaque join ids and bounded facts
+ * only; raw IPs, device identifiers and request content are never fields. */
+export const AD_CLICK_IVT_SCORED_EVENT = 'ad_click_ivt_scored' as const
+…
+outcome: outcome as FirstPartyViewAckOutcome,
+    attempt: attempt as 1 | 2 | 3,
+    duration_ms: durationMs,
+    client_family: clientFamily as FirstPartyViewAckClientFamily,
+    ...(clientEventId !== undefined
+      ? { client_event_id: clientEventId as string }
+      : {}),
+    ...(sampleRate !== undefined ? { sample_rate: sampleRate as number } : {}),
+  }
+}
+
+/** Keep the advertiser postback stream safe to aggregate. The authenticated
+ * advertiser id correlates integration health; all other fields describe
+ * bounded operational dimensions. Emails, hashes and click/event identifiers
+ * stay out of Axiom. */
+const ADS_EXTERNAL_CONVERSION_POSTBACK_FIELDS = {
+  // Which ingress reported: 's2s' (key-authenticated postback) or 'client'
+  // (the keyless browser endpoint). Two-valued, never a partner identifier.
+  channel: 'string',
+  // Server-resolved after authentication, never a request-body field.
+  advertiser_id: 'string',
+  selected_rail: 'string',
+  // Raw canonical field presence, including fields ignored by click-id routing.
+  // Presence does not imply the supplied email or hash was valid.
+  email_present: 'boolean',
+```
+- File `cli/src/hooks/__tests__/use-connection-status.test.ts` (2 matching lines):
+```
+import { describe, test, expect } from 'bun:test'
+
+import { getNextInterval } from '../use-connection-status'
+
+/**
+ * Tests for the adaptive health check interval logic.
+ *
+ * These tests verify the core exponential backoff algorithm that determines
+ * how frequently health checks should run based on consecutive successful checks.
+ */
+
+describe('useConnectionStatus - adaptive interval logic', () => {
+  describe('getNextInterval', () => {
+    test('returns 10s for 0-2 consecutive successes', () => {
+      expect(getNextInterval(0)).toBe(10_000)
+      expect(getNextInterval(1)).toBe(10_000)
+      expect(getNextInterval(2)).toBe(10_000)
+    })
+
+    test('returns 30s for 3-5 consecutive successes', () => {
+      expect(getNextInterval(3)).toBe(30_000)
+```
+- File `cli/src/utils/__tests__/windows-terminal-health.test.ts` (2 matching lines):
+```
+import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+import { afterEach, describe, expect, mock, test } from 'bun:test'
+
+import {
+  initAnalytics,
+  resetAnalyticsState,
+  trackEvent,
+  type AnalyticsDeps,
+} from '../analytics'
+import { deliverWindowsTerminalFailure } from '../windows-terminal-health'
+
+import type { LogRecordInput } from '@codebuff/common/schemas/logs'
+
+const FAILED_ANALYTICS_DEPS: AnalyticsDeps = {
+  env: {},
+  isProd: true,
+  createClient: mock(() => {
+    throw new Error(
+      'PostHog client should not be created without configuration',
+    )
+  }),
+  generateAnonymousId: () => 'analytics-anonymous-id',
+}
+
+afterEach(() => {
+  resetAnalyticsState()
+})
+
+describe('Windows terminal-health delivery', () => {
+  test('queues and drains the bounded Axiom event when analytics initialization fails', async () => {
+    const analyticsRecords: LogRecordInput[] = []
+    resetAnalyticsState({
+      ...FAILED_ANALYTICS_DEPS,
+      enqueueClientLog: (record) => analyticsRecords.push(record),
+    })
+    expect(() => initAnalytics()).toThrow(
+      'NEXT_PUBLIC_POSTHOG_API_KEY or NEXT_PUBLIC_POSTHOG_HOST_URL is not set',
+    )
+    const fallbackRecords: LogRecordInput[] = []
+    const drainClientLogs = mock(async () => {})
+    const properties = {
+```
+- File `cli/src/utils/helper-process-telemetry.ts` (2 matching lines):
+```
+/**
+ * The CLI's helper-process census: counts the children it spawns by kind and,
+ * on Windows, how many powershell / conhost / bash / cmd processes the whole
+ * machine is carrying. Either crossing its threshold emits
+ * `cli.helper_process_flood` (rate-limited per kind) through the same
+ * PostHog + Axiom path as the Windows terminal-health events, so a flood on a
+ * user's machine is finally visible in `scripts/logs/alert-helper-process-flood.ts`.
+ *
+ * See common/src/util/helper-process-census.ts for the model and the privacy
+ * envelope (counts only).
+ */
+import { execFile } from 'child_process'
+
+import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+import {
+  HelperProcessCensus,
+  startMachineProcessCensus,
+} from '@codebuff/common/util/helper-process-census'
+
+import { reportCliProcessHealth } from './windows-terminal-health'
+
+import type {
+  HelperProcessFloodReport,
+  HelperProcessKind,
+  TrackableProcess,
+} from '@codebuff/common/util/helper-process-census'
+
+let census: HelperProcessCensus | null = null
+let machineCensus: { stop: () => void } | null = null
+
+function reportFlood(report: HelperProcessFloodReport): void {
+  reportCliProcessHealth(AnalyticsEvent.CLI_HELPER_PROCESS_FLOOD, report)
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/desktop-bundle-feed.ts b/common/src/desktop-bundle-feed.ts
+index 64ff52804..3f5bdc06f 100644
+--- a/common/src/desktop-bundle-feed.ts
++++ b/common/src/desktop-bundle-feed.ts
+@@ -6,124 +6,122 @@ import { z } from 'zod/v4'
+  * `latest.json` in an environment's Desktop bundle bucket (infra/aws-storage cdn.tf): what the
+  * bundle publish workflow writes and the feed route (web/src/app/api/desktop/orchestrator-bundles)
+  * reads through CloudFront. docs/desktop/hot-bundles.md describes the whole flow.
+  *
+  * The feed only routes: it never verifies `manifest` or `signature`. Desktop does, against the keys
+  * it ships with, so a wrong file here can at worst offer a bundle every client refuses.
+  */
+ 
+ /** Same shape as orchestrator-bundle.cjs VERSION_PATTERN, so the feed never offers a version a client rejects. */
+ export const DESKTOP_BUNDLE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/
+ 
+ const version = z.string().regex(DESKTOP_BUNDLE_VERSION_PATTERN)
+ 
+ /** A Desktop app version: x.y.z, optionally -tag.N (0.0.209, 0.0.209-test.1). */
+ export const DESKTOP_APP_VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+ 
+ const installIds = z.array(z.string().min(1).max(128)).max(200).default([])
+ const timestamp = z.iso.datetime()
+ 
+ export const desktopBundleFeedSchema = z.object({
+   format: z.literal(1),
+   /**
+    * The stable bundle, offered to `rolloutPercent` of installs, or null to offer nothing (the
+    * revoked list still reaches clients). Only a promotion of the canary changes which bundle it is:
+    * the daily release (`release` in freebuff-desktop/scripts/orchestrator-bundle-feed.ts), at most
+-   * once a day, or a person.
++   * at most every 12 hours, or a person.
+    */
+   current: z
+     .object({
+       version,
+       /** ORCHESTRATOR_SHELL_ABI it was built for: only a shell asking with the same value is offered it. */
+       shellAbi: z.number().int().nonnegative(),
+       /** 0-100. Installs are bucketed by `desktopBundleRolloutBucket`, so a ramp only adds installs. */
+       rolloutPercent: z.number().min(0).max(100),
+       /** Installs offered it whatever the percentage: internal machines first, the staging test. */
+       installIds,
+       /**
+        * The oldest Desktop app the percentage reaches; listed installs get it whatever they run. For
+        * a fix that is in the app, not the bundle: applying a bundle on an app without it repeats the
+        * bug (an idle restart before 0.0.209 closed and reopened the workspace in front, 2026-12-01).
+        * Absent: every app version.
+        */
+       minAppVersion: z.string().max(64).regex(DESKTOP_APP_VERSION_PATTERN).optional(),
+       /** When a promotion made it current. Absent: published straight to current, before canaries. */
+       promotedAt: timestamp.optional(),
+       /** When `rolloutPercent` last changed: the daily release waits between ramp steps from it. */
+       rampedAt: timestamp.optional(),
+       /** A failed health check stopped its ramp. Only a person resumes it: a rollout or a promotion. */
+       halted: z.object({ at: timestamp, reason: z.string().max(500) }).optional(),
+       /** manifest.json, base64: the exact bytes the signature covers. */
+       manifest: z.string().min(1),
+       /** manifest.sig, base64. */
+       signature: z.string().min(1),
+     })
+     .nullable(),
+   /**
+-   * The newest bundle, offered to the listed installs (`installIds`, the same list as `current`'s)
+-   * whatever the percentage: every publish lands here, auto-publish on each merge to main included,
+-   * and the daily release promotes it to `current` once it has run on them. Null until one is.
++   * The newest bundle, waiting for its promotion to `current`: every publish lands here, auto-publish
++   * on each merge to main included, so a merge never changes a bundle mid-ramp. The listed installs
++   * (`installIds`, the same list as `current`'s) get it early, but do not gate its promotion. Null
++   * until one is published.
+    */
+   canary: z
+     .object({
+       version,
+       shellAbi: z.number().int().nonnegative(),
+       installIds,
+       manifest: z.string().min(1),
+       signature: z.string().min(1),
+       publishedAt: timestamp,
+     })
+     .nullable()
+     .default(null),
+   /** Versions every client drops and never installs again, offered or not (the kill switch). */
+   revoked: z.array(version).max(500).default([]),
+ })
+ 
+ export type DesktopBundleFeed = z.infer<typeof desktopBundleFeedSchema>
+ 
+ /**
+  * How the current bundle did since its promotion, on installs outside the listed ones, counted in
+  * installs (scripts/logs/desktop-bundle-health.ts): what the daily release ramps or halts it on.
+  */
+ export type BundleHealth = {
+   version: string
+   /** Installs a launch or an idle restart offered it to. */
+   offered: number
+   passed: number
+   /** Installs whose trial dropped it, and those of them for a crash rather than a stall. */
+   dropped: number
+   crashDrops: number
+   /** Installs that applied it by idle restart, and those that saw "Couldn't open Freebuff" within 2 minutes after one. */
+   idleRestarts: number
+   errorScreens: number
+ }
+ 
+-/** How the canary did on the listed installs since it was published: what promotes it. */
+-export type CanaryHealth = { version: string; passed: number; crashDrops: number }
+-
+-/** The daily release's input. Null or absent: no bundle to judge there, or no health for it. */
+-export type ReleaseHealth = { current?: BundleHealth | null; canary?: CanaryHealth | null }
++/** The daily release's input. Null or absent: no bundle to judge, or no health for it. */
++export type ReleaseHealth = { current?: BundleHealth | null }
+ 
+ /**
+  * An install's place in [0, 100) for one version. Salted with the version, so each bundle's first
+  * 1% is a different 1%, and fixed for that version, so raising the percentage only ever adds
+  * installs: one inside at 10% is still inside at 20%.
+  */
+ export function desktopBundleRolloutBucket(installId: string, bundleVersion: string): number {
+   const digest = createHash('sha256').update(`${bundleVersion}\n${installId}`).digest()
+   return (digest.readUInt32BE(0) / 0x1_0000_0000) * 100
+ }
+ 
+ /**
+  * Whether Desktop app `version` is `min` or newer, in the order Desktop's own updater uses
+  * (freebuff-desktop/electron/pending-update.cjs `compareVersions`): semver, a prerelease before its
+  * release, so 0.0.209-test.1 is older than 0.0.209. An unreadable `version` is not.
+  */
+ export function desktopAppVersionAtLeast(version: string | null | undefined, min: string): boolean {
+   const parse = (value: string) => {
+     const match = DESKTOP_APP_VERSION_PATTERN.exec(value)
+     return match ? { core: match.slice(1, 4).map(Number), pre: match[4]?.split('.') ?? null } : null
+   }
+   const x = version ? parse(version) : null
+   const y = parse(min)
+   if (!x || !y) return false
+   for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i]! > y.core[i]!
+
+```
