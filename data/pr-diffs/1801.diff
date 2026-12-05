@@ -1,77 +1,334 @@
+diff --git a/common/src/constants/skills.ts b/common/src/constants/skills.ts
+index d86f688de4..b94b52b7c8 100644
+--- a/common/src/constants/skills.ts
++++ b/common/src/constants/skills.ts
+@@ -15,6 +15,21 @@ export const SKILLS_DIR_NAME = 'skills'
+  */
+ export const SKILL_FILE_NAME = 'SKILL.md'
+ 
++/**
++ * How many category folders deep a skill may be nested under a skills root
++ * (`skills/a/b/my-skill/SKILL.md`). Shared by session-start discovery and the
++ * mid-session lookup so the two cannot disagree about what exists.
++ */
++export const MAX_SKILL_NESTING_DEPTH = 6
++
++/**
++ * Directories never searched for skills: hidden folders and dependency trees.
++ * Shared by both skill lookups for the same reason as the depth limit.
++ */
++export function isSkippedSkillDir(name: string): boolean {
++  return name.startsWith('.') || name === 'node_modules'
++}
++
+ /**
+  * Validation regex for skill names.
+  * - 1-64 characters
+diff --git a/packages/agent-runtime/src/tools/handlers/tool/__tests__/skill.test.ts b/packages/agent-runtime/src/tools/handlers/tool/__tests__/skill.test.ts
+index 537592eb6f..6de1559588 100644
+--- a/packages/agent-runtime/src/tools/handlers/tool/__tests__/skill.test.ts
++++ b/packages/agent-runtime/src/tools/handlers/tool/__tests__/skill.test.ts
+@@ -3,6 +3,8 @@ import fs from 'fs'
+ import os from 'os'
+ import path from 'path'
+ 
++import { MAX_SKILL_NESTING_DEPTH } from '@codebuff/common/constants/skills'
++
+ import { handleSkill } from '../skill'
+ 
+ import type { ProjectFileContext } from '@codebuff/common/util/file'
+@@ -14,12 +16,15 @@ function writeSkill(
+   options: {
+     disableModelInvocation?: boolean
+     source?: '.agents' | '.claude'
++    /** Category folders between `skills/` and the skill folder. */
++    category?: string[]
+   } = {},
+ ) {
+   const skillDir = path.join(
+     projectRoot,
+     options.source ?? '.claude',
+     'skills',
++    ...(options.category ?? []),
+     name,
+   )
+   fs.mkdirSync(skillDir, { recursive: true })
+@@ -66,6 +71,42 @@ describe('handleSkill', () => {
+     expect(value.content).toContain("not the project's working directory")
+   })
+ 
++  it('finds a skill under nested category folders', async () => {
++    writeSkill(projectRoot, 'demo', 'nested', { category: ['devops', 'k8s'] })
++
++    const { output } = await callSkill('demo', { projectRoot, skills: {} })
++    const value = (output as any)[0].value
++
++    expect(value.description).toBe('nested')
++    expect(value.content).toContain(
++      JSON.stringify(`${projectRoot.replace(/\\/g, '/')}/.claude/skills/devops/k8s/demo/`),
++    )
++  })
++
++  it('uses the first same-named skill in sorted order, as loadSkills does', async () => {
++    writeSkill(projectRoot, 'demo', 'from b', { category: ['b-second'] })
++    writeSkill(projectRoot, 'demo', 'from a', { category: ['a-first'] })
++
++    const { output } = await callSkill('demo', { projectRoot, skills: {} })
++
++    expect((output as any)[0].value.description).toBe('from a')
++  })
++
++  it('ignores hidden folders, node_modules, skills inside a skill, and too-deep nesting', async () => {
++    writeSkill(projectRoot, 'hidden', 'x', { category: ['.cache'] })
++    writeSkill(projectRoot, 'vendored', 'x', { category: ['node_modules'] })
++    writeSkill(projectRoot, 'outer', 'x')
++    writeSkill(projectRoot, 'inner', 'x', { category: ['outer', 'examples'] })
++    writeSkill(projectRoot, 'too-deep', 'x', {
++      category: Array.from({ length: MAX_SKILL_NESTING_DEPTH + 1 }, (_, i) => `l${i}`),
++    })
++
++    for (const name of ['hidden', 'vendored', 'inner', 'too-deep']) {
++      const { output } = await callSkill(name, { projectRoot, skills: {} })
++      expect((output as any)[0].value.content).toContain(`Skill '${name}' not found`)
++    }
++  })
++
+   it('never evaluates a JavaScript frontmatter block found on disk', async () => {
+     const skillDir = path.join(projectRoot, '.agents', 'skills', 'demo')
+     fs.mkdirSync(skillDir, { recursive: true })
 diff --git a/packages/agent-runtime/src/tools/handlers/tool/skill.ts b/packages/agent-runtime/src/tools/handlers/tool/skill.ts
-index 6e8748eaad..5e03864292 100644
+index 6e8748eaad..c0088d8328 100644
 --- a/packages/agent-runtime/src/tools/handlers/tool/skill.ts
 +++ b/packages/agent-runtime/src/tools/handlers/tool/skill.ts
-@@ -54,19 +54,40 @@ async function loadSkillFromDisk(
-       : []),
+@@ -1,4 +1,9 @@
+-import { SKILLS_DIR_NAME, SKILL_FILE_NAME } from '@codebuff/common/constants/skills'
++import {
++  MAX_SKILL_NESTING_DEPTH,
++  SKILLS_DIR_NAME,
++  SKILL_FILE_NAME,
++  isSkippedSkillDir,
++} from '@codebuff/common/constants/skills'
+ import { parseSkillFileContent } from '@codebuff/common/util/parse-skill'
+ import type { SkillDefinition } from '@codebuff/common/types/skill'
+ import {
+@@ -17,6 +22,53 @@ import type {
+ } from '@codebuff/common/tools/list'
+ import type { ProjectFileContext } from '@codebuff/common/util/file'
+ 
++/**
++ * Finds `<root>/<category folders...>/<target>/SKILL.md`, descending through category folders
++ * the same way `loadSkills` discovers them: sorted order, first match wins, and
++ * a folder that holds a SKILL.md is a skill, never searched further.
++ *
++ * Runs on every skill tool call, so cost matters: it does one readdir per
++ * category folder and one stat per entry, and never enters a skill's own
++ * folder. That is fine for the tens of skills a skills root holds; revisit
++ * with a cache if a root ever holds thousands.
++ */
++function findSkillFile(
++  root: string,
++  target: string,
++  depth: number = 0,
++): string | null {
++  if (depth > MAX_SKILL_NESTING_DEPTH) return null
++  let entries: string[]
++  try {
++    entries = fs.readdirSync(root).sort()
++  } catch {
++    return null
++  }
++  for (const entry of entries) {
++    if (isSkippedSkillDir(entry)) continue
++    const dir = path.join(root, entry)
++    try {
++      if (!fs.statSync(dir).isDirectory()) continue
++    } catch {
++      continue
++    }
++    const skillFile = path.join(dir, SKILL_FILE_NAME)
++    let hasSkillFile = false
++    try {
++      hasSkillFile = fs.statSync(skillFile).isFile()
++    } catch {
++      hasSkillFile = false
++    }
++    if (hasSkillFile) {
++      if (entry === target) return skillFile
++      continue
++    }
++    const found = findSkillFile(dir, target, depth + 1)
++    if (found) return found
++  }
++  return null
++}
++
+ /**
+  * Dynamically load a single skill from disk.
+  * Used when a skill is not found in the pre-loaded cache but may have been created during the session.
+@@ -55,16 +107,10 @@ async function loadSkillFromDisk(
    ]
  
--  for (const skillsDir of skillsDirs) {
+   for (const skillsDir of skillsDirs) {
 -    const skillDir = path.join(skillsDir, skillName)
 -    const skillFilePath = path.join(skillDir, SKILL_FILE_NAME)
--
-+  // Walk each skills root (including nested category folders) looking for a
-+  // directory whose name matches skillName and contains a SKILL.md file.
-+  const findSkillFile = (root: string, target: string, depth: number): string | null => {
-+    if (depth > 6) return null
-+    let entries: string[]
++    const skillFilePath = findSkillFile(skillsDir, skillName)
++    if (!skillFilePath) continue
+ 
      try {
 -      // Check if the skill directory and file exist
 -      const stat = fs.statSync(skillDir)
-+      entries = fs.readdirSync(root)
-+    } catch {
-+      return null
-+    }
-+    for (const entry of entries) {
-+      if (entry.startsWith('.') ) continue
-+      const full = path.join(root, entry)
-+      let stat
-+      try { stat = fs.statSync(full) } catch { continue }
-       if (!stat.isDirectory()) continue
-+      if (entry === target) {
-+        const candidate = path.join(full, SKILL_FILE_NAME)
-+        try {
-+          if (fs.statSync(candidate).isFile()) return candidate
-+        } catch { /* fall through */ }
-+      }
-+      const found = findSkillFile(full, target, depth + 1)
-+      if (found) return found
-+    }
-+    return null
-+  }
- 
+-      if (!stat.isDirectory()) continue
+-
 -      fs.statSync(skillFilePath) // Will throw if file doesn't exist
-+  for (const skillsDir of skillsDirs) {
-+    const skillFilePath = findSkillFile(skillsDir, skillName, 0)
-+    if (!skillFilePath) continue
-+    const skillDir = path.dirname(skillFilePath)
- 
--      // Same parser as session-start discovery, so a skill created mid-session
--      // is held to the same rules (YAML-only frontmatter, name matches dir).
-+    try {
+-
+       // Same parser as session-start discovery, so a skill created mid-session
+       // is held to the same rules (YAML-only frontmatter, name matches dir).
        const skill = parseSkillFileContent(
-         fs.readFileSync(skillFilePath, 'utf8'),
-         {
+diff --git a/sdk/src/__tests__/load-skills.test.ts b/sdk/src/__tests__/load-skills.test.ts
+index a2c620352a..f8da463d68 100644
+--- a/sdk/src/__tests__/load-skills.test.ts
++++ b/sdk/src/__tests__/load-skills.test.ts
+@@ -4,6 +4,7 @@ import os from 'os'
+ import path from 'path'
+ 
+ import {
++  MAX_SKILL_NESTING_DEPTH,
+   SKILL_DESCRIPTION_MAX_LENGTH,
+   SKILL_FILE_NAME,
+   SKILL_NAME_MAX_LENGTH,
+@@ -295,6 +296,89 @@ describe('loadSkills', () => {
+       path.join(customSkillsDir, 'custom-skill', 'SKILL.md'),
+     )
+   })
++
++  describe('nested category folders', () => {
++    let skillsRoot: string
++
++    beforeEach(() => {
++      skillsRoot = path.join(projectDir, '.agents', 'skills')
++    })
++
++    test('discovers skills under category folders, named by the SKILL.md folder', async () => {
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'devops'), skillDirName: 'deploy' })
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'devops', 'k8s'), skillDirName: 'rollout' })
++      writeSkill({ skillsRoot, skillDirName: 'top-level' })
++
++      const skills = await loadSkills({ cwd: projectDir })
++
++      expect(Object.keys(skills).sort()).toEqual(['deploy', 'rollout', 'top-level'])
++      expect(skills['rollout']?.filePath).toBe(
++        path.join(skillsRoot, 'devops', 'k8s', 'rollout', 'SKILL.md'),
++      )
++    })
++
++    test('keeps the first of two same-named skills and warns when verbose', async () => {
++      writeSkill({
++        skillsRoot: path.join(skillsRoot, 'a-first'),
++        skillDirName: 'dup',
++        description: 'from a-first',
++      })
++      writeSkill({
++        skillsRoot: path.join(skillsRoot, 'b-second'),
++        skillDirName: 'dup',
++        description: 'from b-second',
++      })
++      const warn = spyOn(console, 'warn').mockImplementation(() => {})
++
++      const skills = await loadSkills({ cwd: projectDir, verbose: true })
++
++      expect(skills['dup']?.description).toBe('from a-first')
++      expect(warn).toHaveBeenCalledTimes(1)
++      expect(String(warn.mock.calls[0]?.[0])).toContain("duplicate skill name 'dup'")
++    })
++
++    test('does not warn about duplicates unless verbose', async () => {
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'a'), skillDirName: 'dup' })
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'b'), skillDirName: 'dup' })
++      const warn = spyOn(console, 'warn').mockImplementation(() => {})
++
++      await loadSkills({ cwd: projectDir })
++
++      expect(warn).not.toHaveBeenCalled()
++    })
++
++    test('stops descending past the nesting limit', async () => {
++      const within = Array.from({ length: MAX_SKILL_NESTING_DEPTH }, (_, i) => `l${i}`)
++      writeSkill({ skillsRoot: path.join(skillsRoot, ...within), skillDirName: 'deep-ok' })
++      writeSkill({
++        skillsRoot: path.join(skillsRoot, ...within, 'one-more'),
++        skillDirName: 'too-deep',
++      })
++
++      const skills = await loadSkills({ cwd: projectDir })
++
++      expect(Object.keys(skills)).toEqual(['deep-ok'])
++    })
++
++    test('skips hidden and node_modules folders', async () => {
++      writeSkill({ skillsRoot: path.join(skillsRoot, '.cache'), skillDirName: 'hidden' })
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'node_modules'), skillDirName: 'vendored' })
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'tools'), skillDirName: 'visible' })
++
++      const skills = await loadSkills({ cwd: projectDir })
++
++      expect(Object.keys(skills)).toEqual(['visible'])
++    })
++
++    test('does not look for skills inside a skill folder', async () => {
++      writeSkill({ skillsRoot, skillDirName: 'outer' })
++      writeSkill({ skillsRoot: path.join(skillsRoot, 'outer', 'examples'), skillDirName: 'inner' })
++
++      const skills = await loadSkills({ cwd: projectDir })
++
++      expect(Object.keys(skills)).toEqual(['outer'])
++    })
++  })
+ })
+ 
+ describe('parseSkillFileContent', () => {
 diff --git a/sdk/src/skills/load-skills.ts b/sdk/src/skills/load-skills.ts
-index d61f2d3d15..0bb1de3d42 100644
+index d61f2d3d15..06bcaffd74 100644
 --- a/sdk/src/skills/load-skills.ts
 +++ b/sdk/src/skills/load-skills.ts
-@@ -41,16 +41,24 @@ function loadSkillFromFile(
-   })
+@@ -3,8 +3,10 @@ import os from 'os'
+ import path from 'path'
+ 
+ import {
++  MAX_SKILL_NESTING_DEPTH,
+   SKILLS_DIR_NAME,
+   SKILL_FILE_NAME,
++  isSkippedSkillDir,
+   isValidSkillName,
+ } from '@codebuff/common/constants/skills'
+ import {
+@@ -42,15 +44,38 @@ function loadSkillFromFile(
  }
  
--/**
+ /**
 - * Discovers skills from a skills directory.
 - * Looks for <skillsDir>/<skill-name>/SKILL.md files.
-- */
-+const SKIPPED_DIR_NAMES = new Set([
-+  '.git',
-+  'node_modules',
-+  '.hg',
-+  '.svn',
-+])
-+
-+const MAX_SKILL_NESTING_DEPTH = 6
++ * Merges nested discoveries into `target`. Entries are walked in sorted order
++ * and the first skill with a name wins, matching the mid-session lookup in
++ * `skill.ts`; a later duplicate is reported when `verbose` and ignored.
+  */
++function mergeSkills(
++  target: SkillsMap,
++  source: SkillsMap,
++  verbose: boolean,
++): void {
++  for (const [name, skill] of Object.entries(source)) {
++    const existing = target[name]
++    if (existing) {
++      if (verbose) {
++        console.warn(
++          `Skipping duplicate skill name '${name}' at ${skill.filePath}; already loaded from ${existing.filePath}`,
++        )
++      }
++      continue
++    }
++    target[name] = skill
++  }
++}
 +
  function discoverSkillsFromDirectory(
    skillsDir: string,
@@ -85,14 +342,14 @@ index d61f2d3d15..0bb1de3d42 100644
    let entries: string[]
    try {
      entries = fs.readdirSync(skillsDir)
-@@ -58,10 +66,13 @@ function discoverSkillsFromDirectory(
+@@ -58,10 +83,13 @@ function discoverSkillsFromDirectory(
      return skills
    }
  
 +  entries = [...entries].sort()
 +
    for (const entry of entries) {
-+    if (entry.startsWith('.') || SKIPPED_DIR_NAMES.has(entry)) continue
++    if (isSkippedSkillDir(entry)) continue
 +
      const skillDir = path.join(skillsDir, entry)
  
@@ -100,7 +357,7 @@ index d61f2d3d15..0bb1de3d42 100644
      try {
        const stat = fs.statSync(skillDir)
        if (!stat.isDirectory()) continue
-@@ -69,26 +80,32 @@ function discoverSkillsFromDirectory(
+@@ -69,26 +97,32 @@ function discoverSkillsFromDirectory(
        continue
      }
  
@@ -136,17 +393,17 @@ index d61f2d3d15..0bb1de3d42 100644
 +
 +      const skill = loadSkillFromFile(skillDir, skillFilePath, verbose)
 +      if (skill) {
-+        skills[skill.name] = skill
++        mergeSkills(skills, { [skill.name]: skill }, verbose)
 +      }
 +      continue
      }
 +
 +    const nested = discoverSkillsFromDirectory(skillDir, verbose, depth + 1)
-+    Object.assign(skills, nested)
++    mergeSkills(skills, nested, verbose)
    }
  
    return skills
-@@ -177,6 +194,10 @@ export type LoadSkillsOptions = {
+@@ -177,6 +211,10 @@ export type LoadSkillsOptions = {
   * - `.agents/skills/my-skill/SKILL.md`
   * - `.claude/skills/my-skill/SKILL.md`
   *

@@ -1,32 +1,3 @@
-diff --git a/cli/src/index.tsx b/cli/src/index.tsx
-index 67df78ca3a..d315ab6b8e 100644
---- a/cli/src/index.tsx
-+++ b/cli/src/index.tsx
-@@ -325,8 +325,23 @@ async function main(): Promise<void> {
-   // sequence to the tty ('CON' on win32) and toggles stdin raw mode for a
-   // reply that cannot come. That branch resolves the same env/fallback
-   // evidence the query path fell back to, without touching stdin.
-+  // Skip the OSC query for non-interactive early-exit invocations and when
-+  // color is disabled: those print and exit before any terminal reply can be
-+  // read, which would leak the OSC 11 response into the shell's input buffer.
-+  const oscNonInteractive =
-+    Boolean(process.env.NO_COLOR) ||
-+    (Array.isArray(process.argv) &&
-+      process.argv.some(
-+        (arg) =>
-+          arg === '--version' ||
-+          arg === '-v' ||
-+          arg === '--help' ||
-+          arg === '-h',
-+      ))
-   const oscQuerySupported =
--    process.stdin.isTTY === true && process.platform !== 'win32'
-+    !oscNonInteractive &&
-+    process.stdin.isTTY === true &&
-+    process.platform !== 'win32'
-   const oscThemePromise: Promise<'dark' | 'light' | null> = oscQuerySupported
-     ? detectTerminalTheme()
-     : Promise.resolve(detectOscEvidenceTheme())
 diff --git a/cli/src/types/env.ts b/cli/src/types/env.ts
 index 7a8439bde2..3a336b18c3 100644
 --- a/cli/src/types/env.ts
@@ -39,6 +10,68 @@ index 7a8439bde2..3a336b18c3 100644
  
    // VS Code family detection
    VSCODE_THEME_KIND?: string
+diff --git a/cli/src/utils/__tests__/terminal-color-detection.test.ts b/cli/src/utils/__tests__/terminal-color-detection.test.ts
+index 3c2f02d214..776b95556a 100644
+--- a/cli/src/utils/__tests__/terminal-color-detection.test.ts
++++ b/cli/src/utils/__tests__/terminal-color-detection.test.ts
+@@ -308,6 +308,57 @@ describe('terminalSupportsOSC', () => {
+     process.env.TERM_PROGRAM = 'something-vscode-something'
+     expect(terminalSupportsOSC()).toBe(true)
+   })
++
++  describe('when no query can be answered', () => {
++    const run = (argv: string[]) => {
++      process.env.TERM_PROGRAM = 'iTerm.app'
++      delete process.env.NO_COLOR
++      return terminalSupportsOSC(undefined, ['bun', 'freebuff', ...argv])
++    }
++
++    test('returns false when NO_COLOR is set', () => {
++      process.env.TERM_PROGRAM = 'iTerm.app'
++      process.env.NO_COLOR = '1'
++      expect(terminalSupportsOSC(undefined, ['bun', 'freebuff'])).toBe(false)
++    })
++
++    test('ignores an empty NO_COLOR', () => {
++      process.env.TERM_PROGRAM = 'iTerm.app'
++      process.env.NO_COLOR = ''
++      expect(terminalSupportsOSC(undefined, ['bun', 'freebuff'])).toBe(true)
++    })
++
++    test.each(['--version', '-v', '--help', '-h'])(
++      'returns false for %s, which prints and exits',
++      (flag) => {
++        expect(run([flag])).toBe(false)
++      },
++    )
++
++    test('returns false when the flag follows other options', () => {
++      expect(run(['--cwd', '/tmp/project', '--help'])).toBe(false)
++      expect(run(['--continue', 'abc123', '-v'])).toBe(false)
++    })
++
++    test('returns true for a normal interactive start', () => {
++      expect(run([])).toBe(true)
++      expect(run(['--cwd', '/tmp/project', '--continue'])).toBe(true)
++      expect(run(['login'])).toBe(true)
++    })
++
++    test('does not treat a -v or -h that is an option value or follows -- as a flag', () => {
++      expect(run(['--cwd', '-v'])).toBe(true)
++      expect(run(['--agent', '-h'])).toBe(true)
++      expect(run(['--', '-v'])).toBe(true)
++      expect(run(['fix', '--', '-h'])).toBe(true)
++    })
++
++    test('only reads user arguments, not the runtime and script paths', () => {
++      process.env.TERM_PROGRAM = 'iTerm.app'
++      delete process.env.NO_COLOR
++      expect(terminalSupportsOSC(undefined, ['-v', '-h'])).toBe(true)
++    })
++  })
+ })
+ 
+ // ============================================================================
 diff --git a/cli/src/utils/env.ts b/cli/src/utils/env.ts
 index bbc2c5d655..ca25b11856 100644
 --- a/cli/src/utils/env.ts
@@ -52,31 +85,50 @@ index bbc2c5d655..ca25b11856 100644
    // VS Code family detection
    VSCODE_THEME_KIND: process.env.VSCODE_THEME_KIND,
 diff --git a/cli/src/utils/terminal-color-detection.ts b/cli/src/utils/terminal-color-detection.ts
-index 6e2d4c9b97..463ab47645 100644
+index 6e2d4c9b97..b93834445e 100644
 --- a/cli/src/utils/terminal-color-detection.ts
 +++ b/cli/src/utils/terminal-color-detection.ts
-@@ -26,6 +26,27 @@ const GLOBAL_OSC_TIMEOUT_MS = 2000 // Global timeout for entire detection proces
+@@ -20,12 +20,46 @@ import type { CliEnv } from '../types/env'
+ const OSC_QUERY_TIMEOUT_MS = 500 // Timeout for individual OSC query
+ const GLOBAL_OSC_TIMEOUT_MS = 2000 // Global timeout for entire detection process
+ 
++const EARLY_EXIT_FLAGS = new Set(['--version', '-v', '--help', '-h'])
++// Options that take a value (see `parseArgs`); that value is never a flag.
++const VALUE_OPTIONS = new Set(['--cwd', '--agent'])
++
++/**
++ * True when the invocation prints and exits (`--version` / `--help`) before
++ * any terminal reply can be read, so an OSC query would leak its answer into
++ * the shell's input buffer.
++ *
++ * Reads argv the way `parseArgs` does (`program.parse(argv)`: user arguments
++ * start at index 2): it skips the value of an option that takes one and stops
++ * at `--`, so a prompt such as `-- fix -h` or `--cwd -v` is not mistaken for
++ * the flag.
++ */
++export function isEarlyExitInvocation(argv: string[] = process.argv): boolean {
++  for (let i = 2; i < argv.length; i++) {
++    const arg = argv[i]
++    if (arg === '--') return false
++    if (EARLY_EXIT_FLAGS.has(arg)) return true
++    if (VALUE_OPTIONS.has(arg)) {
++      i++
++    } else if (arg === '--continue' && argv[i + 1] && !argv[i + 1].startsWith('-')) {
++      i++ // optional value
++    }
++  }
++  return false
++}
++
+ /**
+  * Check if the current terminal supports OSC color queries
+  */
  export function terminalSupportsOSC(
    env: CliEnv = getCliEnv(),
++  argv: string[] = process.argv,
  ): boolean {
-+  // Color is explicitly disabled: never query the terminal (and never risk an
-+  // OSC reply leaking into the shell on early exit).
-+  if (env.NO_COLOR || process.env.NO_COLOR) {
-+    return false
-+  }
-+
-+  // Non-interactive early-exit invocations (version/help) print and exit
-+  // before any terminal reply can be read, so an OSC query would leak its
-+  // response into the shell's input buffer. Skip the query entirely.
-+  if (
-+    Array.isArray(process.argv) &&
-+    process.argv.some((arg) =>
-+      arg === '--version' ||
-+      arg === '-v' ||
-+      arg === '--help' ||
-+      arg === '-h',
-+    )
-+  ) {
++  // Color is disabled, or this run prints and exits: never query the terminal.
++  if (env.NO_COLOR || isEarlyExitInvocation(argv)) {
 +    return false
 +  }
 +
