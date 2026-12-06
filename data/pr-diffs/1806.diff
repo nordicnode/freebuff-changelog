@@ -1,0 +1,777 @@
+diff --git a/bun.lock b/bun.lock
+index c022aca148..ca029b7721 100644
+--- a/bun.lock
++++ b/bun.lock
+@@ -43,6 +43,7 @@
+       },
+       "dependencies": {
+         "@codebuff/sdk": "workspace:*",
++        "@modelcontextprotocol/sdk": "^1.32.2",
+         "@opentui/core": "0.3.4",
+         "@opentui/react": "0.3.4",
+         "@tanstack/react-query": "^5.90.12",
+diff --git a/cli/package.json b/cli/package.json
+index ca783e794c..ece8f9e2bb 100644
+--- a/cli/package.json
++++ b/cli/package.json
+@@ -33,6 +33,7 @@
+   },
+   "dependencies": {
+     "@codebuff/sdk": "workspace:*",
++    "@modelcontextprotocol/sdk": "^1.32.2",
+     "@opentui/core": "0.3.4",
+     "@opentui/react": "0.3.4",
+     "@tanstack/react-query": "^5.90.12",
+diff --git a/cli/src/entry.ts b/cli/src/entry.ts
+index eab196ff58..60221aedac 100644
+--- a/cli/src/entry.ts
++++ b/cli/src/entry.ts
+@@ -10,6 +10,12 @@ if (isTerminalCommandBrokerInvocation(process.argv)) {
+   await serveTerminalCommandBroker()
+ } else if (isCodebuffShutdown(process.argv)) {
+   process.exitCode = await runCodebuffShutdown()
++} else if (process.argv.slice(2).includes('--mcp')) {
++  // Headless MCP worker server on stdio; never loads the TUI. stdout is the
++  // protocol channel, so anything logged during module init goes to stderr.
++  console.log = (...args: unknown[]) => console.error(...args)
++  console.info = (...args: unknown[]) => console.error(...args)
++  await import('./mcp-server')
+ } else if (
+   process.argv.slice(2).includes('/import') &&
+   (await import('./utils/env')).getCliEnv().FREEBUFF_MODE === 'true' &&
+diff --git a/cli/src/mcp-server.ts b/cli/src/mcp-server.ts
+new file mode 100644
+index 0000000000..8e8b6aa19b
+--- /dev/null
++++ b/cli/src/mcp-server.ts
+@@ -0,0 +1,173 @@
++#!/usr/bin/env bun
++/**
++ * Headless MCP worker server.
++ *
++ * Exposes one tool to an orchestrating agent: run an atomic coding task inside
++ * a fixed set of files. Started by `freebuff --mcp` over stdio; stdout carries
++ * only the MCP protocol, so every log line goes to stderr.
++ */
++import { Server } from '@modelcontextprotocol/sdk/server/index.js'
++import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
++import {
++  CallToolRequestSchema,
++  ListToolsRequestSchema,
++} from '@modelcontextprotocol/sdk/types.js'
++
++import { runWorkerTask } from './mcp/worker-agent'
++
++import type { WorkerResult } from './mcp/worker-agent'
++
++const TOOL_NAME = 'run_worker_task'
++
++const TOOL_DEFINITION = {
++  name: TOOL_NAME,
++  description: [
++    'Run one atomic coding task in a worker subagent, restricted to the given files.',
++    'The worker cannot ask questions, spawn agents, or run terminal commands,',
++    'and writes outside target_files are refused and reported.',
++    'Returns the worker report plus tool calls, policy violations and any',
++    'out-of-scope changes found in git status.',
++  ].join(' '),
++  inputSchema: {
++    type: 'object' as const,
++    properties: {
++      task: {
++        type: 'string',
++        description:
++          'The exact task or code change, specific enough to finish in a few steps.',
++      },
++      target_files: {
++        type: 'array',
++        items: { type: 'string' },
++        description:
++          'Files the worker may write, relative to the project root. A trailing "/" allows a whole directory.',
++        minItems: 1,
++      },
++      allowed_tools: {
++        type: 'array',
++        items: { type: 'string' },
++        description:
++          'Optional tool subset. Defaults to read_files, code_search, glob, list_directory, write_file, str_replace, apply_patch, think_deeply, end_turn.',
++      },
++      max_steps: {
++        type: 'integer',
++        minimum: 1,
++        maximum: 24,
++        description: 'Agent step cap. Default 6. This is a safety cap, not a budget.',
++      },
++      cwd: {
++        type: 'string',
++        description:
++          'Project root for the task. Defaults to the directory the server was started in.',
++      },
++    },
++    required: ['task', 'target_files'],
++  },
++}
++
++function fail(text: string) {
++  return { content: [{ type: 'text' as const, text }], isError: true }
++}
++
++function formatResult(result: WorkerResult): string {
++  const lines = [
++    `${result.status.toUpperCase()}: ${result.message || '(no message)'}`,
++    '',
++    `tools: ${result.tools.join(', ')}`,
++    `tool calls: ${result.tool_calls.length ? result.tool_calls.join(' -> ') : 'none'}`,
++    `duration: ${result.duration_ms}ms`,
++  ]
++
++  if (result.ignored_tools.length > 0) {
++    lines.push(`ignored tools: ${result.ignored_tools.join(', ')}`)
++  }
++  if (result.policy_violations.length > 0) {
++    lines.push('', 'policy violations (refused writes):')
++    lines.push(...result.policy_violations.map((v) => `- ${v}`))
++  }
++  if (result.out_of_scope_changes.length > 0) {
++    lines.push('', 'WARNING: changed files outside target_files:')
++    lines.push(...result.out_of_scope_changes.map((f) => `- ${f}`))
++  }
++
++  return lines.join('\n')
++}
++
++function readStringArray(value: unknown): string[] | null {
++  if (!Array.isArray(value)) return null
++  const out = value.map((item) => (typeof item === 'string' ? item : ''))
++  return out.some((item) => !item.trim()) ? null : out
++}
++
++async function main() {
++  // stdout is the protocol channel: keep stray console output off it.
++  console.log = (...args: unknown[]) => console.error(...args)
++  console.info = (...args: unknown[]) => console.error(...args)
++  console.debug = (...args: unknown[]) => console.error(...args)
++
++  const server = new Server(
++    { name: 'freebuff-worker', version: '1.0.0' },
++    { capabilities: { tools: {} } },
++  )
++
++  server.setRequestHandler(ListToolsRequestSchema, async () => ({
++    tools: [TOOL_DEFINITION],
++  }))
++
++  server.setRequestHandler(CallToolRequestSchema, async (request) => {
++    if (request.params.name !== TOOL_NAME) {
++      return fail(`Unknown tool: ${request.params.name}`)
++    }
++
++    const args = (request.params.arguments ?? {}) as Record<string, unknown>
++    const task = typeof args.task === 'string' ? args.task.trim() : ''
++    if (!task) return fail('task must be a non-empty string')
++
++    const targetFiles = readStringArray(args.target_files)
++    if (!targetFiles || targetFiles.length === 0) {
++      return fail('target_files must be a non-empty array of paths')
++    }
++
++    const allowedTools =
++      args.allowed_tools === undefined ? undefined : readStringArray(args.allowed_tools)
++    if (args.allowed_tools !== undefined && !allowedTools) {
++      return fail('allowed_tools must be an array of tool names')
++    }
++
++    const maxSteps =
++      typeof args.max_steps === 'number' && Number.isFinite(args.max_steps)
++        ? Math.trunc(args.max_steps)
++        : undefined
++    const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : process.cwd()
++
++    try {
++      const result = await runWorkerTask({
++        task,
++        targetFiles,
++        allowedTools: allowedTools ?? undefined,
++        maxSteps,
++        cwd,
++      })
++      return {
++        content: [{ type: 'text' as const, text: formatResult(result) }],
++        isError: result.status === 'failed',
++      }
++    } catch (error) {
++      const message = error instanceof Error ? error.message : String(error)
++      console.error('[worker] task failed:', message)
++      return fail(message)
++    }
++  })
++
++  const transport = new StdioServerTransport()
++  await server.connect(transport)
++  console.error('[worker] MCP worker server ready on stdio')
++
++  const shutdown = () => {
++    void server.close().finally(() => process.exit(0))
++  }
++  process.on('SIGINT', shutdown)
++  process.on('SIGTERM', shutdown)
++}
++
++await main()
+diff --git a/cli/src/mcp/__tests__/worker-policy.test.ts b/cli/src/mcp/__tests__/worker-policy.test.ts
+new file mode 100644
+index 0000000000..dcc46f558b
+--- /dev/null
++++ b/cli/src/mcp/__tests__/worker-policy.test.ts
+@@ -0,0 +1,85 @@
++import { describe, expect, test } from 'bun:test'
++
++import { createGuardedFileSystem } from '../worker-fs'
++import {
++  createPathPolicy,
++  isDirectoryAllowed,
++  isPathAllowed,
++} from '../worker-policy'
++
++import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
++
++const cwd = process.platform === 'win32' ? 'C:\\repo' : '/repo'
++
++describe('worker path policy', () => {
++  test('allows an exact target file and refuses siblings', () => {
++    const policy = createPathPolicy({ cwd, targetFiles: ['src/a.ts'] })
++    expect(isPathAllowed(policy, 'src/a.ts')).toBe(true)
++    expect(isPathAllowed(policy, `${cwd}/src/a.ts`)).toBe(true)
++    expect(isPathAllowed(policy, 'src/b.ts')).toBe(false)
++    expect(isPathAllowed(policy, '../outside.ts')).toBe(false)
++  })
++
++  test('a trailing slash allows the whole directory, not a lookalike', () => {
++    const policy = createPathPolicy({ cwd, targetFiles: ['src/mcp/'] })
++    expect(isPathAllowed(policy, 'src/mcp/server.ts')).toBe(true)
++    expect(isPathAllowed(policy, 'src/mcp/deep/thing.ts')).toBe(true)
++    expect(isPathAllowed(policy, 'src/mcp-extra/thing.ts')).toBe(false)
++  })
++
++  test('mkdir is allowed for an ancestor of a target file', () => {
++    const policy = createPathPolicy({ cwd, targetFiles: ['src/new/dir/a.ts'] })
++    expect(isDirectoryAllowed(policy, 'src/new/dir')).toBe(true)
++    expect(isDirectoryAllowed(policy, 'src/new')).toBe(true)
++    expect(isDirectoryAllowed(policy, 'other')).toBe(false)
++  })
++})
++
++describe('guarded file system', () => {
++  function fakeFs(writes: string[], deletes: string[]): CodebuffFileSystem {
++    return {
++      readFile: (async () => '') as unknown as CodebuffFileSystem['readFile'],
++      readdir: (async () => []) as unknown as CodebuffFileSystem['readdir'],
++      stat: (async () => ({})) as unknown as CodebuffFileSystem['stat'],
++      writeFile: (async (target: unknown) => {
++        writes.push(String(target))
++      }) as unknown as CodebuffFileSystem['writeFile'],
++      unlink: (async (target: unknown) => {
++        deletes.push(String(target))
++      }) as unknown as CodebuffFileSystem['unlink'],
++      mkdir: (async () => undefined) as unknown as CodebuffFileSystem['mkdir'],
++    }
++  }
++
++  test('permits an allowed write and blocks one outside the list', async () => {
++    const policy = createPathPolicy({ cwd, targetFiles: ['src/a.ts'] })
++    const writes: string[] = []
++    const deletes: string[] = []
++    const guarded = createGuardedFileSystem({ fs: fakeFs(writes, deletes), policy })
++
++    await guarded.fs.writeFile(`${cwd}/src/a.ts`, 'ok')
++    expect(writes).toEqual([`${cwd}/src/a.ts`])
++
++    let blocked = false
++    try {
++      await guarded.fs.writeFile(`${cwd}/src/b.ts`, 'nope')
++    } catch {
++      blocked = true
++    }
++    expect(blocked).toBe(true)
++    expect(writes).toHaveLength(1)
++    expect(guarded.violations).toHaveLength(1)
++    expect(guarded.violations[0]).toContain('src/b.ts')
++  })
++
++  test('blocks deleting a file outside the list', async () => {
++    const policy = createPathPolicy({ cwd, targetFiles: ['src/a.ts'] })
++    const writes: string[] = []
++    const deletes: string[] = []
++    const guarded = createGuardedFileSystem({ fs: fakeFs(writes, deletes), policy })
++
++    await expect(guarded.fs.unlink(`${cwd}/src/other.ts`)).rejects.toThrow()
++    expect(deletes).toEqual([])
++    expect(guarded.violations[0]).toContain('delete refused')
++  })
++})
+diff --git a/cli/src/mcp/worker-agent.ts b/cli/src/mcp/worker-agent.ts
+new file mode 100644
+index 0000000000..e7b935f768
+--- /dev/null
++++ b/cli/src/mcp/worker-agent.ts
+@@ -0,0 +1,307 @@
++import { execFile } from 'child_process'
++import { promisify } from 'util'
++
++import { FREEBUFF_CLIENT_VERSION_HEADER } from '@codebuff/common/constants/freebuff-desktop-sessions'
++import { CodebuffClient } from '@codebuff/sdk'
++
++import { setProjectRoot } from '../project-files'
++import { getSelectedFreebuffModel } from '../state/freebuff-model-store'
++import { getAuthTokenDetails } from '../utils/auth'
++import { getCliEnv } from '../utils/env'
++import { freebuffCatalogCompletionHeaders } from '../utils/freebuff-device-key'
++
++import { createGuardedFileSystem } from './worker-fs'
++import { createPathPolicy, isPathAllowed } from './worker-policy'
++
++import type { PathPolicy } from './worker-policy'
++import type { AgentDefinition, ToolName } from '@codebuff/sdk'
++import type { AgentOutput } from '@codebuff/common/types/session-state'
++
++const execFileAsync = promisify(execFile)
++
++const WORKER_AGENT_ID = 'mcp-worker'
++
++/** Tools a worker may use. Writes are path-gated separately. */
++const WORKER_SAFE_TOOLS: ToolName[] = [
++  'read_files',
++  'code_search',
++  'glob',
++  'list_directory',
++  'write_file',
++  'str_replace',
++  'apply_patch',
++  'think_deeply',
++  'end_turn',
++]
++
++/**
++ * Refused even when requested: they spawn more agents, ask a question nobody
++ * can answer over stdio, or run an unbounded shell that would bypass the
++ * target_files gate.
++ */
++const WORKER_BLOCKED_TOOLS = new Set<string>([
++  'spawn_agents',
++  'spawn_agent_inline',
++  'ask_user',
++  'run_terminal_command',
++  'browser_logs',
++  'generate_image',
++  'render_ui',
++  'gravity_index',
++  'web_search',
++  'read_url',
++  'read_docs',
++  'propose_write_file',
++  'propose_str_replace',
++  'write_todos',
++  'create_plan',
++  'cloud_plan_ready',
++  'task_completed',
++  'set_output',
++  'suggest_followups',
++  'add_message',
++  'add_subgoal',
++  'update_subgoal',
++])
++
++export type WorkerRequest = {
++  task: string
++  targetFiles: string[]
++  allowedTools?: string[]
++  maxSteps?: number
++  cwd: string
++}
++
++export type WorkerResult = {
++  status: 'completed' | 'failed'
++  message: string
++  target_files: string[]
++  tools: ToolName[]
++  tool_calls: string[]
++  ignored_tools: string[]
++  policy_violations: string[]
++  out_of_scope_changes: string[]
++  duration_ms: number
++}
++
++const stderrLogger = {
++  debug: (...args: unknown[]) => console.error('[worker]', ...args),
++  info: (...args: unknown[]) => console.error('[worker]', ...args),
++  warn: (...args: unknown[]) => console.error('[worker]', ...args),
++  error: (...args: unknown[]) => console.error('[worker]', ...args),
++}
++
++let cachedClient: { cwd: string; client: CodebuffClient } | null = null
++
++function resolveTools(requested: string[] | undefined): {
++  tools: ToolName[]
++  ignored: string[]
++} {
++  if (!requested || requested.length === 0) {
++    return { tools: [...WORKER_SAFE_TOOLS], ignored: [] }
++  }
++
++  const tools: ToolName[] = []
++  const ignored: string[] = []
++  for (const raw of requested) {
++    const name = raw.trim()
++    if (!name) continue
++    if (WORKER_BLOCKED_TOOLS.has(name)) {
++      ignored.push(`${name} (blocked in worker mode)`)
++      continue
++    }
++    if (!WORKER_SAFE_TOOLS.includes(name as ToolName)) {
++      ignored.push(`${name} (unknown tool)`)
++      continue
++    }
++    if (!tools.includes(name as ToolName)) tools.push(name as ToolName)
++  }
++  return { tools, ignored }
++}
++
++function buildAgentDefinition(tools: ToolName[]): AgentDefinition {
++  return {
++    id: WORKER_AGENT_ID,
++    displayName: 'MCP worker',
++    model: getSelectedFreebuffModel() as AgentDefinition['model'],
++    toolNames: tools,
++    outputMode: 'last_message',
++    includeMessageHistory: false,
++    spawnableAgents: [],
++    systemPrompt: [
++      'You are a worker subagent driven by an orchestrating agent over MCP.',
++      'You receive one atomic task and the exact files you may change.',
++      'Work only inside the listed target files; other edits are refused and reported.',
++      'You cannot ask questions and you cannot spawn other agents.',
++      'Finish with a short report: what you changed per file, and anything you could not do.',
++    ].join('\n'),
++    instructionsPrompt: [
++      'Do the task. Read only what you need, then edit the target files.',
++      'Do not run terminal commands, do not create files outside the target list,',
++      'do not reformat unrelated code, and do not add features nobody asked for.',
++      'If the task cannot be done inside the target files, stop and say why.',
++    ].join('\n'),
++  }
++}
++
++function getClient(cwd: string): CodebuffClient {
++  if (cachedClient?.cwd === cwd) return cachedClient.client
++
++  const { token: apiKey } = getAuthTokenDetails()
++  if (!apiKey) {
++    throw new Error(
++      'No Freebuff credentials found. Run `freebuff login` or set CODEBUFF_API_KEY before starting the MCP worker.',
++    )
++  }
++
++  const env = getCliEnv()
++  const version = env.CODEBUFF_CLI_VERSION
++
++  const client = new CodebuffClient({
++    apiKey,
++    cwd,
++    includeHomeSkills: false,
++    disableAgentRegistry: true,
++    logger: stderrLogger,
++    requestHeaders: async (request) => ({
++      ...(version ? { [FREEBUFF_CLIENT_VERSION_HEADER]: version } : {}),
++      ...(await freebuffCatalogCompletionHeaders(apiKey, request)),
++    }),
++  })
++
++  cachedClient = { cwd, client }
++  return client
++}
++
++function extractAssistantText(output: AgentOutput): string {
++  if (output.type === 'error') return output.message
++
++  const messages: unknown[] = Array.isArray(output.value) ? output.value : []
++  const parts: string[] = []
++
++  for (const message of messages) {
++    const content = (message as { content?: unknown })?.content
++    if (!Array.isArray(content)) continue
++    for (const part of content) {
++      const text = (part as { type?: string; text?: unknown })?.text
++      if ((part as { type?: string })?.type === 'text' && typeof text === 'string') {
++        parts.push(text)
++      }
++    }
++  }
++
++  return parts.join('').trim()
++}
++
++async function listChangedFiles(cwd: string): Promise<string[]> {
++  try {
++    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z'], {
++      cwd,
++      maxBuffer: 10 * 1024 * 1024,
++    })
++    const files: string[] = []
++    for (const entry of stdout.split('\0')) {
++      if (entry.length < 4) continue
++      const status = entry.slice(0, 2)
++      if (status === '!!') continue
++      files.push(entry.slice(3))
++    }
++    return files
++  } catch {
++    // Not a git checkout, or git is unavailable: nothing to reconcile.
++    return []
++  }
++}
++
++/** Local state this host writes itself, never a worker edit. */
++const HOST_STATE_PREFIXES = ['.freebuff/', '.git/']
++
++function outOfScopeChanges(policy: PathPolicy, changed: string[]): string[] {
++  return changed.filter(
++    (file) =>
++      !HOST_STATE_PREFIXES.some((prefix) => file.startsWith(prefix)) &&
++      !isPathAllowed(policy, file),
++  )
++}
++
++export async function runWorkerTask(
++  request: WorkerRequest,
++  options: { signal?: AbortSignal } = {},
++): Promise<WorkerResult> {
++  const startedAt = Date.now()
++  const cwd = request.cwd
++  const policy = createPathPolicy({ cwd, targetFiles: request.targetFiles })
++  const { tools, ignored } = resolveTools(request.allowedTools)
++  const maxSteps = Math.min(Math.max(request.maxSteps ?? 6, 1), 24)
++
++  setProjectRoot(cwd)
++
++  const toolCalls: string[] = []
++  const guarded = createGuardedFileSystem({
++    fs: await import('fs').then((m) => m.promises),
++    policy,
++  })
++
++  let status: 'completed' | 'failed' = 'failed'
++  let message = ''
++
++  try {
++    const client = getClient(cwd)
++    const state = await client.run({
++      agent: buildAgentDefinition(tools),
++      prompt: [
++        request.task,
++        '',
++        'Target files (you may only change these):',
++        ...request.targetFiles.map((file) => `- ${file}`),
++        '',
++        `Hard limit: ${maxSteps} agent steps. Work atomically and report back.`,
++      ].join('\n'),
++      cwd,
++      maxAgentSteps: maxSteps,
++      fsSource: guarded.fs,
++      rootOnlySpawning: true,
++      signal: options.signal,
++      overrideTools: {
++        ask_user: async () => [
++          {
++            type: 'json',
++            value: {
++              skipped: true,
++              reason: 'This worker runs over MCP and cannot ask the user; proceed without asking.',
++              answers: [],
++            },
++          },
++        ],
++      },
++      handleEvent: (event) => {
++        if (event.type === 'tool_call' && typeof event.toolName === 'string') {
++          toolCalls.push(event.toolName)
++        }
++      },
++    })
++
++    message = extractAssistantText(state.output)
++    status = state.output.type === 'error' ? 'failed' : 'completed'
++    if (state.output.type === 'error' && !message) {
++      message = 'The run failed without a message.'
++    }
++  } catch (error) {
++    status = 'failed'
++    message = error instanceof Error ? error.message : String(error)
++  }
++
++  const changed = await listChangedFiles(cwd)
++
++  return {
++    status,
++    message,
++    target_files: request.targetFiles,
++    tools,
++    tool_calls: toolCalls,
++    ignored_tools: ignored,
++    policy_violations: guarded.violations,
++    out_of_scope_changes: outOfScopeChanges(policy, changed),
++    duration_ms: Date.now() - startedAt,
++  }
++}
+diff --git a/cli/src/mcp/worker-fs.ts b/cli/src/mcp/worker-fs.ts
+new file mode 100644
+index 0000000000..75797a692f
+--- /dev/null
++++ b/cli/src/mcp/worker-fs.ts
+@@ -0,0 +1,61 @@
++import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
++
++import { isDirectoryAllowed, isPathAllowed, toRelativeDisplayPath } from './worker-policy'
++
++import type { PathPolicy } from './worker-policy'
++
++export type GuardedFileSystem = {
++  fs: CodebuffFileSystem
++  /** Recorded, human-readable policy denials. A denial also throws, so the
++   *  write never happens. */
++  violations: string[]
++}
++
++/**
++ * Wraps the filesystem the SDK's file-editing tools write through
++ * (`write_file`, `str_replace`, `apply_patch`) so mutations outside the
++ * worker's `target_files` are refused. Reads are unrestricted.
++ */
++export function createGuardedFileSystem(params: {
++  fs: CodebuffFileSystem
++  policy: PathPolicy
++}): GuardedFileSystem {
++  const { fs, policy } = params
++  const violations: string[] = []
++
++  const deny = (operation: string, target: string): never => {
++    const message = `${operation} refused: ${toRelativeDisplayPath(policy, target)} is not in target_files`
++    violations.push(message)
++    throw new Error(message)
++  }
++
++  const guarded: CodebuffFileSystem = {
++    readFile: fs.readFile.bind(fs) as CodebuffFileSystem['readFile'],
++    readdir: fs.readdir.bind(fs) as CodebuffFileSystem['readdir'],
++    stat: fs.stat.bind(fs) as CodebuffFileSystem['stat'],
++    writeFile: (async (...args: unknown[]) => {
++      const target = String(args[0])
++      if (!isPathAllowed(policy, target)) deny('write', target)
++      return (fs.writeFile as unknown as (...a: unknown[]) => Promise<void>)(
++        ...args,
++      )
++    }) as CodebuffFileSystem['writeFile'],
++    unlink: (async (target: unknown) => {
++      if (!isPathAllowed(policy, String(target))) {
++        deny('delete', String(target))
++      }
++      return (fs.unlink as unknown as (p: unknown) => Promise<void>)(target)
++    }) as CodebuffFileSystem['unlink'],
++    mkdir: (async (target: unknown, options?: unknown) => {
++      if (!isDirectoryAllowed(policy, String(target))) {
++        deny('mkdir', String(target))
++      }
++      return (fs.mkdir as unknown as (
++        p: unknown,
++        o?: unknown,
++      ) => Promise<unknown>)(target, options)
++    }) as CodebuffFileSystem['mkdir'],
++  }
++
++  return { fs: guarded, violations }
++}
+diff --git a/cli/src/mcp/worker-policy.ts b/cli/src/mcp/worker-policy.ts
+new file mode 100644
+index 0000000000..d8c6df3a9b
+--- /dev/null
++++ b/cli/src/mcp/worker-policy.ts
+@@ -0,0 +1,80 @@
++import path from 'path'
++
++/**
++ * Which files a worker task may write.
++ *
++ * `targetFiles` entries are paths relative to `cwd` (absolute paths are also
++ * accepted). An entry ending in `/` is a directory: every file below it is
++ * writable. Everything else is one exact file.
++ */
++export type PathPolicy = {
++  cwd: string
++  files: Set<string>
++  dirs: Set<string>
++}
++
++function normalize(absolutePath: string): string {
++  const resolved = path.resolve(absolutePath)
++  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
++}
++
++export function createPathPolicy(params: {
++  cwd: string
++  targetFiles: string[]
++}): PathPolicy {
++  const cwd = normalize(params.cwd)
++  const files = new Set<string>()
++  const dirs = new Set<string>()
++
++  for (const entry of params.targetFiles) {
++    const trimmed = entry.trim()
++    if (!trimmed) continue
++    const isDirEntry = /[\\/]$/.test(trimmed)
++    const absolute = normalize(path.resolve(cwd, trimmed))
++    if (isDirEntry) {
++      dirs.add(absolute)
++    } else {
++      files.add(absolute)
++    }
++  }
++
++  return { cwd, files, dirs }
++}
++
++export function isPathAllowed(policy: PathPolicy, candidate: string): boolean {
++  const absolute = normalize(path.resolve(policy.cwd, candidate))
++  if (policy.files.has(absolute)) return true
++  for (const dir of policy.dirs) {
++    if (absolute === dir || absolute.startsWith(dir + path.sep)) return true
++  }
++  return false
++}
++
++/**
++ * A directory may be created when it is an allowed directory itself, sits
++ * inside one, or is an ancestor of an allowed file (writers create parents).
++ */
++export function isDirectoryAllowed(
++  policy: PathPolicy,
++  candidate: string,
++): boolean {
++  const absolute = normalize(path.resolve(policy.cwd, candidate))
++
++  for (const dir of policy.dirs) {
++    if (absolute === dir || absolute.startsWith(dir + path.sep)) return true
++    if (dir.startsWith(absolute + path.sep)) return true
++  }
++
++  for (const file of policy.files) {
++    if (file === absolute) return true
++    if (file.startsWith(absolute + path.sep)) return true
++  }
++
++  return false
++}
++
++/** Relative, forward-slashed display form of an absolute path. */
++export function toRelativeDisplayPath(policy: PathPolicy, candidate: string) {
++  const relative = path.relative(policy.cwd, path.resolve(policy.cwd, candidate))
++  return relative.split(path.sep).join('/')
++}
