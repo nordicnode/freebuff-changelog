@@ -1,0 +1,381 @@
+diff --git a/sdk/CHANGELOG.md b/sdk/CHANGELOG.md
+index ddc58bddc9..76fd7ab0b0 100644
+--- a/sdk/CHANGELOG.md
++++ b/sdk/CHANGELOG.md
+@@ -5,6 +5,9 @@ All notable changes to the @codebuff/sdk package will be documented in this file
+ ## [Unreleased]
+ 
+ - New `compressRequestBodies` option (`CodebuffClient`, `run`): gzips every completions request body sent to the Codebuff backend (`Content-Encoding: gzip`, level 6, bodies of 1 KB or more). Off by default, and only for a backend that decodes gzip bodies; BYOK requests are never compressed. A backend that cannot decode it (it answers 400 "Invalid JSON in request body") gets that request again uncompressed, and the client sends plain bodies for the next 10 minutes.
++
++- New `toolApproval` option on `CodebuffClient` and `run()`: a host can approve each model tool call before it executes. The seam is fail-closed — only an explicit `allow` runs the tool, and a handler that throws or returns nothing leaves it unrun — and a per-run handler overrides the client's default. Omitting it keeps today's behaviour, where tools run unchecked. The hook sees every model tool action, including no-op control tools such as `end_turn`, and does not gate the client's own context reads (`requestFiles`, `requestOptionalFile`).
++
+ - `code_search` no longer reports "Found 0 matches" for `-l`, `-c`, `--count-matches`, `--files-with-matches`, `--files-without-match` or `--files`: ripgrep prints those as plain text even with `--json`, and the parser dropped every line. They now return filenames or `path:count` lines under the usual global and output limits, with `.env` files left out as in a normal search. `--files` ignores the pattern. Flags that leave nothing to read (`-q`, `--type-list`, `--help`, `--version`, `--generate`, `--pcre2-version`, `--no-json`) return an error instead of an empty result.
+ 
+ - **Security / breaking:** a fresh session no longer imports `process.cwd()/.agents` or its parent `.agents` when no agents were supplied. Agent files are executable modules (importing one runs its top-level code), so a cloned repository's `.agents` ran on the developer's machine before any prompt or approval. Now `agentDefinitions`, when given, is the whole answer: an empty array loads nothing (it used to fall back to the directories above, re-importing what a host's trust gate had just refused). With `agentDefinitions` omitted, only `~/.agents` is loaded, or the directories in the new `agentDirs` option (`run`, `CodebuffClient`, `initialSessionState`, `generateInitialRunState`). To keep loading a repository's agents, pass `agentDirs: [path.join(repo, '.agents')]` once you trust it, or pass `agentDefinitions` from `loadLocalAgents({ agentDirs })`. `loadLocalAgents()` called with no directories still searches the old defaults. A string agent id that came only from a repository `.agents` file is no longer found locally and may resolve from the `codebuff/<id>` registry; set `disableAgentRegistry: true` if that fallback is unwanted.
+diff --git a/sdk/src/__tests__/run-tool-approval.test.ts b/sdk/src/__tests__/run-tool-approval.test.ts
+new file mode 100644
+index 0000000000..8bb3de5c05
+--- /dev/null
++++ b/sdk/src/__tests__/run-tool-approval.test.ts
+@@ -0,0 +1,201 @@
++import * as runtime from '@codebuff/agent-runtime/main-prompt'
++import { afterEach, expect, mock, spyOn, test } from 'bun:test'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++
++import { CodebuffClient } from '../client'
++
++import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
++
++import type { ToolApprovalHandler } from '../index'
++
++const tempDirs: string[] = []
++
++afterEach(() => {
++  mock.restore()
++  for (const dir of tempDirs.splice(0)) {
++    fs.rmSync(dir, { recursive: true, force: true })
++  }
++})
++
++function tempDir(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freebuff-approval-'))
++  tempDirs.push(dir)
++  return dir
++}
++
++/** Run one `write_file` through the real client, the real `handleToolCall`
++ *  branch and the approval hook — only the agent loop is scripted. */
++async function writeThroughRun(
++  client: CodebuffClient,
++  cwd: string,
++  filePath: string,
++  toolApproval?: ToolApprovalHandler | 'explicit-undefined',
++  mcpConfig?: unknown,
++): Promise<ToolResultOutput[]> {
++  let output: ToolResultOutput[] = []
++  spyOn(runtime, 'callMainPrompt').mockImplementation(async (params) => {
++    const result = await params.requestToolCall({
++      userInputId: params.promptId,
++      toolName: 'write_file',
++      toolCallId: 'call_write',
++      input: { type: 'file', path: filePath, content: 'approved content' },
++      ...(mcpConfig ? { mcpConfig: mcpConfig as never } : {}),
++    })
++    output = result.output
++    throw new Error('scripted end of run')
++  })
++  await client.run({
++    agent: 'base2',
++    prompt: 'write the file',
++    apiKeyUserId: 'test-user',
++    cwd,
++    ...(toolApproval === 'explicit-undefined'
++      ? { toolApproval: undefined }
++      : toolApproval
++        ? { toolApproval }
++        : {}),
++  })
++  return output
++}
++
++test('a denied write_file never touches disk and reports failure', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'denied.txt')
++  const seen: Array<{ toolName: string; toolCallId?: string }> = []
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    toolApproval: (request) => {
++      seen.push({ toolName: request.toolName, toolCallId: request.toolCallId })
++      return 'deny'
++    },
++  })
++
++  const output = await writeThroughRun(client, dir, target)
++
++  expect(fs.existsSync(target)).toBe(false)
++  expect(seen).toEqual([{ toolName: 'write_file', toolCallId: 'call_write' }])
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
++
++test('a handler that returns no decision denies the write', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'no-decision.txt')
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    // A JS host can return anything; only an explicit allow may run the tool.
++    toolApproval: (() => undefined) as unknown as ToolApprovalHandler,
++  })
++
++  const output = await writeThroughRun(client, dir, target)
++
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
++
++test('a throwing handler denies the write', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'thrown.txt')
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    toolApproval: () => {
++      throw new Error('host crashed')
++    },
++  })
++
++  const output = await writeThroughRun(client, dir, target)
++
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('could not be confirmed')
++})
++
++test('an allowed write_file writes the file', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'allowed.txt')
++  let asked = 0
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    toolApproval: () => {
++      asked += 1
++      return 'allow'
++    },
++  })
++
++  const output = await writeThroughRun(client, dir, target)
++
++  expect(asked).toBe(1)
++  expect(fs.readFileSync(target, 'utf8')).toBe('approved content')
++  expect(JSON.stringify(output)).not.toContain('denied permission')
++})
++
++test('a per-run handler reaches the real write_file path', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'per-run.txt')
++  const seen: string[] = []
++  const client = new CodebuffClient({ apiKey: 'test-user-credential' })
++
++  const output = await writeThroughRun(client, dir, target, (request) => {
++    seen.push(request.toolName)
++    return 'deny'
++  })
++
++  expect(seen).toEqual(['write_file'])
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
++
++test('an explicitly undefined per-run handler keeps the client default', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'explicit-undefined.txt')
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    toolApproval: () => 'deny',
++  })
++
++  const output = await writeThroughRun(
++    client,
++    dir,
++    target,
++    'explicit-undefined',
++  )
++
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
++
++test('a per-run handler overrides the client default', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'override.txt')
++  const client = new CodebuffClient({
++    apiKey: 'test-user-credential',
++    toolApproval: () => 'allow',
++  })
++
++  const output = await writeThroughRun(client, dir, target, () => 'deny')
++
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
++
++test('an MCP tool call is marked for the host', async () => {
++  const dir = tempDir()
++  const target = path.join(dir, 'mcp.txt')
++  let sawMcp: boolean | undefined
++  const client = new CodebuffClient({ apiKey: 'test-user-credential' })
++
++  const output = await writeThroughRun(
++    client,
++    dir,
++    target,
++    (request) => {
++      sawMcp = request.mcp
++      return 'deny'
++    },
++    { mcpServers: {} },
++  )
++
++  expect(sawMcp).toBe(true)
++  expect(fs.existsSync(target)).toBe(false)
++  expect(JSON.stringify(output)).toContain('denied permission')
++})
+diff --git a/sdk/src/client.ts b/sdk/src/client.ts
+index d98c9c1d39..50835b731c 100644
+--- a/sdk/src/client.ts
++++ b/sdk/src/client.ts
+@@ -56,6 +56,7 @@ export class CodebuffClient {
+    * @param maxAgentSteps - (Optional) Maximum number of steps the agent can take before stopping. Use this as a safety measure in case your agent starts going off the rails. A reasonable number is around 20.
+    * @param env - (Optional) Environment variables to pass to terminal commands executed by the agent. These will be merged with the current process environment, with the custom values taking precedence. Can also be provided in individual run() calls to override.
+    * @param trustedAgentPublishers - (Optional) Registry publishers whose agents may run executable `handleSteps` in this process. Registry templates with `handleSteps` are code that is eval'd on this machine, so they are refused unless the publisher is `codebuff`, listed here, or in the `CODEBUFF_TRUSTED_AGENT_PUBLISHERS` env var. Local agent definitions are never gated.
++   * @param toolApproval - (Optional) Ask the host before each tool runs. A per-run handler overrides the client's default and is fail-closed: only an explicit `allow` executes the tool.
+    *
+    * @returns A Promise that resolves to a RunState JSON object which you can pass to a subsequent run() call to continue the run. Use result.output to get the agent's output.
+    */
+@@ -68,6 +69,9 @@ export class CodebuffClient {
+       // An omitted/undefined per-call config inherits the client snapshot.
+       // run() enforces the history pin unless the host explicitly authorizes a switch.
+       byok: options.byok ?? this.options.byok,
++      // Same rule for approval: a host forwarding an optional value must not
++      // switch off the client-level handler and silently fail open.
++      toolApproval: options.toolApproval ?? this.options.toolApproval,
+     })
+   }
+ 
+diff --git a/sdk/src/index.ts b/sdk/src/index.ts
+index 6bf82467c7..6645da9640 100644
+--- a/sdk/src/index.ts
++++ b/sdk/src/index.ts
+@@ -22,6 +22,9 @@ export type {
+   CodebuffClientOptions,
+   OverrideToolHandlers,
+   RunOptions,
++  ToolApprovalDecision,
++  ToolApprovalHandler,
++  ToolApprovalRequest,
+   MessageContent,
+   TextContent,
+   ImageContent,
+diff --git a/sdk/src/run.ts b/sdk/src/run.ts
+index 0bd6babb5c..573b7b584a 100644
+--- a/sdk/src/run.ts
++++ b/sdk/src/run.ts
+@@ -112,6 +112,35 @@ import type { SkillsMap } from '@codebuff/common/types/skill'
+ import type { Source } from '@codebuff/common/types/source'
+ import type { CodebuffSpawn } from '@codebuff/common/types/spawn'
+ 
++/** The answer to a `ToolApprovalHandler`. */
++export type ToolApprovalDecision = 'allow' | 'deny'
++
++/** What a host needs to decide whether a tool may run. */
++export type ToolApprovalRequest = {
++  toolName: string
++  input: unknown
++  /** The tool call this decision belongs to, when the runtime has one. */
++  toolCallId?: string
++  signal?: AbortSignal
++  /** True when an MCP server will run the tool. Such tools are not part of
++   *  the compiled tool set, so a host cannot know their effects by name. */
++  mcp?: boolean
++}
++
++/**
++ * Ask the host before a tool runs. `deny` makes the tool return a refusal
++ * result the model can react to. The seam is fail-closed: a handler that
++ * throws, or returns anything but `allow`, leaves the tool unexecuted, so a
++ * host bug can never run a tool without consent.
++ *
++ * It sees every model tool action, including no-op control tools such as
++ * `end_turn`, and does not gate the client's own context reads
++ * (`requestFiles`, `requestOptionalFile`).
++ */
++export type ToolApprovalHandler = (
++  request: ToolApprovalRequest,
++) => Promise<ToolApprovalDecision> | ToolApprovalDecision
++
+ /**
+  * Client-side replacements for the tools the SDK would otherwise execute
+  * itself, keyed by tool name. `read_files` is EXCLUDED from the mapped half
+@@ -278,6 +307,11 @@ export type CodebuffClientOptions = {
+   fileFilter?: FileFilter
+ 
+   overrideTools?: OverrideToolHandlers
++  /** Default handler for runs on this client; a run's own `toolApproval`
++   *  overrides it. Fail-closed: a handler that throws or does not return
++   *  `allow` leaves the tool unexecuted. Omitted: tools run unchecked, which
++   *  is the CLI TUI's behaviour today. */
++  toolApproval?: ToolApprovalHandler
+   customToolDefinitions?: CustomToolDefinition[]
+ 
+   fsSource?: Source<CodebuffFileSystem>
+@@ -361,6 +395,9 @@ export type RunOptions = {
+    *  Used by hosts (e.g. the CLI) to forward client-scoped identifiers like
+    *  `freebuff_instance_id`, sent with the request. */
+   extraCodebuffMetadata?: Record<string, string>
++  /** Ask the host before each tool runs in this run, overriding the client's
++   *  default handler. Fail-closed: only an explicit `allow` runs the tool. */
++  toolApproval?: ToolApprovalHandler
+   /** Optional checkpoint hook. Called once when the run starts and then
+    * periodically while it is in flight, with a RunState snapshot that
+    * preserves all progress so far (the user's prompt plus any completed
+@@ -779,6 +816,7 @@ async function runOnce({
+ 
+   fileFilter,
+   overrideTools,
++  toolApproval,
+   customToolDefinitions,
+ 
+   fsSource = () => require('fs').promises,
+@@ -1071,6 +1109,7 @@ async function runOnce({
+           mcpConfig,
+         },
+         overrides: overrideTools ?? {},
++        toolApproval,
+         readPage: async ({ url, max_chars, objective, live }) => {
+           // A direct BYOK run has no hosted service allowance. Keep its local,
+           // DNS-pinned reader and never send its provider key to the web API.
+@@ -1577,6 +1616,7 @@ async function dropMatchesOutsideProject(
+ async function handleToolCall({
+   action,
+   overrides,
++  toolApproval,
+   readPage,
+   customToolDefinitions,
+   cwd,
+@@ -1591,6 +1631,7 @@ async function handleToolCall({
+ }: {
+   action: ServerAction<'tool-call-request'>
+   overrides: NonNullable<CodebuffClientOptions['overrideTools']>
++  toolApproval?: ToolApprovalHandler
+   readPage: (input: CodebuffToolCall<'read_url'>['input']) => Promise<ToolResultOutput[]>
+   customToolDefinitions: Record<string, CustomToolDefinition>
+   cwd?: string
+@@ -1629,6 +1670,29 @@ async function handleToolCall({
+     }
+   }
+ 
++  if (toolApproval) {
++    // Fail closed: only an explicit `allow` runs the tool, so a handler that
++    // throws or returns nothing can never execute it without consent.
++    let refusal: string | undefined
++    try {
++      const decision = await toolApproval({
++        toolName,
++        input,
++        toolCallId: action.toolCallId,
++        signal,
++        mcp: Boolean(action.mcpConfig),
++      })
++      if (decision !== 'allow') {
++        refusal = `The user denied permission to run ${toolName}. Do not retry this tool; ask the user how to proceed.`
++      }
++    } catch {
++      refusal = `Permission for ${toolName} could not be confirmed, so the tool was not run. Do not retry this tool; ask the user how to proceed.`
++    }
++    if (refusal !== undefined) {
++      return { output: [{ type: 'json', value: { errorMessage: refusal } }] }
++    }
++  }
++
+   // Handle MCP tool calls when mcpConfig is present
+   if (action.mcpConfig) {
+     try {
