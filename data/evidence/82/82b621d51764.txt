@@ -1,0 +1,1487 @@
+Date: 2026-12-07T07:05:27Z
+Category: CLI
+Areas: CLI
+Commit nature: production
+Stats: +49 / -1
+Analysis notes: CLI changes across 3 file(s) (+49/−1).
+Modified files: cli/src/hooks/use-auth-query.ts, cli/src/utils/analytics.ts, cli/src/utils/anonymous-id.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Sign-out: stop sending as the signed-out user and start a new anonymous person, so the next account's pre-login events never join the old one. - Mint and persist a new id: on first run, and at sign-out, since the old one is already aliased to the signed-out user and PostHog refuses to alias it to a second account.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports added: resetAnalyticsIdentity, rotatePersistentAnonymousId
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "the next account never inherits the signed-out user's identity"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `cli/src/utils/analytics.ts`:
+```
+// Re-export types from core for backwards compatibility
+```
+- File `cli/src/utils/anonymous-id.ts`:
+```
+/**
+ * Persistent anonymous analytics id.
+ *
+ * Pre-login events (e.g. `cli.app_launched`) are captured under this id and
+ * later aliased to the real user id on login. If the id were regenerated every
+ * process start, each pre-login launch would become a distinct "person" in
+ * PostHog — only the launch where login happens gets aliased, and every prior
+ * launch is orphaned at the top of the funnel, inflating the apparent drop-off.
+ *
+ * Persisting it to the config dir means all of a user's pre-login launches
+ * collapse to a single person that aliases cleanly into their account.
+ *
+ * Deliberately a per-install random UUID, NOT the hardware fingerprint from
+ * `fingerprint.ts`: the fingerprint is stable across reinstalls, so reusing it
+ * here would alias a fresh install
+ * into a previous user's PostHog person — cross-account identity bleed. Keep
+ * the two identities separate.
+ */
+```
+Subsystem Architecture Documentation (from nearby package guides):
+- From `cli/README.md`:
+```markdown
+# @codebuff/cli
+
+A Terminal User Interface (TUI) package built with OpenTUI and React.
+
+## Installation
+
+```bash
+bun install
+```
+
+## Development
+
+Run the TUI in development mode:
+
+```bash
+bun run dev
+```
+
+## Testing
+
+Run the test suite:
+
+```bash
+bun test
+```
+
+### Interactive E2E Testing
+
+For testing interactive CLI features, install tmux:
+
+```bash
+# macOS
+brew install tmux
+
+# Ubuntu/Debian
+sudo apt-get install tmux
+
+# Windows (via WSL)
+wsl --install
+sudo apt-get install tmux
+```
+
+Then run the proof-of-concept:
+
+```bash
+bun run test:tmux-poc
+```
+
+[freebuff product prompt text omitted]
+
+```bash
+# ❌ Broken: tmux send-keys -t session "hello"
+# ✅ Works:  tmux send-keys -t session $'\e[200~hello\e[201~'
+```
+
+See [tmux.knowledge.md](tmux.knowledge.md) for comprehensive tmux documentation and [src/__tests__/README.md](src/__tests__/README.md) for testing documentation.
+
+## Build
+
+Compile the standalone binary (output in `bin/`):
+
+```bash
+bun ../freebuff/cli/build.ts 0.0.0-dev
+```
+```
+Complete Source of Modified Files (for complete module context):
+- File `cli/src/hooks/use-auth-query.ts` (256 lines):
+```
+import { createHash } from 'crypto'
+
+import { getCiEnv } from '@codebuff/common/env-ci'
+import {
+  getUserInfoFromApiKey as defaultGetUserInfoFromApiKey,
+  isRetryableStatusCode,
+  getErrorStatusCode,
+  createAuthError,
+  createServerError,
+  MAX_RETRIES_PER_MESSAGE,
+  RETRY_BACKOFF_BASE_DELAY_MS,
+} from '@codebuff/sdk'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { adReports } from '../ads/ad-reports'
+
+import {
+  getUserCredentials as defaultGetUserCredentials,
+  saveUserCredentials as defaultSaveUserCredentials,
+  logoutUser as logoutUserUtil,
+  type User,
+} from '../utils/auth'
+import { resetAnalyticsIdentity } from '../utils/analytics'
+import { resetCodebuffClient } from '../utils/codebuff-client'
+import { logger as defaultLogger, loggerContext } from '../utils/logger'
+
+import type { GetUserInfoFromApiKeyFn } from '@codebuff/common/types/contracts/database'
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+const getApiKeyHash = (apiKey: string): string => {
+  return createHash('sha256').update(apiKey).digest('hex')
+}
+
+// Query keys for type-safe cache management
+export const authQueryKeys = {
+  all: ['auth'] as const,
+  user: () => [...authQueryKeys.all, 'user'] as const,
+  validation: (apiKey: string) =>
+    [...authQueryKeys.all, 'validation', getApiKeyHash(apiKey)] as const,
+}
+
+interface ValidateAuthParams {
+  apiKey: string
+  getUserInfoFromApiKey?: GetUserInfoFromApiKeyFn
+  logger?: Logger
+}
+
+type ValidatedUserInfo = {
+  id: string
+  email: string
+}
+
+/**
+ * Check if an error is an authentication error (401, 403)
+ */
+function isAuthenticationError(error: unknown): boolean {
+  const statusCode = getErrorStatusCode(error)
+  return statusCode === 401 || statusCode === 403
+}
+
+/**
+ * Validates an API key by calling the backend
+ *
+ * CHANGE: Exported for testing purposes and accepts optional dependencies
+ * Previously this was not exported, making it impossible to test in isolation
+ */
+export async function validateApiKey({
+  apiKey,
+  getUserInfoFromApiKey = defaultGetUserInfoFromApiKey,
+  logger = defaultLogger,
+}: ValidateAuthParams): Promise<ValidatedUserInfo> {
+  const requestedFields = ['id', 'email'] as const
+
+  try {
+    const authResult = await getUserInfoFromApiKey({
+      apiKey,
+      fields: requestedFields,
+      logger,
+    })
+
+    if (!authResult) {
+      logger.error('❌ API key validation failed - invalid credentials')
+      throw createAuthError('Invalid API key')
+    }
+
+    return authResult
+  } catch (error) {
+    const statusCode = getErrorStatusCode(error)
+
+    if (isAuthenticationError(error)) {
+      logger.error('❌ API key validation failed - authentication error')
+      // Rethrow the original error to preserve statusCode for higher layers
+      throw error
+    }
+
+    if (statusCode !== undefined && isRetryableStatusCode(statusCode)) {
+      logger.error(
+        {
+          error: error instanceof Error ? error.message : String(error),
+          statusCode,
+        },
+        '❌ API key validation failed - network error',
+      )
+      // Rethrow the original error to preserve statusCode for higher layers
+      throw error
+    }
+
+    // Unknown error - wrap with statusCode for consistency
+    logger.error(
+      {
+        error: error instanceof Error ? error.message : String(error),
+      },
+      '❌ API key validation failed - unknown error',
+    )
+    throw createServerError('Authentication failed')
+  }
+}
+
+export interface UseAuthQueryDeps {
+  getUserCredentials?: () => User | null
+  getUserInfoFromApiKey?: GetUserInfoFromApiKeyFn
+  logger?: Logger
+  enabled?: boolean
+}
+
+/**
+ * Hook to validate authentication status
+ * Uses stored credentials if available, otherwise checks environment variable
+ *
+ * CHANGE: Now accepts optional dependencies for testing via dependency injection
+ */
+export function useAuthQuery(deps: UseAuthQueryDeps = {}) {
+  const {
+    getUserCredentials = defaultGetUserCredentials,
+    getUserInfoFromApiKey = defaultGetUserInfoFromApiKey,
+    logger = defaultLogger,
+    enabled = true,
+  } = deps
+
+  const userCredentials = getUserCredentials()
+  const apiKey = userCredentials?.authToken || getCiEnv().CODEBUFF_API_KEY || ''
+
+  return useQuery({
+    queryKey: authQueryKeys.validation(apiKey),
+    queryFn: () => validateApiKey({ apiKey, getUserInfoFromApiKey, logger }),
+    enabled: enabled && !!apiKey,
+    staleTime: 5 * 60 * 1000, // 5 minutes
+    gcTime: 10 * 60 * 1000, // 10 minutes
+    // Retry only for retryable network errors (5xx, timeouts, etc.)
+    // Don't retry authentication errors (invalid credentials)
+    retry: (failureCount, error) => {
+      const statusCode = getErrorStatusCode(error)
+      // Don't retry authentication errors - user needs to update credentials
+      if (isAuthenticationError(error)) {
+        return false
+      }
+      // Retry network errors if they're retryable and we haven't exceeded max retries
+      if (statusCode !== undefined && isRetryableStatusCode(statusCode)) {
+        return failureCount < MAX_RETRIES_PER_MESSAGE
+      }
+      // Don't retry other errors
+      return false
+    },
+    retryDelay: (attemptIndex) => {
+      // Exponential backoff: 1s, 2s, 4s
+      return Math.min(
+        RETRY_BACKOFF_BASE_DELAY_MS * Math.pow(2, attemptIndex),
+        8000, // Cap at 8 seconds
+      )
+    },
+  })
+}
+
+export interface UseLoginMutationDeps {
+  saveUserCredentials?: (user: User) => void
+  getUserInfoFromApiKey?: GetUserInfoFromApiKeyFn
+  logger?: Logger
+}
+
+/**
+ * Hook for login mutation
+ *
+ * CHANGE: Now accepts optional dependencies for testing via dependency injection
+ */
+export function useLoginMutation(deps: UseLoginMutationDeps = {}) {
+  const queryClient = useQueryClient()
+  const {
+    saveUserCredentials = defaultSaveUserCredentials,
+    getUserInfoFromApiKey = defaultGetUserInfoFromApiKey,
+    logger = defaultLogger,
+  } = deps
+
+  return useMutation({
+    mutationFn: async (user: User) => {
+      // Save credentials to file system
+      saveUserCredentials(user)
+
+      // Validate the new credentials
+      const authResult = await validateApiKey({
+        apiKey: user.authToken,
+        getUserInfoFromApiKey,
+        logger,
+      })
+
+      const mergedUser = { ...user, ...authResult }
+      return mergedUser
+    },
+    onSuccess: () => {
+      // Invalidate auth queries to trigger refetch with new credentials
+      queryClient.invalidateQueries({ queryKey: authQueryKeys.all })
+    },
+    onError: (error) => {
+      logger.error(
+        {
+          error: error instanceof Error ? error.message : String(error),
+          errorStack: error instanceof Error ? error.stack : undefined,
+        },
+        '❌ Login mutation failed',
+      )
+    },
+  })
+}
+
+export interface UseLogoutMutationDeps {
+  logoutUser?: () => Promise<boolean>
+  logger?: Logger
+}
+
+/**
+ * Hook for logout mutation
+ *
+ * CHANGE: Now accepts optional dependencies for testing via dependency injection
+ */
+export function useLogoutMutation(deps: UseLogoutMutationDeps = {}) {
+  const queryClient = useQueryClient()
+  const { logoutUser = logoutUserUtil, logger = defaultLogger } = deps
+
+  return useMutation({
+    mutationFn: logoutUser,
+    onMutate: () => adReports.reset(),
+    onSuccess: () => {
+      // Reset the SDK client after logout
+      resetCodebuffClient()
+      // Clear all auth-related cache
+      queryClient.removeQueries({ queryKey: authQueryKeys.all })
+      // Clear logger context
+      delete loggerContext.userId
+      delete loggerContext.userEmail
+      // Later events, and the next account, get a fresh anonymous identity
+      resetAnalyticsIdentity()
+    },
+    onError: (error) => {
+      logger.error(error, 'Logout failed')
+    },
+  })
+}
+```
+- File `cli/src/utils/analytics.ts` (376 lines):
+```
+import {
+  createPostHogClient,
+  type AnalyticsClientWithIdentify,
+  type PostHogClientOptions,
+} from '@codebuff/common/analytics-core'
+import {
+  env as defaultEnv,
+  IS_PROD as defaultIsProd,
+  DEBUG_ANALYTICS,
+} from '@codebuff/common/env'
+import { shouldTrackAnalyticsEvent } from '@codebuff/common/util/analytics-sampling'
+import { shouldMirrorAnalyticsEvent } from '@codebuff/common/util/log-mirror'
+
+import {
+  getOrCreatePersistentAnonymousId,
+  rotatePersistentAnonymousId,
+} from './anonymous-id'
+import { enqueueClientLog as defaultEnqueueClientLog } from './log-shipper'
+
+import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+
+import type { LogRecordInput } from '@codebuff/common/schemas/logs'
+
+// Re-export types from core for backwards compatibility
+export type { AnalyticsClientWithIdentify as AnalyticsClient } from '@codebuff/common/analytics-core'
+
+export enum AnalyticsErrorStage {
+  Init = 'init',
+  Track = 'track',
+  Identify = 'identify',
+  Flush = 'flush',
+  CaptureException = 'captureException',
+}
+
+type AnalyticsErrorContext = {
+  stage: AnalyticsErrorStage
+} & Record<string, unknown>
+
+type AnalyticsErrorLogger = (
+  error: unknown,
+  context: AnalyticsErrorContext,
+) => void
+
+type ResolvedAnalyticsDeps = {
+  env: AnalyticsDeps['env']
+  isProd: boolean
+  createClient: AnalyticsDeps['createClient']
+  generateAnonymousId: NonNullable<AnalyticsDeps['generateAnonymousId']>
+  rotateAnonymousId: NonNullable<AnalyticsDeps['rotateAnonymousId']>
+  enqueueClientLog: NonNullable<AnalyticsDeps['enqueueClientLog']>
+}
+
+/** Dependencies that can be injected for testing */
+export interface AnalyticsDeps {
+  env: {
+    NEXT_PUBLIC_POSTHOG_API_KEY?: string
+    NEXT_PUBLIC_POSTHOG_HOST_URL?: string
+  }
+  isProd: boolean
+  createClient: (
+    apiKey: string,
+    options: PostHogClientOptions,
+  ) => AnalyticsClientWithIdentify
+  generateAnonymousId?: () => string
+  rotateAnonymousId?: () => string
+  enqueueClientLog?: (record: LogRecordInput) => void
+}
+
+// Anonymous ID used before user identification (for PostHog alias)
+let anonymousId: string | undefined
+// Real user ID after identification
+let currentUserId: string | undefined
+let client: AnalyticsClientWithIdentify | undefined
+let initializationState: 'not_started' | 'ready' | 'failed' = 'not_started'
+
+// Store injected dependencies (for testing)
+let injectedDeps: AnalyticsDeps | undefined
+
+function resolveDeps(): ResolvedAnalyticsDeps {
+  return {
+    env: injectedDeps?.env ?? defaultEnv,
+    isProd: injectedDeps?.isProd ?? defaultIsProd,
+    createClient: injectedDeps?.createClient ?? createPostHogClient,
+    generateAnonymousId:
+      injectedDeps?.generateAnonymousId ?? getOrCreatePersistentAnonymousId,
+    rotateAnonymousId:
+      injectedDeps?.rotateAnonymousId ?? rotatePersistentAnonymousId,
+    enqueueClientLog: injectedDeps?.enqueueClientLog ?? defaultEnqueueClientLog,
+  }
+}
+
+let loggerModulePromise: Promise<{
+  logger: { debug: (data: any, msg?: string, ...args: any[]) => void }
+}> | null = null
+
+const loadLogger = () => {
+  if (!loggerModulePromise) {
+    loggerModulePromise = import('./logger')
+  }
+  return loggerModulePromise
+}
+
+function logAnalyticsDebug(message: string, data: Record<string, unknown>) {
+  if (!DEBUG_ANALYTICS) {
+    return
+  }
+  loadLogger()
+    .then(({ logger }) => {
+      logger.debug(data, message)
+    })
+    .catch((error) => {
+      try {
+        console.debug(message, data)
+      } catch {
+        // Ignore console errors in restricted environments
+      }
+      // Log the error to help diagnose logger issues in debug mode
+      console.debug('Failed to load logger for analytics:', error)
+    })
+}
+
+/** Get current distinct ID (real user ID if identified, otherwise anonymous ID) */
+function getDistinctId(): string | undefined {
+  return currentUserId ?? anonymousId
+}
+
+/** Sign-out: stop sending as the signed-out user and start a new anonymous
+ *  person, so the next account's pre-login events never join the old one. */
+export function resetAnalyticsIdentity() {
+  currentUserId = undefined
+  identified = false
+  anonymousId = resolveDeps().rotateAnonymousId()
+}
+
+/** Reset analytics state - for testing only */
+export function resetAnalyticsState(deps?: AnalyticsDeps) {
+  anonymousId = undefined
+  currentUserId = undefined
+  client = undefined
+  initializationState = 'not_started'
+  injectedDeps = deps
+  identified = false
+}
+
+export let identified: boolean = false
+let analyticsErrorLogger: AnalyticsErrorLogger | undefined
+
+export function setAnalyticsErrorLogger(loggerFn: AnalyticsErrorLogger) {
+  analyticsErrorLogger = loggerFn
+}
+
+function logAnalyticsError(error: unknown, context: AnalyticsErrorContext) {
+  try {
+    analyticsErrorLogger?.(error, context)
+  } catch {
+    // Never throw from error reporting
+  }
+}
+
+export function initAnalytics() {
+  const { env, isProd, createClient, generateAnonymousId } = resolveDeps()
+  client = undefined
+
+  if (!env.NEXT_PUBLIC_POSTHOG_API_KEY || !env.NEXT_PUBLIC_POSTHOG_HOST_URL) {
+    initializationState = 'failed'
+    const error = new Error(
+      'NEXT_PUBLIC_POSTHOG_API_KEY or NEXT_PUBLIC_POSTHOG_HOST_URL is not set',
+    )
+    logAnalyticsError(error, {
+      stage: AnalyticsErrorStage.Init,
+      missingEnv: true,
+    })
+    throw error
+  }
+
+  // Generate anonymous ID for pre-login tracking
+  // PostHog will merge this with the real user ID via alias() when user logs in
+  anonymousId = generateAnonymousId()
+  identified = false
+
+  try {
+    client = createClient(env.NEXT_PUBLIC_POSTHOG_API_KEY, {
+      host: env.NEXT_PUBLIC_POSTHOG_HOST_URL,
+      enableExceptionAutocapture: isProd,
+    })
+    initializationState = 'ready'
+  } catch (error) {
+    initializationState = 'failed'
+    logAnalyticsError(error, { stage: AnalyticsErrorStage.Init })
+    throw error
+  }
+}
+
+export async function flushAnalytics() {
+  if (!client) {
+    return
+  }
+  try {
+    await client.flush()
+  } catch (error) {
+    // Silently handle PostHog network errors - don't log to console or logger
+    // This prevents PostHog errors from cluttering the user's console
+    logAnalyticsError(error, { stage: AnalyticsErrorStage.Flush })
+  }
+}
+
+export function trackEvent(
+  event: AnalyticsEvent,
+  properties?: Record<string, any>,
+): boolean {
+  const { isProd, generateAnonymousId, enqueueClientLog } = resolveDeps()
+  let distinctId = getDistinctId()
+
+  if (!client) {
+    if (initializationState === 'failed') {
+      if (!distinctId) {
+        try {
+          anonymousId = generateAnonymousId()
+          distinctId = anonymousId
+        } catch {
+          return false
+        }
+      }
+    } else if (isProd) {
+      const error = new Error('Analytics client not initialized')
+      logAnalyticsError(error, {
+        stage: AnalyticsErrorStage.Track,
+        event,
+        properties,
+      })
+      throw error
+    } else {
+      return false
+    }
+  }
+
+  if (!distinctId) {
+    // This shouldn't happen if initAnalytics was called, but handle gracefully
+    return false
+  }
+
+  if (!isProd) {
+    if (DEBUG_ANALYTICS) {
+      logAnalyticsDebug(`[analytics] ${event}`, {
+        event,
+        properties,
+        distinctId,
+      })
+    }
+    return false
+  }
+
+  if (!shouldTrackAnalyticsEvent({ event, distinctId, properties })) {
+    return false
+  }
+
+  if (client) {
+    try {
+      client.capture({
+        distinctId,
+        event,
+        properties,
+      })
+    } catch (error) {
+      logAnalyticsError(error, {
+        stage: AnalyticsErrorStage.Track,
+        event,
+        properties,
+      })
+    }
+  }
+
+  // Mirror analytics events into the Axiom logs sink too (PostHog stays the
+  // product-analytics source of truth). The shipper batches and ships even
+  // before login (anonymously), so pre-auth events like app_launched reach
+  // Axiom — making install→login funnels queryable in APL. We correlate on the
+  // anonymous/run id so pre- and post-login events join.
+  if (shouldMirrorAnalyticsEvent(event)) {
+    try {
+      enqueueClientLog({
+        level: 'info',
+        event,
+        message: event,
+        client_session_id: anonymousId ?? currentUserId,
+        data: properties,
+      })
+      return true
+    } catch {
+      // Best-effort mirror; never let it affect analytics or the app.
+    }
+  }
+  return false
+}
+
+export function identifyUser(userId: string, properties?: Record<string, any>) {
+  if (!client) {
+    if (initializationState === 'failed') {
+      currentUserId = userId
+      identified = true
+      return
+    }
+    const error = new Error('Analytics client not initialized')
+    logAnalyticsError(error, {
+      stage: AnalyticsErrorStage.Identify,
+      properties,
+    })
+    throw error
+  }
+
+  const { isProd } = resolveDeps()
+  const previousAnonymousId = anonymousId
+
+  // Store the real user ID for future events
+  currentUserId = userId
+  identified = true
+
+  if (!isProd) {
+    if (DEBUG_ANALYTICS) {
+      logAnalyticsDebug('[analytics] user identified', {
+        userId,
+        previousAnonymousId,
+        properties,
+      })
+    }
+    return
+  }
+
+  try {
+    // If we had an anonymous ID, alias it FIRST to the real user ID
+    // This must be called BEFORE identify to properly merge the event histories
+    // See: https://posthog.com/docs/libraries/node
+    if (previousAnonymousId) {
+      client.alias({
+        distinctId: userId,
+        alias: previousAnonymousId,
+      })
+    }
+
+    // Then identify the user with their properties
+    client.identify({
+      distinctId: userId,
+      properties,
+    })
+  } catch (error) {
+    logAnalyticsError(error, {
+      stage: AnalyticsErrorStage.Identify,
+      properties,
+    })
+  }
+}
+
+export function logError(
+  error: any,
+  userId?: string,
+  properties?: Record<string, any>,
+) {
+  if (!client) {
+    return
+  }
+
+  try {
+    client.captureException(
+      error,
+      userId ?? currentUserId ?? 'unknown',
+      properties,
+    )
+  } catch (postHogError) {
+    // Silently handle PostHog errors - don't log them to console
+    // This prevents PostHog connection issues from cluttering the user's console
+    logAnalyticsError(postHogError, {
+      stage: AnalyticsErrorStage.CaptureException,
+      properties,
+    })
+  }
+}
+```
+- File `cli/src/utils/anonymous-id.ts` (97 lines):
+```
+import fs from 'fs'
+import path from 'path'
+
+import { generateAnonymousId } from '@codebuff/common/analytics-core'
+
+import { getConfigDir } from './config-dir'
+
+/**
+ * Persistent anonymous analytics id.
+ *
+ * Pre-login events (e.g. `cli.app_launched`) are captured under this id and
+ * later aliased to the real user id on login. If the id were regenerated every
+ * process start, each pre-login launch would become a distinct "person" in
+ * PostHog — only the launch where login happens gets aliased, and every prior
+ * launch is orphaned at the top of the funnel, inflating the apparent drop-off.
+ *
+ * Persisting it to the config dir means all of a user's pre-login launches
+ * collapse to a single person that aliases cleanly into their account.
+ *
+ * Deliberately a per-install random UUID, NOT the hardware fingerprint from
+ * `fingerprint.ts`: the fingerprint is stable across reinstalls, so reusing it
+ * here would alias a fresh install
+ * into a previous user's PostHog person — cross-account identity bleed. Keep
+ * the two identities separate.
+ */
+const ANONYMOUS_ID_FILE = 'analytics-id.json'
+
+let cachedAnonymousId: string | undefined
+
+const getAnonymousIdPath = (): string =>
+  path.join(getConfigDir(), ANONYMOUS_ID_FILE)
+
+function readPersistedAnonymousId(): string | undefined {
+  try {
+    const raw = fs.readFileSync(getAnonymousIdPath(), 'utf8')
+    const parsed = JSON.parse(raw) as { anonymousId?: unknown }
+    if (typeof parsed.anonymousId === 'string' && parsed.anonymousId.trim()) {
+      return parsed.anonymousId
+    }
+  } catch {
+    // Missing/corrupt file — fall through to mint a new one.
+  }
+  return undefined
+}
+
+function persistAnonymousId(anonymousId: string): void {
+  try {
+    const configDir = getConfigDir()
+    if (!fs.existsSync(configDir)) {
+      fs.mkdirSync(configDir, { recursive: true })
+    }
+    fs.writeFileSync(
+      getAnonymousIdPath(),
+      JSON.stringify({ anonymousId }, null, 2),
+    )
+  } catch {
+    // Best-effort persistence. If the disk is unwritable we still return an id
+    // for this process; it just won't survive across launches.
+  }
+}
+
+/**
+ * Return a stable anonymous id, reading it from disk (or minting + persisting
+ * one on first run). Cached for the process lifetime. Never throws — on any
+ * filesystem error it falls back to an in-memory id.
+ */
+export function getOrCreatePersistentAnonymousId(): string {
+  if (cachedAnonymousId) {
+    return cachedAnonymousId
+  }
+
+  const existing = readPersistedAnonymousId()
+  if (existing) {
+    cachedAnonymousId = existing
+    return existing
+  }
+
+  return rotatePersistentAnonymousId()
+}
+
+/**
+ * Mint and persist a new id: on first run, and at sign-out, since the old one
+ * is already aliased to the signed-out user and PostHog refuses to alias it to
+ * a second account.
+ */
+export function rotatePersistentAnonymousId(): string {
+  const minted = generateAnonymousId()
+  persistAnonymousId(minted)
+  cachedAnonymousId = minted
+  return minted
+}
+
+/** Reset the in-memory cache — for testing only. */
+export function resetAnonymousIdCache(): void {
+  cachedAnonymousId = undefined
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/utils/__tests__/analytics-client.test.ts` (17 matching lines):
+```
+import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+import { describe, test, expect, beforeEach, mock } from 'bun:test'
+
+import {
+  initAnalytics,
+  trackEvent,
+  identifyUser,
+  resetAnalyticsIdentity,
+  resetAnalyticsState,
+  type AnalyticsDeps,
+} from '../analytics'
+
+import type { AnalyticsClientWithIdentify } from '@codebuff/common/analytics-core'
+
+describe('analytics with PostHog alias', () => {
+  // Store references to track calls
+  let captureMock: ReturnType<typeof mock>
+  let identifyMock: ReturnType<typeof mock>
+  let aliasMock: ReturnType<typeof mock>
+  let flushMock: ReturnType<typeof mock>
+…
+properties: { test: 'value1' },
+      })
+      expect(captureMock).toHaveBeenCalledWith({
+        distinctId: TEST_ANONYMOUS_ID,
+        event: AnalyticsEvent.LOGIN_STARTED,
+        properties: { test: 'value2' },
+      })
+    })
+
+    test('should generate anonymous ID on init', () => {
+      initAnalytics()
+
+      trackEvent(AnalyticsEvent.APP_LAUNCHED)
+
+      // Verify the anonymous ID is used
+      expect(captureMock).toHaveBeenCalledWith({
+        distinctId: TEST_ANONYMOUS_ID,
+        event: AnalyticsEvent.APP_LAUNCHED,
+        properties: undefined,
+      })
+    })
+  })
+
+  describe('user identification with alias', () => {
+    test('should call identify and alias when user logs in', () => {
+```
+- File `cli/src/commands/__tests__/router-input.test.ts` (7 matching lines):
+```
+import { SLASH_COMMANDS } from '../../data/slash-commands'
+import { findCommand, COMMAND_REGISTRY } from '../command-registry'
+import {
+  parseCommand,
+  isSlashCommand,
+  parseCommandInput,
+} from '../router-utils'
+
+describe('router-utils', () => {
+  describe('isSlashCommand', () => {
+    test('returns true for input starting with /', () => {
+      expect(isSlashCommand('/help')).toBe(true)
+      expect(isSlashCommand('/logout')).toBe(true)
+      expect(isSlashCommand('/ref-abc123')).toBe(true)
+      expect(isSlashCommand('/')).toBe(true)
+    })
+
+    test('returns false for input not starting with /', () => {
+      expect(isSlashCommand('help')).toBe(false)
+      expect(isSlashCommand('logout')).toBe(false)
+      expect(isSlashCommand('ref-abc123')).toBe(false)
+      expect(isSlashCommand('')).toBe(false)
+    })
+
+    test('handles whitespace correctly', () => {
+      expect(isSlashCommand('  /help')).toBe(true)
+      expect(isSlashCommand('  help')).toBe(false)
+    })
+  })
+
+  describe('parseCommand', () => {
+    test('extracts command from slashed input', () => {
+      expect(parseCommand('/help')).toBe('help')
+      expect(parseCommand('/logout')).toBe('logout')
+      expect(parseCommand('/usage')).toBe('usage')
+    })
+
+    test('returns empty string for unslashed input (not a slash command)', () => {
+      expect(parseCommand('help')).toBe('')
+      expect(parseCommand('logout')).toBe('')
+      expect(parseCommand('usage')).toBe('')
+      expect(parseCommand('login to my database')).toBe('')
+    })
+
+    test('extracts first word as command when there are arguments', () => {
+      expect(parseCommand('/help me')).toBe('help')
+```
+- File `cli/src/utils/__tests__/active-run.test.ts` (6 matching lines):
+```
+import {
+  ACTIVE_RUN_QUEUE_POLICIES,
+  applyActiveRunQueuePolicy,
+  clearActiveRun,
+  registerActiveRun,
+  registerActiveRunStopHandler,
+  stopActiveRun,
+  type ActiveRunStopReason,
+} from '../active-run'
+
+const ALL_REASONS: ActiveRunStopReason[] = [
+  'user-interrupt',
+  'logout',
+  'new-chat',
+  'history-resume',
+  'session-transition',
+  'process-exit',
+]
+
+describe('active run ownership', () => {
+  afterEach(() => {
+    stopActiveRun('process-exit')
+  })
+
+  it.each(ALL_REASONS)('passes the %s reason to the run owner', (reason) => {
+…
+expect(stopActiveRun(reason)).toBe(true)
+    expect(reasons).toEqual([reason])
+    expect(stopActiveRun(reason)).toBe(false)
+  })
+
+  it('does not let stale cleanup clear a newer run', () => {
+    const reasons: ActiveRunStopReason[] = []
+    registerActiveRun('run-new', (reason) => reasons.push(reason))
+
+    clearActiveRun('run-old')
+
+    expect(stopActiveRun('logout')).toBe(true)
+    expect(reasons).toEqual(['logout'])
+  })
+
+  it('stops a displaced owner without letting it clear the replacement', () => {
+    const oldReasons: ActiveRunStopReason[] = []
+    const newReasons: ActiveRunStopReason[] = []
+    registerActiveRun('run-old', (reason) => {
+      oldReasons.push(reason)
+      clearActiveRun('run-old')
+    })
+
+    registerActiveRun('run-new', (reason) => newReasons.push(reason))
+```
+- File `cli/src/commands/__tests__/command-args.test.ts` (4 matching lines):
+```
+const noArgsCommands = COMMAND_REGISTRY.filter((cmd) => !cmd.acceptsArgs)
+    const withArgsCommands = COMMAND_REGISTRY.filter((cmd) => cmd.acceptsArgs)
+
+    test('there are commands that ignore args', () => {
+      expect(noArgsCommands.length).toBeGreaterThan(0)
+    })
+
+    test('there are commands that accept args', () => {
+      expect(withArgsCommands.length).toBeGreaterThan(0)
+    })
+
+    test('expected commands ignore args', () => {
+      const expectedNoArgs = ['login', 'logout', 'exit', 'dashboard', 'init']
+      for (const name of expectedNoArgs) {
+        const cmd = COMMAND_REGISTRY.find((c) => c.name === name)
+        expect(cmd, `Command ${name} should exist`).toBeDefined()
+        expect(cmd?.acceptsArgs, `Command ${name} should not accept args`).toBe(
+          false,
+        )
+      }
+    })
+
+    test('expected commands accept args', () => {
+      const expectedWithArgs = ['feedback', 'bash', 'new', 'plan']
+      for (const name of expectedWithArgs) {
+        const cmd = COMMAND_REGISTRY.find((c) => c.name === name)
+        expect(cmd, `Command ${name} should exist`).toBeDefined()
+        expect(cmd?.acceptsArgs, `Command ${name} should accept args`).toBe(
+          true,
+        )
+      }
+    })
+
+  })
+
+  describe('cancellation reasons', () => {
+    test('/logout stops the owned run before starting logout', () => {
+      const reasons: ActiveRunStopReason[] = []
+      registerActiveRun('logout-run', (reason) => reasons.push(reason))
+      const mutate = mock(() => {})
+      const logoutCmd = COMMAND_REGISTRY.find((command) =>
+        command.aliases.includes('signout'),
+      )
+
+      try {
+        logoutCmd?.handler(
+          createMockParams({
+            logoutMutation: {
+              mutate,
+            } as unknown as RouterParams['logoutMutation'],
+          }),
+```
+- File `cli/src/utils/active-run.ts` (4 matching lines):
+```
+/** Why the active agent run is being stopped. */
+export type ActiveRunStopReason =
+  | 'user-interrupt'
+  | 'logout'
+  | 'new-chat'
+  | 'history-resume'
+  | 'session-transition'
+  | 'process-exit'
+
+type ActiveRunQueuePolicy =
+  | 'pause-if-pending'
+  | 'clear-and-block'
+  | 'preserve-and-block'
+
+/**
+ * Every reason aborts through the same run owner, which marks the message
+…
+// during that window.
+    controls.setCanProcessQueue(false)
+  }
+}
+
+type ActiveRun = {
+  ownerId: string
+  stop: (reason: ActiveRunStopReason) => void
+}
+
+let activeRun: ActiveRun | null = null
+
+/** Counts the times the user left a chat (/new, history, logout, a session
+ *  change). Something started in one chat compares it before delivering late:
+ *  a chat directory alone can be the same again after a logout. */
+let chatEpoch = 0
+
+export function getChatEpoch(): number {
+  return chatEpoch
+}
+let runtimeStopHandler: ((reason: ActiveRunStopReason) => void) | null = null
+
+/**
+ * Install cleanup owned by the persistent ChatRuntime. It runs even while no
+ * SDK run exists, which is important for clearing a paused queue on /logout,
+ * /new, or a session reset.
+ */
+```
+- File `cli/src/utils/auth.ts` (4 matching lines):
+```
+*/
+export const getAuthToken = (): string | undefined => {
+  return getAuthTokenDetails().token
+}
+
+/**
+ * Read existing credentials file, returns empty object if missing/invalid.
+ *
+ * Drops `chatgptOAuth`, which the removed ChatGPT integration wrote. Both
+ * callers spread this result straight back over the file, so the dead key —
+ * an OAuth access and refresh token for the user's ChatGPT account — is
+ * cleaned up the next time we write for any reason. Doing it here rather than
+ * in a startup pass means no extra write and no new race with login/logout;
+ * nothing reads the key anymore, and with /connect gone the user has no way
+ * to clear it themselves.
+ */
+const readCredentialsFile = (): Record<string, unknown> => {
+  const credentialsPath = getCredentialsPath()
+  if (!fs.existsSync(credentialsPath)) return {}
+  try {
+    const { chatgptOAuth: _removedIntegration, ...rest } = JSON.parse(
+      fs.readFileSync(credentialsPath, 'utf8'),
+    )
+    return rest
+  } catch {
+…
+'Could not read the auth token from the keychain',
+    )
+  }
+}
+
+export async function logoutUser(): Promise<boolean> {
+  try {
+    const user = getUserCredentials()
+    if (user?.authToken) {
+      setApiClientAuthToken(user.authToken)
+      const apiClient = getApiClient()
+      try {
+        const response = await apiClient.logout({
+          userId: user.id,
+          fingerprintId: user.fingerprintId,
+          fingerprintHash: user.fingerprintHash,
+        })
+        if (!response.ok) {
+          logger.error(
+            { status: response.status, error: response.error },
+            'Logout request failed',
+          )
+        }
+      } catch (err) {
+        logger.error(err, 'Logout request error')
+      }
+    }
+  } catch (error) {
+    logger.error(error, 'Unexpected error preparing logout')
+  }
+
+  try {
+    clearUserCredentials()
+  } catch (error) {
+    logger.debug({ error }, 'Failed to clear credentials during logout')
+  }
+  return true
+}
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `cli/src/utils/__tests__/analytics-client.test.ts`: "logout"; "the next account never inherits the signed-out user"
+```
+  resetAnalyticsIdentity,
+      rotateAnonymousId: () => 'anon_after-logout',
+  describe('logout', () => {
+    test("the next account never inherits the signed-out user's identity", () => {
+      initAnalytics()
+      identifyUser('user-a')
+      resetAnalyticsIdentity()
+      trackEvent(AnalyticsEvent.APP_LAUNCHED)
+      expect(captureMock.mock.calls.at(-1)?.[0]).toMatchObject({
+        distinctId: 'anon_after-logout',
+      })
+      identifyUser('user-b')
+      expect(aliasMock).toHaveBeenLastCalledWith({
+        distinctId: 'user-b',
+        alias: 'anon_after-logout',
+      })
+    })
+  })
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/cli/src/hooks/use-auth-query.ts b/cli/src/hooks/use-auth-query.ts
+index 12930e0ea..225a33bbe 100644
+--- a/cli/src/hooks/use-auth-query.ts
++++ b/cli/src/hooks/use-auth-query.ts
+@@ -1,46 +1,47 @@
+ import { createHash } from 'crypto'
+ 
+ import { getCiEnv } from '@codebuff/common/env-ci'
+ import {
+   getUserInfoFromApiKey as defaultGetUserInfoFromApiKey,
+   isRetryableStatusCode,
+   getErrorStatusCode,
+   createAuthError,
+   createServerError,
+   MAX_RETRIES_PER_MESSAGE,
+   RETRY_BACKOFF_BASE_DELAY_MS,
+ } from '@codebuff/sdk'
+ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+ import { adReports } from '../ads/ad-reports'
+ 
+ import {
+   getUserCredentials as defaultGetUserCredentials,
+   saveUserCredentials as defaultSaveUserCredentials,
+   logoutUser as logoutUserUtil,
+   type User,
+ } from '../utils/auth'
++import { resetAnalyticsIdentity } from '../utils/analytics'
+ import { resetCodebuffClient } from '../utils/codebuff-client'
+ import { logger as defaultLogger, loggerContext } from '../utils/logger'
+ 
+ import type { GetUserInfoFromApiKeyFn } from '@codebuff/common/types/contracts/database'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+ 
+ const getApiKeyHash = (apiKey: string): string => {
+   return createHash('sha256').update(apiKey).digest('hex')
+ }
+ 
+ // Query keys for type-safe cache management
+ export const authQueryKeys = {
+   all: ['auth'] as const,
+   user: () => [...authQueryKeys.all, 'user'] as const,
+   validation: (apiKey: string) =>
+     [...authQueryKeys.all, 'validation', getApiKeyHash(apiKey)] as const,
+ }
+ 
+ interface ValidateAuthParams {
+   apiKey: string
+   getUserInfoFromApiKey?: GetUserInfoFromApiKeyFn
+   logger?: Logger
+ }
+ 
+ type ValidatedUserInfo = {
+@@ -222,31 +223,33 @@ export function useLoginMutation(deps: UseLoginMutationDeps = {}) {
+ export interface UseLogoutMutationDeps {
+   logoutUser?: () => Promise<boolean>
+   logger?: Logger
+ }
+ 
+ /**
+  * Hook for logout mutation
+  *
+  * CHANGE: Now accepts optional dependencies for testing via dependency injection
+  */
+ export function useLogoutMutation(deps: UseLogoutMutationDeps = {}) {
+   const queryClient = useQueryClient()
+   const { logoutUser = logoutUserUtil, logger = defaultLogger } = deps
+ 
+   return useMutation({
+     mutationFn: logoutUser,
+     onMutate: () => adReports.reset(),
+     onSuccess: () => {
+       // Reset the SDK client after logout
+       resetCodebuffClient()
+       // Clear all auth-related cache
+       queryClient.removeQueries({ queryKey: authQueryKeys.all })
+       // Clear logger context
+       delete loggerContext.userId
+       delete loggerContext.userEmail
++      // Later events, and the next account, get a fresh anonymous identity
++      resetAnalyticsIdentity()
+     },
+     onError: (error) => {
+       logger.error(error, 'Logout failed')
+     },
+   })
+ }
+diff --git a/cli/src/utils/analytics.ts b/cli/src/utils/analytics.ts
+index 8125244c0..2e22ac878 100644
+--- a/cli/src/utils/analytics.ts
++++ b/cli/src/utils/analytics.ts
+@@ -1,144 +1,159 @@
+ import {
+   createPostHogClient,
+   type AnalyticsClientWithIdentify,
+   type PostHogClientOptions,
+ } from '@codebuff/common/analytics-core'
+ import {
+   env as defaultEnv,
+   IS_PROD as defaultIsProd,
+   DEBUG_ANALYTICS,
+ } from '@codebuff/common/env'
+ import { shouldTrackAnalyticsEvent } from '@codebuff/common/util/analytics-sampling'
+ import { shouldMirrorAnalyticsEvent } from '@codebuff/common/util/log-mirror'
+ 
+-import { getOrCreatePersistentAnonymousId } from './anonymous-id'
++import {
++  getOrCreatePersistentAnonymousId,
++  rotatePersistentAnonymousId,
++} from './anonymous-id'
+ import { enqueueClientLog as defaultEnqueueClientLog } from './log-shipper'
+ 
+ import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+ 
+ import type { LogRecordInput } from '@codebuff/common/schemas/logs'
+ 
+ // Re-export types from core for backwards compatibility
+ export type { AnalyticsClientWithIdentify as AnalyticsClient } from '@codebuff/common/analytics-core'
+ 
+ export enum AnalyticsErrorStage {
+   Init = 'init',
+   Track = 'track',
+   Identify = 'identify',
+   Flush = 'flush',
+   CaptureException = 'captureException',
+ }
+ 
+ type AnalyticsErrorContext = {
+   stage: AnalyticsErrorStage
+ } & Record<string, unknown>
+ 
+ type AnalyticsErrorLogger = (
+   error: unknown,
+   context: AnalyticsErrorContext,
+ ) => void
+ 
+ type ResolvedAnalyticsDeps = {
+   env: AnalyticsDeps['env']
+   isProd: boolean
+   createClient: AnalyticsDeps['createClient']
+   generateAnonymousId: NonNullable<AnalyticsDeps['generateAnonymousId']>
++  rotateAnonymousId: NonNullable<AnalyticsDeps['rotateAnonymousId']>
+   enqueueClientLog: NonNullable<AnalyticsDeps['enqueueClientLog']>
+ }
+ 
+ /** Dependencies that can be injected for testing */
+ export interface AnalyticsDeps {
+   env: {
+     NEXT_PUBLIC_POSTHOG_API_KEY?: string
+     NEXT_PUBLIC_POSTHOG_HOST_URL?: string
+   }
+   isProd: boolean
+   createClient: (
+     apiKey: string,
+     options: PostHogClientOptions,
+   ) => AnalyticsClientWithIdentify
+   generateAnonymousId?: () => string
++  rotateAnonymousId?: () => string
+   enqueueClientLog?: (record: LogRecordInput) => void
+ }
+ 
+ // Anonymous ID used before user identification (for PostHog alias)
+ let anonymousId: string | undefined
+ // Real user ID after identification
+ let currentUserId: string | undefined
+ let client: AnalyticsClientWithIdentify | undefined
+ let initializationState: 'not_started' | 'ready' | 'failed' = 'not_started'
+ 
+ // Store injected dependencies (for testing)
+ let injectedDeps: AnalyticsDeps | undefined
+ 
+ function resolveDeps(): ResolvedAnalyticsDeps {
+   return {
+     env: injectedDeps?.env ?? defaultEnv,
+     isProd: injectedDeps?.isProd ?? defaultIsProd,
+     createClient: injectedDeps?.createClient ?? createPostHogClient,
+     generateAnonymousId:
+       injectedDeps?.generateAnonymousId ?? getOrCreatePersistentAnonymousId,
++    rotateAnonymousId:
++      injectedDeps?.rotateAnonymousId ?? rotatePersistentAnonymousId,
+     enqueueClientLog: injectedDeps?.enqueueClientLog ?? defaultEnqueueClientLog,
+   }
+ }
+ 
+ let loggerModulePromise: Promise<{
+   logger: { debug: (data: any, msg?: string, ...args: any[]) => void }
+ }> | null = null
+ 
+ const loadLogger = () => {
+   if (!loggerModulePromise) {
+     loggerModulePromise = import('./logger')
+   }
+   return loggerModulePromise
+ }
+ 
+ function logAnalyticsDebug(message: string, data: Record<string, unknown>) {
+   if (!DEBUG_ANALYTICS) {
+     return
+   }
+   loadLogger()
+     .then(({ logger }) => {
+       logger.debug(data, message)
+     })
+     .catch((error) => {
+       try {
+         console.debug(message, data)
+       } catch {
+         // Ignore console errors in restricted environments
+       }
+       // Log the error to help diagnose logger issues in debug mode
+       console.debug('Failed to load logger for analytics:', error)
+     })
+ }
+ 
+ /** Get current distinct ID (real user ID if identified, otherwise anonymous ID) */
+ function getDistinctId(): string | undefined {
+   return currentUserId ?? anonymousId
+ }
+ 
++/** Sign-out: stop sending as the signed-out user and start a new anonymous
++ *  person, so the next account's pre-login events never join the old one. */
++export function resetAnalyticsIdentity() {
++  currentUserId = undefined
++  identified = false
++  anonymousId = resolveDeps().rotateAnonymousId()
++}
++
+ /** Reset analytics state - for testing only */
+ export function resetAnalyticsState(deps?: AnalyticsDeps) {
+   anonymousId = undefined
+   currentUserId = undefined
+   client = undefined
+   initializationState = 'not_started'
+   injectedDeps = deps
+   identified = false
+ }
+ 
+ export let identified: boolean = false
+ let analyticsErrorLogger: AnalyticsErrorLogger | undefined
+ 
+ export function setAnalyticsErrorLogger(loggerFn: AnalyticsErrorLogger) {
+   analyticsErrorLogger = loggerFn
+ }
+ 
+ function logAnalyticsError(error: unknown, context: AnalyticsErrorContext) {
+   try {
+     analyticsErrorLogger?.(error, context)
+   } catch {
+     // Never throw from error reporting
+   }
+ }
+ 
+diff --git a/cli/src/utils/anonymous-id.ts b/cli/src/utils/anonymous-id.ts
+index 689c2b217..5824731eb 100644
+--- a/cli/src/utils/anonymous-id.ts
++++ b/cli/src/utils/anonymous-id.ts
+@@ -53,35 +53,44 @@ function persistAnonymousId(anonymousId: string): void {
+       getAnonymousIdPath(),
+       JSON.stringify({ anonymousId }, null, 2),
+     )
+   } catch {
+     // Best-effort persistence. If the disk is unwritable we still return an id
+     // for this process; it just won't survive across launches.
+   }
+ }
+ 
+ /**
+  * Return a stable anonymous id, reading it from disk (or minting + persisting
+  * one on first run). Cached for the process lifetime. Never throws — on any
+  * filesystem error it falls back to an in-memory id.
+  */
+ export function getOrCreatePersistentAnonymousId(): string {
+   if (cachedAnonymousId) {
+     return cachedAnonymousId
+   }
+ 
+   const existing = readPersistedAnonymousId()
+   if (existing) {
+     cachedAnonymousId = existing
+     return existing
+   }
+ 
++  return rotatePersistentAnonymousId()
++}
++
++/**
++ * Mint and persist a new id: on first run, and at sign-out, since the old one
++ * is already aliased to the signed-out user and PostHog refuses to alias it to
++ * a second account.
++ */
++export function rotatePersistentAnonymousId(): string {
+   const minted = generateAnonymousId()
+   persistAnonymousId(minted)
+   cachedAnonymousId = minted
+   return minted
+ }
+ 
+ /** Reset the in-memory cache — for testing only. */
+ export function resetAnonymousIdCache(): void {
+   cachedAnonymousId = undefined
+ }
+
+```
