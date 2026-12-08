@@ -1,0 +1,425 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 1da6af172..938297705 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -415,27 +415,66 @@ describe('a rejected argument says which one', () => {
+         postCalls++
+         return new Response('<html>502</html>', { status: 502 })
+       },
+     })
+     await expect(
+       postClient.request('/11111111-1111-4111-8111-111111111111', 'DELETE'),
+     ).rejects.toMatchObject({ status: 502, code: 'sites_request_failed' })
+     expect(postCalls).toBe(1)
+ 
+     let timeoutCalls = 0
+     const timeoutClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'desktop',
+       getRetryDelayMs: 0,
+       fetcher: async () => {
+         timeoutCalls++
+         throw new DOMException('timed out', 'TimeoutError')
+       },
+     })
+     await expect(timeoutClient.read([])).rejects.toMatchObject({
+       status: 502,
+       code: 'sites_connection_failed',
+     })
+     expect(timeoutCalls).toBe(1)
++
++    // Caller aborts cancel in-flight reads immediately without retrying or
++    // misreporting the cancellation as a 502 connection error.
++    let abortCalls = 0
++    const controller = new AbortController()
++    const abortClient = new SitesClient({
++      getToken: () => 'token',
++      host: 'https://example.invalid',
++      originApp: 'desktop',
++      getRetryDelayMs: 0,
++      fetcher: async (_url, init) => {
++        abortCalls++
++        return await new Promise<Response>((_resolve, reject) => {
++          init.signal?.addEventListener(
++            'abort',
++            () => reject(init.signal?.reason ?? new DOMException('aborted', 'AbortError')),
++            { once: true },
++          )
++        })
++      },
++    })
++    const pendingRead = abortClient.read([], undefined, controller.signal)
++    controller.abort(new DOMException('caller timed out', 'AbortError'))
++    await expect(pendingRead).rejects.toMatchObject({ name: 'AbortError' })
++    expect(abortCalls).toBe(1)
++
++    const abortedToolController = new AbortController()
++    abortedToolController.abort(new DOMException('cancelled', 'AbortError'))
++    const toolResult = await abortClient.runToolWithContext(
++      'sites_list',
++      {},
++      '/workspace',
++      'build',
++      abortedToolController.signal,
++    )
++    expect(toolResult).toEqual({
++      error: 'sites_cancelled',
++      message: 'The Sites operation was cancelled.',
++    })
+   })
+ })
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 643fb3806..6d4044822 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -85,50 +85,56 @@ async function preparing<T>(
+   work: () => Promise<T>,
+   message = 'Could not read the site files in this workspace. Rebuild the site, then check the deploy manifest and the files it lists.',
+ ): Promise<T> {
+   try {
+     return await work()
+   } catch (error) {
+     if (error instanceof z.ZodError) throw invalid(message)
+     throw error
+   }
+ }
+ /**
+  * A deploy whose static files total at most this is sent whole, in one body,
+  * as before uploads existed: one Cloudflare upload session, none extra.
+  * Larger sites check which files hosting lacks and upload only those.
+  */
+ export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
+ /** Upload attempts per request, for a busy, rate-limited or dropped one. */
+ const UPLOAD_ATTEMPTS = 4
+ const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+ /** A rate-limit wait longer than this fails the deploy instead. */
+ const MAX_UPLOAD_WAIT_MS = 60_000
+ /** Transient upstream statuses safe to retry once on idempotent GET reads. */
+ const TRANSIENT_GET_STATUSES = new Set([502, 503, 504])
+ const DEFAULT_GET_RETRY_DELAY_MS = 300
+ 
++function callerAbortError(signal: AbortSignal): Error {
++  return signal.reason instanceof Error
++    ? signal.reason
++    : new DOMException('The operation was aborted.', 'AbortError')
++}
++
+ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+   if (ms <= 0) {
+     if (signal?.aborted) return Promise.reject(signal.reason)
+     return Promise.resolve()
+   }
+   return new Promise((resolve, reject) => {
+     if (signal?.aborted) {
+       reject(signal.reason)
+       return
+     }
+     const onAbort = () => {
+       clearTimeout(timer)
+       reject(signal?.reason)
+     }
+     const timer = setTimeout(() => {
+       signal?.removeEventListener('abort', onAbort)
+       resolve()
+     }, ms)
+     signal?.addEventListener('abort', onAbort, { once: true })
+   })
+ }
+ const planSchema = z.object({
+   missing: z.array(z.string()),
+   inline: z.array(z.string()),
+ })
+@@ -157,132 +163,136 @@ export class SitesClient {
+         read: typeof readSiteFiles
+         secret: typeof readSiteSecret
+       }
+       prepareNext?: typeof prepareNextSite
+       prepareRealtime?: typeof prepareRealtimeSite
+       host: string
+       fetcher?: (url: string, init: RequestInit) => Promise<Response>
+       getRetryDelayMs?: number
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+     idempotencyKey?: string,
+     signal?: AbortSignal,
+     timeoutMs = 120_000,
+   ): Promise<unknown> {
+     const token = this.options.getToken()
+     if (!token)
+       throw new SitesClientError(
+         401,
+         'sites_sign_in_required',
+         'Sign in to Freebuff to view and deploy sites.',
+       )
++    if (signal?.aborted) throw callerAbortError(signal)
+     const canRetryGet = method === 'GET'
+     const retryDelayMs =
+       this.options.getRetryDelayMs ?? DEFAULT_GET_RETRY_DELAY_MS
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     for (let attempt = 0; ; attempt++) {
+       let response: Response
+       try {
+         response = await (this.options.fetcher ?? fetch)(
+           `${this.options.host}/api/v1/sites${path}`,
+           {
+             method,
+             redirect: 'error',
+             signal: AbortSignal.any([
+               AbortSignal.timeout(timeoutMs),
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+               'Content-Type': 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+                 ...this.context.getStore(),
+               }),
+               ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+             },
+             body: body === undefined ? undefined : JSON.stringify(body),
+           },
+         )
+       } catch (error) {
++        if (signal?.aborted) throw callerAbortError(signal)
+         const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+-        if (canRetryGet && attempt === 0 && !signal?.aborted && !isTimeout) {
++        if (canRetryGet && attempt === 0 && !isTimeout) {
+           try {
+             await waitForRetry(retryDelayMs, signal)
+             continue
+           } catch {
+-            // Caller aborted while waiting to retry.
++            if (signal?.aborted) throw callerAbortError(signal)
+           }
+         }
+         throw new SitesClientError(
+           502,
+           'sites_connection_failed',
+           'Couldn’t reach Sites. Check your connection and try again.',
+         )
+       }
+       if (
+         !response.ok &&
+         canRetryGet &&
+         attempt === 0 &&
+         !signal?.aborted &&
+         TRANSIENT_GET_STATUSES.has(response.status)
+       ) {
+         await response.body?.cancel().catch(() => {})
+         try {
+           await waitForRetry(retryDelayMs, signal)
+           continue
+         } catch {
++          if (signal?.aborted) throw callerAbortError(signal)
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+       }
+       let data: {
+         message?: string
+         error?: string
+         operation?: unknown
+       }
+       try {
+         data = (await response.json()) as {
+           message?: string
+           error?: string
+           operation?: unknown
+         }
+       } catch {
++        if (signal?.aborted) throw callerAbortError(signal)
+         if (response.ok) {
+-          if (canRetryGet && attempt === 0 && !signal?.aborted) {
++          if (canRetryGet && attempt === 0) {
+             try {
+               await waitForRetry(retryDelayMs, signal)
+               continue
+             } catch {
+-              // Caller aborted while waiting to retry.
++              if (signal?.aborted) throw callerAbortError(signal)
+             }
+           }
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+         data = {}
+       }
+       if (!response.ok && !data.operation) {
+         const knownErrors: Record<string, string> = {
+           // The server's text for a limit names the plan and, on the free
+           // plan, the upgrade link; these are for an older server.
+           sites_usage_limit:
+             data.message ??
+             'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+           sites_usage_unavailable:
+             'Hosting usage is being checked. Try again shortly.',
+           project_limit:
+             data.message ??
+             'Your saved Sites limit has been reached. Delete an unused site to create another.',
+           published_site_limit:
+             data.message ??
+             'Your free hosting allowance includes 20 published sites. Unpublish every published environment of one site to publish another. Your saved sites and data are preserved.',
+@@ -454,84 +464,94 @@ export class SitesClient {
+       const input =
+         method === 'PUT'
+           ? z
+               .strictObject({
+                 value: z
+                   .string()
+                   .min(1)
+                   .max(5120)
+                   .refine((value) => Buffer.byteLength(value, 'utf8') <= 5120),
+               })
+               .parse(raw)
+           : undefined
+       return await this.request(
+         `/${siteId}/environments/${env}/secrets/${binding}`,
+         method,
+         input,
+         requestId,
+       )
+     } catch (error) {
+       if (error instanceof SitesClientError) throw error
+       throw invalid(
+         'Use an uppercase variable name and a non-empty value of at most 5 KB. Platform binding names are reserved.',
+       )
+     }
+   }
+-  async read(parts: string[], query = new URLSearchParams()) {
+-    if (parts.length === 0) return this.request('')
++  async read(
++    parts: string[],
++    query = new URLSearchParams(),
++    signal?: AbortSignal,
++  ) {
++    if (parts.length === 0)
++      return this.request('', 'GET', undefined, undefined, signal)
+     uuid.parse(parts[0])
+-    if (parts.length === 1) return this.request('/' + parts[0])
++    if (parts.length === 1)
++      return this.request('/' + parts[0], 'GET', undefined, undefined, signal)
+     if (parts[1] !== 'environments') throw invalid('Unknown Sites path.')
+     environment.parse(parts[2])
+     const suffix = parts.slice(3)
+     if (
+       !(
+         suffix.length === 0 ||
+         (suffix.length === 1 &&
+           ['operations', 'analytics', 'domains', 'subdomain'].includes(suffix[0])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'auth' &&
+           ['analytics', 'users'].includes(suffix[1])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'operations' &&
+           uuid.safeParse(suffix[1]).success) ||
+         (suffix.length === 3 &&
+           suffix[0] === 'storage' &&
+           name.safeParse(suffix[1]).success &&
+           ['tables', 'rows', 'objects'].includes(suffix[2]))
+       )
+     )
+       throw invalid('Unknown Sites path.')
+     const search = new URLSearchParams()
+     for (const field of ['table', 'offset', 'cursor', 'q', 'days', 'name']) {
+       const value = query.get(field)
+       if (value !== null && value.length <= 2000) search.set(field, value)
+     }
+     return this.request(
+       '/' +
+         parts.map(encodeURIComponent).join('/') +
+         (search.size ? '?' + search : ''),
++      'GET',
++      undefined,
++      undefined,
++      signal,
+     )
+   }
+   /** Reads static files by asset path and checks each against its hash. */
+   private async readAssets(
+     cwd: string,
+     bundle: SiteBundle,
+     assets: readonly SiteAssetEntry[],
+   ) {
+     const files = []
+     for (const chunk of siteUploadChunks(assets)) {
+       const read = await preparing(() =>
+         (this.options.files?.read ?? readSiteFiles)(
+           cwd,
+           bundle.assetsDirectory!,
+           chunk.map((asset) => asset.path),
+         ),
+       )
+       for (const [i, asset] of chunk.entries()) {
+         const file = read[i]
+         if (
+           file?.path !== asset.path ||
+           sha256Hex(Buffer.from(file.contentBase64, 'base64')) !== asset.hash
+         )
+           throw invalid(SITE_FILE_CHANGED_MESSAGE)
+       }
+@@ -802,47 +822,53 @@ export class SitesClient {
+           requestId,
+           signal,
+         )
+       }
+       if (tool === 'sites_set_secret') {
+         const binding = field(name, 'name', args.name)
+         const valueFile = field(
+           SITE_ARGS.workspacePath,
+           'valueFile',
+           args.valueFile,
+         )
+         const value = await preparing(
+           () => (this.options.files?.secret ?? readSiteSecret)(cwd, valueFile),
+           'Could not read the secret file. Use a non-empty UTF-8 file of at most 5 KB inside this workspace.',
+         )
+         return await this.request(
+           path + '/secrets/' + binding,
+           'PUT',
+           { value },
+           requestId,
+           signal,
+         )
+       }
+       throw invalid('Unknown Sites tool.')
+     } catch (error) {
++      if (signal?.aborted) {
++        return {
++          error: 'sites_cancelled',
++          message: 'The Sites operation was cancelled.',
++        }
++      }
+       // People read the connection message; an agent also needs to know an
+       // unanswered mutation may have landed and is only safe to repeat by key.
+       if (error instanceof SitesClientError)
+         return {
+           error: error.code,
+           message:
+             error.code === 'sites_connection_failed' &&
+             IDEMPOTENT_TOOLS.has(tool)
+               ? `${error.message} The operation may still be running: retry with the same requestId.`
+               : error.message,
+         }
+       // Filesystem and validator errors must never echo file contents / secret values.
+       return {
+         error: 'invalid_site_request',
+         message:
+           error instanceof z.ZodError
+             ? rejectedArguments(error)
+             : 'Could not prepare the Sites request. Check arguments and workspace files.',
+       }
+     }
+   }
+ }
