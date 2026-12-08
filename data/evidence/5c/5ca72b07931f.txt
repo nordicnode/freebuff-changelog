@@ -1,0 +1,555 @@
+Date: 2026-12-08T17:38:21Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +76 / -0
+Analysis notes: Shared/Core changes across 1 file(s) (+76/−0).
+Modified files: common/src/util/promise.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Runs `run` over `items` with at most `concurrency` calls in flight (a fraction rounds down, but never below one), taking items in order as calls finish. After a rejection no further item starts; the calls already running finish, then the first rejection is thrown.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports added: forEachConcurrently
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "forEachConcurrently" ; "starts no further item after one rejects, and lets running ones finish first" ; "throws the rejection that happened first, not the first worker's" ; "refuses a concurrency that would run nothing, and rounds a fraction up to one"
+Complete Source of Modified Files (for complete module context):
+- File `common/src/util/promise.ts` (184 lines):
+```
+export const INITIAL_RETRY_DELAY = 1000 // 1 second
+
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  options: {
+    maxRetries?: number
+    retryIf?: (error: any) => boolean
+    onRetry?: (error: any, attempt: number) => void
+    retryDelayMs?: number
+  } = {},
+): Promise<T> {
+  const {
+    maxRetries = 3,
+    retryIf = (error) => error?.type === 'APIConnectionError',
+    onRetry = () => {},
+    retryDelayMs = INITIAL_RETRY_DELAY,
+  } = options
+
+  let lastError: any = null
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      return await operation()
+    } catch (error) {
+      lastError = error
+
+      if (!retryIf(error) || attempt === maxRetries - 1) {
+        throw error
+      }
+
+      onRetry(error, attempt + 1)
+
+      // Exponential backoff with jitter (±20%) to prevent thundering herd
+      const baseDelayMs = retryDelayMs * Math.pow(2, attempt)
+      const jitter = 0.8 + Math.random() * 0.4 // Random multiplier between 0.8 and 1.2
+      const delayMs = Math.round(baseDelayMs * jitter)
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+
+  throw lastError
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * `AbortSignal.any([signal, AbortSignal.timeout(ms)])` that fires on Node.
+ * `any` holds its sources weakly, so GC can collect an inline
+ * `AbortSignal.timeout` (an awaiting function keeps only the variables it reads
+ * later) and the deadline never fires (Node 22; Bun is unaffected). Here the
+ * timer's closure holds the controller, and with it its signal. Call `clear()`
+ * when the work is done.
+ */
+export function deadlineSignal(
+  ms: number,
+  signal?: AbortSignal,
+): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException('The operation timed out.', 'TimeoutError'),
+      ),
+    ms,
+  )
+  return {
+    signal: signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal,
+    clear: () => clearTimeout(timer),
+  }
+}
+
+/**
+ * Wraps a promise with a timeout
+ * @param promise The promise to wrap
+ * @param timeoutMs Timeout in milliseconds
+ * @param timeoutMessage Optional message for the timeout error
+ * @returns A promise that resolves with the result of the original promise or rejects with a timeout error
+ */
+/**
+ * The timer pair `withTimeout` waits on. Production uses the event loop.
+ * Narrower than `typeof setTimeout` so a test can pass a plain function
+ * (the Node timer overloads include `__promisify__`).
+ */
+export type TimeoutTimers = {
+  setTimeout(callback: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string = `Operation timed out after ${timeoutMs}ms`,
+  timers?: TimeoutTimers,
+): Promise<T> {
+  // Looked up at the call, not at import: a test that spies on clearTimeout,
+  // and the process fake clock, keep seeing the event loop. An explicit
+  // `timers` does not.
+  const active = timers ?? {
+    setTimeout: (callback: () => void, ms: number) =>
+      globalThis.setTimeout(callback, ms),
+    clearTimeout: (handle: unknown) => {
+      globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>)
+    },
+  }
+  let timeoutId: unknown
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = active.setTimeout(() => {
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+  })
+
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timeoutId !== undefined) {
+      active.clearTimeout(timeoutId)
+    }
+  }
+}
+
+/**
+ * {@link withTimeout} for callers that fail open: settles to `fallback`
+ * instead of rejecting when `timeoutMs` passes first. A rejection of `promise`
+ * before the deadline still rejects; to treat that as the fallback too, pass
+ * `promise.catch(() => fallback)`. The timer is cleared either way, and a
+ * late rejection after the fallback won is handled by the race, never
+ * reported as unhandled.
+ */
+export async function withTimeoutOr<T, F>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: F,
+): Promise<T | F> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+  const timeoutPromise = new Promise<F>((resolve) => {
+    timeoutId = setTimeout(() => resolve(fallback), timeoutMs)
+  })
+
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId)
+    }
+  }
+}
+
+/** Runs `run` over `items` with at most `concurrency` calls in flight (a
+ *  fraction rounds down, but never below one), taking items in order as calls
+ *  finish. After a rejection no further item starts; the calls already running
+ *  finish, then the first rejection is thrown. */
+export async function forEachConcurrently<T>(
+  items: readonly T[],
+  concurrency: number,
+  run: (item: T) => Promise<void>,
+): Promise<void> {
+  if (!(concurrency > 0))
+    throw new RangeError(`concurrency must be above 0, got ${concurrency}`)
+  let next = 0
+  let failure: { error: unknown } | undefined
+  const worker = async () => {
+    while (!failure && next < items.length) {
+      try {
+        await run(items[next++]!)
+      } catch (error) {
+        failure ??= { error }
+      }
+    }
+  }
+  await Promise.all(
+    Array.from(
+      {
+        length: Math.min(Math.max(1, Math.floor(concurrency)), items.length),
+      },
+      worker,
+    ),
+  )
+  if (failure) throw failure.error
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/util/__tests__/for-each-concurrently.test.ts` (10 matching lines):
+```
+import { describe, expect, it } from 'bun:test'
+
+import { forEachConcurrently } from '../promise'
+
+describe('forEachConcurrently', () => {
+  it('starts no further item after one rejects, and lets running ones finish first', async () => {
+    const started: number[] = []
+    const finished: number[] = []
+    let releaseSecond!: () => void
+    const second = new Promise<void>((r) => (releaseSecond = r))
+    let settled = false
+    const run = forEachConcurrently([1, 2, 3, 4, 5], 2, async (item) => {
+      started.push(item)
+      if (item === 1) throw new Error('boom')
+      await second
+      finished.push(item)
+    }).finally(() => (settled = true))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(settled).toBe(false)
+    releaseSecond()
+    await expect(run).rejects.toThrow('boom')
+    expect(started).toEqual([1, 2])
+```
+- File `common/src/constants/freebuff-models.ts` (4 matching lines):
+```
+// bills the 2x card, because DeepSeek still charges it. What is removed is
+  // only the decision to stop SERVING inside that window.
+  availability: 'always',
+  // No `unavailableFallback` since 2026-11-06: it named GPT-6 Luna until
+  // 2026-09-22, then GLM 5.3 Flash, which is now retired from the server
+  // catalog. It was inert while this row is `always`; should it close again,
+  // a pick lands on FALLBACK_FREEBUFF_MODEL_ID unless one is declared.
+  warning: FREEBUFF_AI_TRAINING_NOTICE,
+  dataUse: 'training',
+  // UNLIMITED again as of 2026-08-24, reversing the 2026-08-18 metering. Flash
+  // went into the daily pool on cost; what changed is that it now has a cheap lane to spend on.
+  // The Luminal lane carries Flash at a fraction of DeepSeek direct, and it was
+  // running far under its concurrency ceiling while most Flash sessions were
+  // refused a slot. Metering Flash by the premium pool throttles the demand
+  // that would fill that lane.
+  //
+  // The limited tier is a separate catalog (LIMITED_FREEBUFF_MODEL_IDS).
+  //
+  // What did NOT move with it, on purpose:
+  //  - FALLBACK_FREEBUFF_MODEL_ID stays MiMo. The fallback has to be available
+  //    at every hour and Flash is `off_peak_only`; non-premium is necessary for
+  //    that slot, not sufficient. (Flash is `always` again, and took the slot
+  //    on 2026-11-08, ahead of MiMo's retirement.)
+  //  - DEFAULT_FREEBUFF_MODEL_ID stays Luna. Which model leads the picker is a
+  //    product decision, not a consequence of the quota bucket.
+…
+export const FREEBUFF_INCLUDE_UNUSED_RATE_LIMITS_HEADER =
+  'x-freebuff-include-unused-rate-limits'
+/** Set by the CLI on its recurring active-session poll. The response keeps the
+ *  authoritative session state but omits quota snapshots the CLI already has
+ *  and does not need for its countdown. */
+export const FREEBUFF_COMPACT_SESSION_HEADER = 'x-freebuff-compact-session'
+/** Set to '1' by Freebuff Desktop to opt into multi-session mode (concurrent
+ *  per-tab sessions); absent for CLI/web, which keep one session per user. */
+export const FREEBUFF_MULTI_SESSION_HEADER = 'x-freebuff-multi-session'
+/** Set to '1' on a per-instance GET /session to mark it as a liveness beat: the
+ *  client is telling the server this tab is still there. Only a beat writes the
+ *  row's `last_seen_at`, and only a row with a `last_seen_at` can give up its
+ *  concurrency slot for going quiet — so a client that never beats keeps the
+ *  `expires_at`-only rule and is never dropped mid-window. */
+export const FREEBUFF_HEARTBEAT_HEADER = 'x-freebuff-heartbeat'
+/** How often a beating client re-beats. The server's liveness TTL is a multiple
+ *  of this (several missed beats), so a brief network blip never costs a live
+ *  tab its slot. */
+export const FREEBUFF_SESSION_HEARTBEAT_INTERVAL_MS = 45_000
+/** Set on POST /session to the instance id of the single-slot holder the caller
+ *  was just told about, meaning "end that tab's session and give me the slot"
+ *  (Desktop's "Use it here"). Liveness covers a holder that stopped beating, but
+ *  it cannot help when the holder is genuinely alive somewhere the user cannot
+ *  reach — another machine, or a window they have no way to close — so this is
+ *  the escape hatch that does not depend on us having modelled liveness right.
+…
+export type FreebuffWebAccessTier = FreebuffAccessTier | 'blocked'
+
+/** How many of a user's projects may have an agent RUNNING at the same time on
+ *  Freebuff Web/Cloud. Past the cap the take-over prompt appears, and taking
+ *  over stops only the longest-idle run.
+ *
+ *  STILL 1 — and raising it is a one-line change here ONLY once Freebuff Web is
+ *  on the per-tab (multi-session) free-session store. On the single-session
+ *  store the web surface uses today, `admitOrTakeOver` rotates
+ *  `active_instance_id` on EVERY `requestSession`, including a same-model live
+ *  reclaim (web/src/server/free-session/store.ts). So the moment a second
+ *  project admitted its session, the first project's in-flight turn would fail
+ *  its next completions call with `session_superseded` — concurrency that
+ *  silently kills the run the user is watching. Desktop already runs concurrent
+ *  per-tab sessions via `requestSession({ multiSession, instanceId })`; wiring
+ *  Web to the same path (session request header + `freebuff_multi_session` in
+ *  the runner's `codebuff_metadata`) is what unblocks 2.
+ *
+ *  Everything else is already cap-agnostic: rows are per (user, project) and
+ *  only `agent_running` ones count, so opening or reading a second project is
+ *  free at any cap — that part shipped 2026-08-12. */
+export const FREEBUFF_MAX_CONCURRENT_PROJECTS = 1
+
+/** Backstop on project creation for outer-region (limited-tier) Freebuff
+ *  Web users. A project the user still has consumes one slot — creations that
+```
+- File `evals/buffbench/pick-commits.ts` (3 matching lines):
+```
+baseUrl = baseUrl.replace('git@github.com:', 'https://github.com/')
+  }
+  return `${baseUrl}/commit/${sha}`
+}
+
+async function screenCommitsWithGpt5(
+  commits: CommitInfo[],
+  repoUrl: string,
+  repoPath: string,
+  clientSessionId: string,
+): Promise<FilteredCommit[]> {
+  const selectedCommits: FilteredCommit[] = []
+  const concurrency = 8
+
+  // Process each commit individually
+  async function processCommit(
+    commit: CommitInfo,
+    index: number,
+  ): Promise<FilteredCommit | null> {
+    console.log(
+      `Screening commit ${index + 1}/${commits.length}: ${commit.sha.substring(0, 8)}...`,
+    )
+
+    // Get detailed commit information including diffs
+    let diffs: CommitDiff[] = []
+…
+reason: selected.reason,
+        shortDescription: selected.shortDescription,
+      }
+    } catch (error) {
+      console.error(
+        `Error screening commit ${commit.sha.substring(0, 8)}:`,
+        error,
+      )
+      return null
+    }
+  }
+
+  // Process commits with limited concurrency using mapLimit
+  const results = await mapLimit(
+    commits,
+    concurrency,
+    async (commit: CommitInfo) => {
+      const index = commits.indexOf(commit)
+      return processCommit(commit, index)
+    },
+  )
+
+  results.forEach((result) => {
+    if (result) selectedCommits.push(result)
+  })
+
+  return selectedCommits
+}
+```
+- File `cli/src/__tests__/integration/credentials-storage.test.ts` (1 matching line):
+```
+const parsed = JSON.parse(fileContent)
+
+      // Verify file contains the last saved data (user-4)
+      expect(parsed.default.id).toBe('user-4')
+      expect(parsed.default.name).toBe('User 4')
+
+      // Verify no corrupted/partial data - JSON should be valid
+      expect(parsed).toHaveProperty('default')
+      expect(typeof parsed.default.authToken).toBe('string')
+    })
+
+    test('should handle read during write without corruption', () => {
+      // Since fs.writeFileSync is synchronous, there's no actual concurrency
+      // But we can verify that writes are atomic (no partial data)
+
+      // Save initial credentials
+      saveUserCredentials(TEST_USER)
+
+      // Read credentials
+      const loadedBefore = getUserCredentials()
+      expect(loadedBefore).not.toBeNull()
+      expect(loadedBefore!.id).toBe(TEST_USER.id)
+
+      // Save new credentials
+      const newUser: User = {
+```
+- File `common/src/__tests__/freebuff-desktop-sessions.test.ts` (1 matching line):
+```
+FREEBUFF_SOLAR_PRO_4_MODEL_ID,
+  FREEBUFF_WEB_PREMIUM_MODEL_IDS,
+} from '../constants/freebuff-models'
+import {
+  FREEBUFF_CLAUDE_HAIKU_55_CATALOG_KEY,
+  FREEBUFF_CLAUDE_HAIKU_55_MODEL_ID,
+  FREEBUFF_DESKTOP_UNCAPPED_TAB_LIMIT,
+  freebuffDesktopConcurrencyLimits,
+  freebuffDesktopModelTabLimit,
+  getFreebuffDesktopConcurrency,
+} from '../constants/freebuff-desktop-sessions'
+
+describe('Freebuff Desktop session concurrency', () => {
+  test('projects account ceilings', () => {
+    expect(freebuffDesktopConcurrencyLimits('full', false)).toEqual({
+      'slot-bound': 1,
+      'multi-tab': 3,
+    })
+    expect(freebuffDesktopConcurrencyLimits('limited', false)).toEqual({
+      'slot-bound': 1,
+      'multi-tab': 0,
+    })
+    expect(freebuffDesktopConcurrencyLimits('limited', true)).toEqual({
+      'slot-bound': 3,
+      'multi-tab': 8,
+```
+- File `common/src/constants/freebuff-desktop-sessions.ts` (1 matching line):
+```
+freebuffModelIdMatches,
+} from './freebuff-models'
+
+/**
+ * Claude Haiku 5.5 with full context, a catalog-only model: the server's
+ * sessions name it by model id, Desktop's catalog picker by row key. The
+ * 100k-context row (`fbc/claude-haiku-5.5-100k`) is a different model and
+ * stays multi-tab.
+ */
+export const FREEBUFF_CLAUDE_HAIKU_55_MODEL_ID = 'fbc/claude-haiku-5.5'
+export const FREEBUFF_CLAUDE_HAIKU_55_CATALOG_KEY = 'm-79293c5b7d'
+
+/*[freebuff product prompt text omitted]*/
+const FREEBUFF_DESKTOP_SLOT_BOUND_MODEL_IDS = [
+  // A product choice per model. Metered admits stopped pairing ambiguously on
+  // 2026-08-07, so being quota-metered no longer requires a slot; every other
+  // row runs multi-tab, each tab buying its own session. GPT-6 Luna, MiMo 2.6
+  // Pro and DeepSeek Flash fast mode sat here until 2026-10-14.
+  FREEBUFF_GEMINI_38_FLASH_MODEL_ID,
+  // GPT-6.1 Sol, the dearest row of all (2026-09-29), and Gemini 4 Argon on
+  // the same card (2026-10-13).
+  FREEBUFF_GPT_61_SOL_MODEL_ID,
+  FREEBUFF_GEMINI_4_ARGON_MODEL_ID,
+  // GPT-6.1 Terra (2026-10-26): one session a day, like Sol, so one tab.
+  FREEBUFF_GPT_61_TERRA_MODEL_ID,
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/util/__tests__/for-each-concurrently.test.ts`: "forEachConcurrently"; "starts no further item after one rejects, and lets running ones finish first"; "throws the rejection that happened first, not the first worker"; "refuses a concurrency that would run nothing, and rounds a fraction up to one"
+```
+import { describe, expect, it } from 'bun:test'
+import { forEachConcurrently } from '../promise'
+describe('forEachConcurrently', () => {
+  it('starts no further item after one rejects, and lets running ones finish first', async () => {
+    const started: number[] = []
+    const finished: number[] = []
+    let releaseSecond!: () => void
+    const second = new Promise<void>((r) => (releaseSecond = r))
+    let settled = false
+    const run = forEachConcurrently([1, 2, 3, 4, 5], 2, async (item) => {
+      started.push(item)
+      if (item === 1) throw new Error('boom')
+      await second
+      finished.push(item)
+    }).finally(() => (settled = true))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(settled).toBe(false)
+    releaseSecond()
+    await expect(run).rejects.toThrow('boom')
+    expect(started).toEqual([1, 2])
+    expect(finished).toEqual([2])
+  })
+  it("throws the rejection that happened first, not the first worker's", async () => {
+    const run = forEachConcurrently([1, 2], 2, async (item) => {
+      await new Promise((r) => setTimeout(r, item === 1 ? 20 : 1))
+      throw new Error(`err-${item}`)
+    })
+    await expect(run).rejects.toThrow('err-2')
+  })
+  it('refuses a concurrency that would run nothing, and rounds a fraction up to one', async () => {
+    for (const concurrency of [0, -1, Number.NaN])
+      await expect(
+        forEachConcurrently([1], concurrency, async () => {}),
+      ).rejects.toThrow(RangeError)
+    const ran: number[] = []
+    await forEachConcurrently([1, 2], 0.5, async (item) => void ran.push(item))
+    expect(ran).toEqual([1, 2])
+  })
+})
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/util/promise.ts b/common/src/util/promise.ts
+index 25cf81e0c..6bd0441e9 100644
+--- a/common/src/util/promise.ts
++++ b/common/src/util/promise.ts
+@@ -126,25 +126,58 @@ export async function withTimeout<T>(
+  * instead of rejecting when `timeoutMs` passes first. A rejection of `promise`
+  * before the deadline still rejects; to treat that as the fallback too, pass
+  * `promise.catch(() => fallback)`. The timer is cleared either way, and a
+  * late rejection after the fallback won is handled by the race, never
+  * reported as unhandled.
+  */
+ export async function withTimeoutOr<T, F>(
+   promise: Promise<T>,
+   timeoutMs: number,
+   fallback: F,
+ ): Promise<T | F> {
+   let timeoutId: ReturnType<typeof setTimeout> | undefined
+ 
+   const timeoutPromise = new Promise<F>((resolve) => {
+     timeoutId = setTimeout(() => resolve(fallback), timeoutMs)
+   })
+ 
+   try {
+     return await Promise.race([promise, timeoutPromise])
+   } finally {
+     if (timeoutId !== undefined) {
+       clearTimeout(timeoutId)
+     }
+   }
+ }
++
++/** Runs `run` over `items` with at most `concurrency` calls in flight (a
++ *  fraction rounds down, but never below one), taking items in order as calls
++ *  finish. After a rejection no further item starts; the calls already running
++ *  finish, then the first rejection is thrown. */
++export async function forEachConcurrently<T>(
++  items: readonly T[],
++  concurrency: number,
++  run: (item: T) => Promise<void>,
++): Promise<void> {
++  if (!(concurrency > 0))
++    throw new RangeError(`concurrency must be above 0, got ${concurrency}`)
++  let next = 0
++  let failure: { error: unknown } | undefined
++  const worker = async () => {
++    while (!failure && next < items.length) {
++      try {
++        await run(items[next++]!)
++      } catch (error) {
++        failure ??= { error }
++      }
++    }
++  }
++  await Promise.all(
++    Array.from(
++      {
++        length: Math.min(Math.max(1, Math.floor(concurrency)), items.length),
++      },
++      worker,
++    ),
++  )
++  if (failure) throw failure.error
++}
+
+```
