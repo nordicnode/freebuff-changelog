@@ -1,0 +1,187 @@
+diff --git a/common/src/sites/__tests__/publish.test.ts b/common/src/sites/__tests__/publish.test.ts
+index e84645a19..2e5e9a659 100644
+--- a/common/src/sites/__tests__/publish.test.ts
++++ b/common/src/sites/__tests__/publish.test.ts
+@@ -1,48 +1,50 @@
+ import { afterEach, expect, test } from 'bun:test'
+ import { existsSync, statSync } from 'node:fs'
+ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { delimiter, join, resolve } from 'node:path'
+ import { SitesClientError } from '../errors'
+ import { bundleSite } from '../local-files'
+ import {
+   operationFailureMessage,
+   operationFailureReason,
+   packageInvocation,
+   parseSitePreparationOutput,
+   prepareSiteLocally,
+   publishSite,
+   type SitePreparationResult,
+ } from '../publish'
+ import {
+   readSitePublishStream,
+   sitePublishFailureReason,
++  sitePublishAutoFixable,
+   sitePublishName,
+   sitePublishReasonToken,
+   sitePublishResponse,
+   type SitePublishEvent,
++  type SitePublishFailureCode,
+ } from '../publish-events'
+ 
+ const roots: string[] = []
+ afterEach(async () => {
+   await Promise.all(
+     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+   )
+ })
+ async function project(files: Record<string, string>) {
+   const root = await mkdtemp(join(tmpdir(), 'freebuff-publish-'))
+   roots.push(root)
+   for (const [path, content] of Object.entries(files)) {
+     await mkdir(join(root, path, '..'), { recursive: true })
+     await writeFile(join(root, path), content)
+   }
+   return root
+ }
+ 
+ const SITE = '8d0f7c62-4a5e-4b8a-9c1d-2e3f4a5b6c7d'
+ const prepared = (
+   result: Partial<SitePreparationResult> = {},
+ ): SitePreparationResult => ({
+   kind: 'static',
+   manifestPath: 'freebuff-sites-build/manifest.json',
+   usesAuth: false,
+@@ -747,25 +749,44 @@ test.skipIf(process.platform === 'win32')(
+       expect(result).toMatchObject({ kind: 'worker', storage: { d1: ['DB'], r2: [] } })
+       expect((await bundleSite(root, result.manifestPath!)).entrypoint).toBe('index.js')
+     })
+   },
+   60_000,
+ )
+ 
+ test('a failing build records its failure detail in freebuff-sites-build/build.log', async () => {
+   const root = await project({
+     'index.html': '<div id="app"></div>',
+     'node_modules/.keep': '',
+     'package.json': JSON.stringify({
+       name: 'broken-app',
+       devDependencies: { vite: '^6.0.0' },
+       scripts: { build: 'node -e "process.exit(1)" # vite build' },
+     }),
+   })
+   const failure = await prepareSiteLocally(root).catch((error: Error) => error)
+   expect(failure).toBeInstanceOf(Error)
+   expect((failure as Error).message).toContain('running the build script')
+   expect(sitePublishFailureReason((failure as Error).message)).toBe('failed_build_script')
+   const log = await readFile(join(root, 'freebuff-sites-build/build.log'), 'utf8')
+   expect(log).toContain('Publishing failed at running the build script')
+   expect(log).toContain('command failed')
+ })
++
++test('only the project’s own build or startup failing is handed to the agent to fix', () => {
++  const error = (code: SitePublishFailureCode, message: string, reason?: string) =>
++    ({ type: 'error' as const, code, message, ...(reason ? { reason } : {}) })
++  expect(sitePublishAutoFixable(error('build_failed', 'Publishing failed while running the build script. Inspect freebuff-sites-build/build.log in the project.'))).toBe(true)
++  expect(sitePublishAutoFixable(error('precheck_failed', 'Freebuff could not find a supported website in this project.'))).toBe(true)
++  expect(sitePublishAutoFixable(error('cloudflare_startup_failed', 'The Worker failed startup validation.', 'startup_node_builtin'))).toBe(true)
++  // A missing runtime or a time limit is not the code's to fix.
++  expect(sitePublishAutoFixable(error('precheck_failed', 'This project installs with Bun, but Bun was not found on PATH.'))).toBe(false)
++  expect(sitePublishAutoFixable(error('precheck_failed', 'Publishing needs Node.js 20.19 or newer in the workspace PATH.'))).toBe(false)
++  expect(sitePublishAutoFixable(error('build_failed', 'Publishing was cancelled or the build exceeded its 15-minute limit.'))).toBe(false)
++  // Refusals, limits, Cloudflare's own trouble and another chat's deploy never are.
++  expect(sitePublishAutoFixable(error('deploy_rejected', 'Your free hosting allowance includes 20 published sites.', 'sites_usage_limit'))).toBe(false)
++  expect(sitePublishAutoFixable(error('cloudflare_rate_limited', 'Cloudflare is rate limiting deployments.'))).toBe(false)
++  expect(sitePublishAutoFixable({ type: 'error', code: 'other_chat_deploy', message: 'Replace?', replace: { chatId: 'c', chatTitle: 't', url: 'https://x.page' } })).toBe(false)
++  expect(sitePublishAutoFixable({ type: 'error', message: 'No code from an older server.' })).toBe(false)
++  expect(sitePublishAutoFixable({ type: 'done', siteId: SITE, environment: 'preview', url: 'https://x.page' })).toBe(false)
++})
++
+diff --git a/common/src/sites/publish-events.ts b/common/src/sites/publish-events.ts
+index 4e69d533f..454dc9f4b 100644
+--- a/common/src/sites/publish-events.ts
++++ b/common/src/sites/publish-events.ts
+@@ -142,50 +142,82 @@ const FAILURE_MESSAGES: [start: string, reason: string][] = [
+   ['This chat’s workspace is unavailable.', 'workspace_unavailable'],
+   ['Sites is unavailable.', 'sites_unavailable'],
+   ['Publishing is unavailable', 'publishing_unavailable'],
+   ['Invalid publish request', 'invalid_request'],
+   ['Workspace closed during the request', 'workspace_closed'],
+   ['The workspace sign-in could not be verified', 'workspace_sign_in'],
+   ['The workspace account changed', 'workspace_account_changed'],
+ ]
+ 
+ /**
+  * Which step or check a failed publish names, for analytics only
+  * (`failure_reason` on `publish:failed`), never the message itself: one of
+  * Publish's own fixed messages above, else `other` (a Sites refusal's or
+  * Cloudflare's text, or a message this list does not know yet). Unlike
+  * `code`, it also reaches the page from Desktops whose Electron drops the code.
+  */
+ export function sitePublishFailureReason(message: string): string {
+   // ipcRenderer.invoke's wrapper around an error Electron's handler threw.
+   const text = message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '')
+   const step = /^(Publishing|Next\.js preparation) failed while (.+?)\. Inspect /.exec(text)
+   if (step)
+     return `${step[1] === 'Publishing' ? '' : 'next_'}failed_${PREPARATION_STEPS[step[2]!] ?? 'other_step'}`
+   return FAILURE_MESSAGES.find(([start]) => text.startsWith(start))?.[1] ?? 'other'
+ }
+ 
++/** Failures the project's own code causes, which the agent can change. */
++const AUTO_FIXABLE_CODES = new Set<SitePublishFailureCode>([
++  'build_failed',
++  'precheck_failed',
++  'cloudflare_startup_failed',
++])
++/** Of those, the ones the project cannot fix: the computer or workspace lacks a runtime, or a limit. */
++const NOT_THE_PROJECT = new Set([
++  'no_node',
++  'next_no_node',
++  'next_node_too_old',
++  'no_bun',
++  'build_time_limit',
++  'next_time_limit',
++  'program_not_sent',
++  'next_program_not_sent',
++])
++
++/**
++ * Whether a failed Publish press is the project's own build or startup failing
++ * in a way the agent can fix in the code, so the button asks the agent once
++ * and publishes again (useSitePublish `autoFix`). Never a refusal, a limit, a
++ * missing runtime or another chat's deploy.
++ */
++export function sitePublishAutoFixable(result: SitePublishResult): boolean {
++  if (result.type !== 'error' || result.replace || !result.code) return false
++  if (!AUTO_FIXABLE_CODES.has(result.code)) return false
++  return !NOT_THE_PROJECT.has(
++    result.reason ?? sitePublishFailureReason(result.message),
++  )
++}
++
+ /**
+  * A project's name as Publish's site name: trimmed and cut to the 80 UTF-16
+  * units `sites_create` and every Publish route accept (installed Desktops'
+  * Electron included), never inside a character. Projects allow 100.
+  */
+ export function sitePublishName(
+   name: string | null | undefined,
+ ): string | undefined {
+   let cut = name?.trim().slice(0, 80) ?? ''
+   if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
+   return cut.trim() || undefined
+ }
+ const STOPPED: SitePublishResult = {
+   type: 'error',
+   code: 'stopped',
+   message:
+     'Publishing stopped before it finished. Check deployment activity in Manage site, then try again.',
+ }
+ 
+ /** One NDJSON line per event; the stream ends after `done` or `error`. */
+ export function sitePublishResponse(
+   run: (
+     onEvent: (event: SitePublishEvent) => void,
+     signal: AbortSignal,
+   ) => Promise<unknown>,
