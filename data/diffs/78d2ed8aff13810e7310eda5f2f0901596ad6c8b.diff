@@ -1,0 +1,139 @@
+diff --git a/sdk/src/impl/__tests__/delegated-user-header.test.ts b/sdk/src/impl/__tests__/delegated-user-header.test.ts
+index 3d85389ed..82f862a43 100644
+--- a/sdk/src/impl/__tests__/delegated-user-header.test.ts
++++ b/sdk/src/impl/__tests__/delegated-user-header.test.ts
+@@ -141,50 +141,72 @@ describe('SDK delegated user headers', () => {
+     const rejections = [
+       '{"error":{"message":"The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek/deepseek-v4-flash.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}',
+       '{"error":{"message":"The model `gpt-5.6-lunaa` does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}',
+       '{"error":{"message":"foo/bar is not a valid model ID","code":400}}',
+       '{"error":{"code":404,"message":"models/gemini-9 is not found for API version v1beta, or is not supported for generateContent."}}',
+       '{"message":"Invalid model: mistral-hyper"}',
+       '{"error":{"message":"Model not found"}}',
+       '{"error":{"message":"The model \\"acme/fake-1\\" is not supported."}}',
+       '{"error":{"message":"model \'gpt-9\' was not found"}}',
+     ]
+     for (const body of rejections) expect(isByokModelIdRejection(body)).toBe(true)
+ 
+     const others = [
+       '{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}',
+       '{"error":{"message":"max_tokens is too large for this model. Tool calls not found in history."}}',
+       '<html><body>404 page not found</body></html>',
+       '',
+       // A capability refusal on a VALID model id is not a bad id.
+       '{"error":{"message":"model gpt-4o-mini: image input is not supported","type":"invalid_request_error"}}',
+       '{"error":{"message":"The model `deepseek-v4-flash` with tool_choice required is not supported."}}',
+       '{"error":{"message":"For model deepseek-chat, audio content is not supported"}}',
+     ]
+     for (const body of others) expect(isByokModelIdRejection(body)).toBe(false)
+   })
+ 
++  test('classifies a hostile provider body in linear time', () => {
++    // A BYOK user owns the provider, so the error body is theirs to choose.
++    // Before, 2,000 spaces after "model" took 2 s and 16 KB took minutes.
++    // The first fails fast without the fix; the rest would hang.
++    const hostile = [
++      'model' + ' '.repeat(1_500),
++      'model' + ' '.repeat(16_000),
++      '{"error":{"message":"model' + ' \t'.repeat(8_000) + 'x"}}',
++      ('model' + ' '.repeat(40) + 'x').repeat(400),
++    ]
++    for (const body of hostile) {
++      const started = performance.now()
++      expect(isByokModelIdRejection(body)).toBe(false)
++      expect(performance.now() - started).toBeLessThan(250)
++    }
++    expect(
++      isByokModelIdRejection(
++        '{"error":{"message":"The model   `gpt-9`\n\n  does not exist"}}',
++      ),
++    ).toBe(true)
++  })
++
+   test('names the configured model, never the upstream text, when the model id is rejected', () => {
+     const message = getByokProviderErrorMessage(400, {
+       model: 'deepseek/deepseek-v4-flash',
+       modelRejected: true,
+     })
+     expect(message).toContain('does not recognise the model ID "deepseek/deepseek-v4-flash"')
+     expect(message).toContain('HTTP 400')
+     // A rejection on a status that cannot mean "bad model" keeps its own copy.
+     expect(getByokProviderErrorMessage(401, { model: 'm', modelRejected: true })).toContain(
+       'rejected the API key',
+     )
+     // Unclassified 400s are unchanged.
+     expect(getByokProviderErrorMessage(400)).toBe(
+       'BYOK provider request failed (HTTP 400). Check the provider settings and retry.',
+     )
+   })
+ 
+   test('a provider 400 for an unknown model reaches the user as a model-id problem', async () => {
+     const upstreamCanary = 'provider-body-secret-canary'
+     globalThis.fetch = mock(async () => new Response(
+       JSON.stringify({ error: { message: `The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek/deepseek-v4-flash. ${upstreamCanary}` } }),
+       { status: 400, headers: { 'content-type': 'application/json' } },
+     )) as unknown as typeof fetch
+     const result = streamText({
+       model: getModelForRequest({
+diff --git a/sdk/src/impl/model-provider.ts b/sdk/src/impl/model-provider.ts
+index 1e62f054e..354a8ed61 100644
+--- a/sdk/src/impl/model-provider.ts
++++ b/sdk/src/impl/model-provider.ts
+@@ -198,51 +198,56 @@ export function redactProviderStream(
+         if (next.done) controller.close()
+         else controller.enqueue(next.value)
+       } catch (error) {
+         controller.error(sanitizeByokTransportError(error))
+       }
+     },
+     cancel() { return reader.cancel().catch(() => {}) },
+   })
+ }
+ 
+ /**
+  * Does this provider error body say the MODEL ID is wrong?
+  *
+  * A mistyped model is the most common BYOK 400/404, and the provider usually
+  * says so plainly — DeepSeek answers `The supported API model names are
+  * deepseek-flash, deepseek-v4-pro, but you passed deepseek/deepseek-v4-flash`,
+  * OpenAI and Groq `The model \`x\` does not exist`, OpenRouter `x is not a
+  * valid model ID`. Behind the fixed "request failed (HTTP 400). Check the
+  * provider settings" line a user cannot tell that from a malformed request
+  * (support email, 2026-09-23: a DeepSeek key that "always" failed on one model
+  * id and worked on another). The body is only CLASSIFIED here; its text never
+  * reaches the message, which is built from the connection's own model id.
+  */
+ export function isByokModelIdRejection(body: string): boolean {
+   if (!body) return false
+-  const text = body.slice(0, 16_384)
++  // The body is the provider's, so its owner can choose it. One character per
++  // whitespace run keeps the patterns' adjacent `\s*`/`\s+` from backtracking
++  // over a long run: 2,000 spaces after "model" held the event loop for 2 s.
++  const text = body
++    .slice(0, 16_384)
++    .replace(/\s{2,}/g, (run) => (run.includes('\n') ? '\n' : ' '))
+   return BYOK_MODEL_REJECTION_PATTERNS.some((pattern) => pattern.test(text))
+ }
+ 
+ /** Each names the MODEL as what is wrong, so an unrelated 400 that merely
+  *  mentions a model elsewhere in its body is not reclassified. */
+ const BYOK_MODEL_REJECTION_PATTERNS: readonly RegExp[] = [
+   /"code"\s*:\s*"model_not_found"/i,
+   // The model — optionally followed by ONE id token (bare, quoted or
+   // `models/…`) — is itself the subject: "The model `x` does not exist",
+   // "models/gemini-9 is not found", "Model not found". Anything between the id
+   // and the verdict means something else is what failed: "model x: image
+   // input is not supported" is a capability refusal on a valid id, and
+   // calling it a bad id would send the user to fix the wrong thing.
+   /\bmodels?\b\s*[:=]?\s*(?:`[^`\n]{1,120}`|'[^'\n]{1,120}'|\\?"[^"\n]{1,120}?\\?"|[\w./:@+-]{1,120})?\s+(?:is\s+|was\s+)?(?:does not exist|not exist|not found|not supported)\b/i,
+   /\b(?:invalid|unknown|no such|not a valid|unable to access) model\b/i,
+   /\bsupported (?:api )?model(?: name)?s? (?:are|is)\b/i,
+ ]
+ 
+ const MAX_MODEL_ID_IN_MESSAGE = 120
+ 
+ /** Only OpenRouter's explicit routing-policy refusals warrant account-settings advice.
+  * A generic "No endpoints found" can also mean a retired model or an outage. */
+ function isOpenRouterSettingsRejection(baseUrl: string, body: string): boolean {
+   try {
+     const url = new URL(baseUrl)
