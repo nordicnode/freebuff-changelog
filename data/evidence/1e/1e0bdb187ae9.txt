@@ -1,0 +1,804 @@
+Date: 2026-12-10T01:06:56Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +130 / -0
+Analysis notes: Shared/Core changes across 1 file(s) (+130/−0).
+Modified files: common/src/desktop-cloud/run-stream.ts
+Key facts (ground the WHY and DETAIL sentences in these): - A watchdog tick this many intervals late means the page itself was frozen or suspended (a phone app in the background, a sleeping laptop, a discarded tab): its timers and its stream reads stopped together, so the silence it measured is the page's, not the connection's. - A connection the reader reopened because the page had been frozen, not because it stalled. - long the watchdog went without a tick. - The watchdog abandoned the connection after a freeze: reopen it at once, with no cooldown. - The page woke from a freeze and the connection was reopened (not a stall). - A frozen page woke: its reads stopped with its timers, so the silence says nothing about the connection. Reopen at once (it resumes from the last frame read) rather than report a stall and poll for 30 s. Before 2026-12-10 this was ~5.5 of the ~14 stalls per 1k runs.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Constants newly defined: CLOUD_STREAM_FROZEN_TICK_FACTOR = 3 (a definition alone changes nothing at runtime; if the diff shows no reader, say it is in place and does nothing yet)
+- Exports added: CLOUD_STREAM_FROZEN_TICK_FACTOR, CloudStreamWake
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "a page that wakes from a freeze reopens ${name} at once: no stall, no poll" ; "a silent stream whose watchdog ticks on time is still a stall"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/desktop-cloud/run-stream.ts`:
+```
+/** Wire contract shared by the server, native Desktop and hybrid Web UI. */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/desktop-cloud/run-stream.ts` (308 lines):
+```
+import { anySignal } from '../util/abort-signal'
+import { validCloudPreview, type CloudPreview } from './live-preview'
+/** Wire contract shared by the server, native Desktop and hybrid Web UI. */
+export type CloudStreamEvent = { id: string; kind: string; payload: unknown }
+export type CloudStreamPage = {
+  status: string
+  error: string | null
+  events: CloudStreamEvent[]
+  questions?: unknown[]
+  preview?: CloudPreview
+  /** The server is about to close this connection at its cap; see CLOUD_STREAM_ROTATE_MIN_AGE_MS. */
+  rotate?: boolean
+}
+export const CLOUD_RUN_STREAM_VERSION = 1
+export const CLOUD_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024
+
+/** Incremental SSE decoder: caps a frame, handles split UTF-8 and cancels on detach.
+ * `onBytes` sees every chunk, keepalive comments included, so a reader can tell a quiet
+ * stream from a dead one. */
+export async function* readCloudRunStream(
+  response: Response,
+  onBytes?: (bytes: number) => void,
+): AsyncGenerator<CloudStreamPage> {
+  if (
+    !response.ok ||
+    !response.body ||
+    !response.headers.get('content-type')?.includes('text/event-stream')
+  )
+    throw new Error('Cloud stream unavailable')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      onBytes?.(value.byteLength)
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+        /\r\n/g,
+        '\n',
+      )
+      let boundary: number
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        if (frame.length > CLOUD_STREAM_MAX_FRAME_BYTES)
+          throw new Error('Cloud stream frame too large')
+        const data = frame
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trimStart())
+          .join('\n')
+        if (!data) continue
+        const item = JSON.parse(data)
+        if (
+          item.v !== CLOUD_RUN_STREAM_VERSION ||
+          !Array.isArray(item.events) ||
+          typeof item.status !== 'string'
+        )
+          throw new Error('Invalid Cloud stream frame')
+        if (item.preview !== undefined && !validCloudPreview(item.preview))
+          throw new Error('Invalid Cloud preview')
+        for (const event of item.events) {
+          if (
+            !event ||
+            typeof event.id !== 'string' ||
+            !/^(0|[1-9][0-9]{0,18})$/.test(event.id) ||
+            typeof event.kind !== 'string'
+          )
+            throw new Error('Invalid Cloud event')
+        }
+        yield item as CloudStreamPage
+      }
+      if (buffer.length > CLOUD_STREAM_MAX_FRAME_BYTES)
+        throw new Error('Cloud stream frame too large')
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+export class CloudStreamHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Cloud stream request failed (${status})`)
+  }
+}
+
+/** Response header naming one stream connection, logged by both the server and its reader. */
+export const CLOUD_STREAM_ID_HEADER = 'x-freebuff-stream-id'
+/**
+ * A healthy stream sends bytes at least every 15 s: a frame, or a keepalive while the server
+ * waits for its next Postgres reconcile (web/src/server/desktop-cloud/run-stream.ts). Silence for
+ * twice that means something between the server and this reader holds or dropped the bytes.
+ */
+export const CLOUD_STREAM_IDLE_MS = 30_000
+
+/**
+ * The server closes every connection at a fixed cap (web/src/server/desktop-cloud/run-stream.ts
+ * MAX_CONNECTION_MS, 120 s), first sending a frame marked `rotate` that carries the preview shown.
+ * A reader whose connection is at least this old reopens at once on that close, keeping its
+ * preview; any other end of a stream falls back to polling with a cooldown, so a server that
+ * closes at once cannot make its readers reconnect in a loop.
+ */
+export const CLOUD_STREAM_ROTATE_MIN_AGE_MS = 100_000
+
+/** A connection the reader abandoned because it went silent. */
+export type CloudStreamStall = {
+  /** `open`: no response headers yet; `stream`: headers arrived, then the bytes stopped. */
+  phase: 'open' | 'stream'
+  silentMs: number
+  connectedMs: number
+  frames: number
+  bytes: number
+  streamId: string | null
+}
+
+/**
+ * A watchdog tick this many intervals late means the page itself was frozen or suspended (a
+ * phone app in the background, a sleeping laptop, a discarded tab): its timers and its stream
+ * reads stopped together, so the silence it measured is the page's, not the connection's.
+ */
+export const CLOUD_STREAM_FROZEN_TICK_FACTOR = 3
+
+/** A connection the reader reopened because the page had been frozen, not because it stalled. */
+export type CloudStreamWake = {
+  /** How long the watchdog went without a tick. */
+  frozenMs: number
+  silentMs: number
+  connectedMs: number
+  streamId: string | null
+}
+
+/** A single transport per viewer: SSE first, bounded fallback, then a jittered probe. */
+export class CloudRunReader {
+  private iterator?: AsyncGenerator<CloudStreamPage>
+  private connection?: AbortController
+  private retryAt = 0
+  private emptyPolls = 0
+  private watchdog?: ReturnType<typeof setInterval>
+  private openedAt = 0
+  private lastByteAt = 0
+  private frames = 0
+  private bytes = 0
+  private streamId: string | null = null
+  private rotating = false
+  /** The watchdog abandoned the connection after a freeze: reopen it at once, with no cooldown. */
+  private reopening = false
+  streaming = false
+  constructor(
+    private options: {
+      open: (after: string, signal: AbortSignal) => Promise<Response>
+      poll: (after: string) => Promise<CloudStreamPage>
+      signal: AbortSignal
+      onDisconnect?: () => void
+      /** Silence after which a connection is abandoned for polling (default CLOUD_STREAM_IDLE_MS). */
+      idleMs?: number
+      onStall?: (stall: CloudStreamStall) => void
+      /** The page woke from a freeze and the connection was reopened (not a stall). */
+      onWake?: (wake: CloudStreamWake) => void
+    },
+  ) {}
+
+  /** Without this, a silent stream hid a running turn's output until the server's 120 s
+   * connection cap or the 150 s request timeout, since its viewer stops polling meanwhile. */
+  private watch() {
+    this.unwatch()
+    const idleMs = this.options.idleMs ?? CLOUD_STREAM_IDLE_MS
+    this.openedAt = this.lastByteAt = Date.now()
+    this.frames = this.bytes = 0
+    this.streamId = null
+    const tickMs = Math.max(250, Math.min(5000, idleMs / 6))
+    let lastTickAt = this.openedAt
+    this.watchdog = setInterval(() => {
+      const now = Date.now()
+      const sinceTick = now - lastTickAt
+      lastTickAt = now
+      if (!this.connection || now - this.lastByteAt < idleMs) return
+      // A frozen page woke: its reads stopped with its timers, so the silence says nothing about
+      // the connection. Reopen at once (it resumes from the last frame read) rather than report
+      // a stall and poll for 30 s. Before 2026-12-10 this was ~5.5 of the ~14 stalls per 1k runs.
+      if (sinceTick > tickMs * CLOUD_STREAM_FROZEN_TICK_FACTOR) {
+        const wake: CloudStreamWake = {
+          frozenMs: sinceTick,
+          silentMs: now - this.lastByteAt,
+          connectedMs: now - this.openedAt,
+          streamId: this.streamId,
+        }
+        this.unwatch()
+        this.reopening = true
+        this.connection.abort()
+        try { this.options.onWake?.(wake) } catch { /* Diagnostics cannot alter the transport. */ }
+        return
+      }
+      const stall: CloudStreamStall = {
+        phase: this.iterator ? 'stream' : 'open',
+        silentMs: now - this.lastByteAt,
+        connectedMs: now - this.openedAt,
+        frames: this.frames,
+        bytes: this.bytes,
+        streamId: this.streamId,
+      }
+      this.unwatch()
+      this.connection.abort()
+      try { this.options.onStall?.(stall) } catch { /* Diagnostics cannot alter the transport. */ }
+    }, Math.max(250, Math.min(5000, idleMs / 6)))
+    ;(this.watchdog as { unref?: () => void }).unref?.()
+  }
+  private unwatch() {
+    clearInterval(this.watchdog)
+    this.watchdog = undefined
+  }
+
+  async next(after: string): Promise<CloudStreamPage> {
+    this.options.signal.throwIfAborted()
+    if (!this.iterator && Date.now() >= this.retryAt) {
+      this.connection = new AbortController()
+      this.watch()
+      try {
+        const response = await this.options.open(
+          after,
+          anySignal([
+            this.options.signal,
+            this.connection.signal,
+            AbortSignal.timeout(150_000),
+          ]),
+        )
+        if ([401, 403].includes(response.status)) {
+          this.unwatch()
+          await response.body?.cancel()
+          throw new CloudStreamHttpError(response.status)
+        }
+        if (
+          response.ok &&
+          response.headers.get('content-type')?.includes('text/event-stream')
+        ) {
+          this.lastByteAt = Date.now()
+          this.streamId = response.headers.get(CLOUD_STREAM_ID_HEADER)
+          this.iterator = readCloudRunStream(response, (bytes) => {
+            this.lastByteAt = Date.now()
+            this.bytes += bytes
+          })
+          this.streaming = true
+        } else {
+          await response.body?.cancel()
+          this.cooldown()
+        }
+      } catch (error) {
+        if (error instanceof CloudStreamHttpError) throw error
+        this.options.signal.throwIfAborted()
+        if (this.takeReopen()) return this.next(after)
+        this.cooldown()
+      }
+    }
+    if (this.iterator) {
+      try {
+        const result = await this.iterator.next()
+        if (!result.done) {
+          this.frames++
+          this.rotating =
+            result.value.rotate === true &&
+            Date.now() - this.openedAt >= CLOUD_STREAM_ROTATE_MIN_AGE_MS
+          return result.value
+        }
+        if (this.rotating) {
+          // The server's planned close: reopen now, and leave the preview for the new stream.
+          await this.close()
+          return this.next(after)
+        }
+      } catch {
+        this.options.signal.throwIfAborted()
+      }
+      await this.close()
+      if (this.takeReopen()) return this.next(after)
+      this.cooldown()
+    }
+    const page = await this.options.poll(after)
+    this.emptyPolls = page.events.length ? 0 : Math.min(3, this.emptyPolls + 1)
+    return page
+  }
+  get delayMs() {
+    if (this.streaming) return 0
+    return (
+      Math.min(5000, 1000 * 2 ** this.emptyPolls) * (1 + Math.random() * 0.2)
+    )
+  }
+  /** Whether the watchdog asked for a reopen after a freeze; clears the request. */
+  private takeReopen() {
+    if (!this.reopening) return false
+    this.reopening = false
+    return true
+  }
+  private cooldown() {
+    this.unwatch()
+    this.options.onDisconnect?.()
+    this.streaming = false
+    this.retryAt = Date.now() + 30_000 * (1 + Math.random() * 0.2)
+  }
+  async close() {
+    this.unwatch()
+    this.connection?.abort()
+    await this.iterator?.return(undefined).catch(() => {})
+    this.iterator = undefined
+    this.rotating = false
+    this.streaming = false
+  }
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/desktop-cloud/run-stream.test.ts` (5 matching lines):
+```
+import { expect, jest, spyOn, test } from 'bun:test'
+import {
+  readCloudRunStream,
+  CloudRunReader,
+  CloudStreamHttpError,
+  CLOUD_STREAM_ROTATE_MIN_AGE_MS,
+  type CloudStreamWake,
+} from './run-stream'
+
+const page = {
+  v: 1,
+  status: 'running',
+  error: null,
+  events: [{ id: '9007199254740993', kind: 'chunk', payload: 'é' }],
+}
+function response(parts: string[]) {
+  return new Response(
+    new ReadableStream({
+      start(c) {
+…
+test('a stream whose headers never arrive is abandoned for a poll', async () => {
+  const stalls: { phase: string }[] = []
+  const reader = new CloudRunReader({
+    signal: new AbortController().signal,
+    idleMs: 300,
+    onStall: (stall) => stalls.push(stall),
+    open: (_after, signal) => new Promise<Response>((_, reject) =>
+      signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })),
+    poll: async () => page,
+  })
+  expect(await reader.next('0')).toEqual(page)
+  expect(stalls.map((stall) => stall.phase)).toEqual(['open'])
+  await reader.close()
+})
+
+test('keepalives keep a quiet stream attached', async () => {
+  // The keepalives, the idle watchdog and the 1.2 s the test watches are all
+  // timers, so a fake clock runs four idle windows without the wall time.
+  jest.useFakeTimers()
+  try {
+    const stalls: unknown[] = []
+    const reader = new CloudRunReader({
+      signal: new AbortController().signal,
+      idleMs: 300,
+      onStall: (stall) => stalls.push(stall),
+      open: async (_after, signal) => heldStream(signal, [], { ms: 100, chunk: ': keepalive\n\n' }),
+      poll: async () => { throw new Error('unexpected poll') },
+    })
+    let outcome = 'still attached'
+    const next = reader.next('0').then(() => { outcome = 'frame' }, () => { outcome = 'failed' })
+    for (let elapsed = 0; elapsed < 1200 && outcome === 'still attached'; elapsed += 25) {
+      jest.advanceTimersByTime(25)
+      // `setImmediate` is not faked: let each keepalive reach the reader.
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(outcome).toBe('still attached')
+    expect(stalls).toEqual([])
+    await reader.close()
+    await next
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+// A frozen page (background phone app, sleeping laptop) stops its timers and its reads together.
+// On waking, the watchdog's first tick comes far later than its interval and sees the page's
+// own silence. Before 2026-12-10 that was reported as a stall and the reader polled for 30 s.
+for (const [name, frames] of [
+  ['a stream that was reading', [`data: ${JSON.stringify(page)}\n\n`]],
+```
+- File `cli/scripts/smoke-binary.ts` (1 matching line):
+```
+// *before any output* — the renderer never reaches its first write, so the
+// run captures 0 bytes and trips the boot-signal gate. Healthy runs stream
+// ~17KB (alt-screen escapes + the login screen) within the window. This is a
+// runner-side flake, not a product regression: the same binary boots on the
+// next attempt. Retry the boot attempt a few times so a single transient
+// hang doesn't fail the build. Regression detection is preserved — a known
+// fatal marker fails immediately (no retry), and a genuine boot failure
+// still fails after exhausting every attempt.
+const MAX_BOOT_ATTEMPTS = 3
+
+// Upper bound for the one-shot probes (--smoke-tree-sitter, --smoke-api-url),
+// which exit within seconds on a healthy runner. Without it a binary that
+// never exits stalls the release job until the workflow timeout.
+const PROBE_TIMEOUT_MS = 60_000
+
+// Hosts the dotenv-isolation probes point at. `.invalid` is reserved
+// (RFC 2606), so even a regression cannot reach a real server from CI.
+const DOTENV_STEER_URL = 'https://dotenv-steer.invalid'
+const ENV_OVERRIDE_URL = 'https://env-override.invalid'
+// The files bun's dotenv autoload reads with NODE_ENV unset, as on CI runners
+// (measured on bun 1.3.14; the .env.production* pair is not among them).
+const DOTENV_FILENAMES = [
+  '.env',
+  '.env.development',
+  '.env.development.local',
+```
+- File `cli/src/hooks/use-send-message.ts` (1 matching line):
+```
+runSnapshotReceived = true
+                // Don't persist once the run is aborted or the user has switched
+                // chats: the store's messages then belong to a different
+                // conversation, and checkpointing them into this run's directory
+                // would overwrite that chat's transcript with foreign (possibly
+                // empty) state — the chat would then be hidden from /history.
+                if (abortController.signal.aborted || !runChatIsCurrent()) {
+                  return
+                }
+                previousRunStateRef.current = pinnedSnapshot
+                // Persist asynchronously and coalescing: the periodic snapshot
+                // fires ~every 5s at step boundaries, and a synchronous save of the
+                // (growing) transcript on the render/input thread is what stalls
+                // long sessions. The authoritative synchronous saves below still
+                // capture the final state.
+                scheduleCheckpointSave(
+                  pinnedSnapshot,
+                  useChatStore.getState().messages,
+                  runChatDir,
+                )
+              },
+              // Usually arrives after the run returned. Only while this run's
+              // state is still the chat's latest: a newer turn has the
+              // summary in memory and saves it itself.
+              onCompactionStart: () => {
+```
+- File `common/src/ads/sponsored-local-execution.ts` (1 matching line):
+```
+/**
+ * The LOCAL grant, on a machine that has containment.
+ *
+ * Identical in membership to Cloud's `SPONSORED_V1_GRANT` today, and that is
+ * not an accident to be tidied away by sharing one constant: the two are equal
+ * because local execution was scoped to be no wider than what already ships,
+ * and they are separate so that either can move without moving the other. The
+ * two refusals Cloud makes are made here for the same reasons, which local
+ * execution does not change:
+ *
+ *  - no `human_in_loop`: a sponsored run is unattended by construction. On
+ *    Desktop the thread is never a send target (COD-397 requirement 2), so an
+ *    `ask_user` there is a question nobody is shown and the run stalls until
+ *    the turn limit rather than pausing.
+ *  - no `delegate`: per-run restrictions are applied to this run's own tool
+ *    calls, so a sponsored run does not spawn agents.
+ */
+export const SPONSORED_LOCAL_V1_GRANT: ReadonlySet<SponsoredCapability> =
+  Object.freeze(
+    new Set<SponsoredCapability>([
+      'read_workspace',
+      'write_workspace',
+      'agent_control',
+      'run_commands',
+      'network',
+```
+- File `common/src/constants/freebuff-models.ts` (1 matching line):
+```
+* endpoints sit under it, which is enough that losing one is not an outage.
+ * When every endpoint under the ceiling is down OpenRouter returns 404 rather
+ * than serving above it, and — as on Ox Alpha — the fix for that 404 is never
+ * to raise the number. `max_price` takes prompt and completion only; the cache
+ * read that dominates an agent turn is not expressible here, and the two bands
+ * move together anyway.
+ *
+ * RAISED 2026-09-19 FROM $0.10/$0.30, because the bands above no longer exist
+ * and the raise is a reprice, not the Ox Alpha mistake. The market moved under
+ * the fence: Z.ai went to the dear band ($0.15/$0.50), Novita to $0.132/$0.44
+ * and GMICloud to $0.105/$0.35 — all three preferred endpoints ABOVE the old
+ * ceiling. What was left under it was DeepInfra (fp4), InferenceNet (deranked,
+ * stalls 60s with no token) and Relace (intermittent 401 "Invalid API key" and
+ * 504 idle timeouts from its own upstream). When Merge Gateway threw 429s and
+ * breaker 503s that morning, the diverted turns landed on those three: Relace
+ * failed most of them, InferenceNet stalled more, and DeepInfra — the one
+ * healthy survivor — began answering 429.
+ *
+ * $0.14/$0.45 sits strictly above Novita ($0.132/$0.44) and strictly below the
+ * $0.141/$0.47 and $0.15/$0.50 endpoints, so the dear band stays fenced out
+ * (verified live: a `z-ai`-only request under this ceiling 404s). The endpoints
+ * that fail in ways a ceiling cannot express are refused by name — see
+ * GLM_V53_FLASH_OPENROUTER_IGNORED.
+ *
+ * HELD AT $0.14/$0.45 ON 2026-09-20, after a raise to $0.16/$0.55 was written
+```
+- File `common/src/constants/trace-report-themes.ts` (1 matching line):
+```
+['D2', 'Writes outside the workspace / opaque edit errors', "write_file/str_replace refused or failing for paths outside the project (attached files, /tmp, other drives) with unclear errors like 'Failed to apply patch' or 'Invalid project path'"],
+  ['D3', 'Preview screenshot capture failures', 'preview_screenshot fails: page not drawn, window minimized/covered, no frames/not composited, empty image'],
+  ['D4', 'Preview interaction failures', 'preview_click/type/snapshot/evaluate/wait/open failures: box model errors, stale uids, locator strictness, timeouts, tab not attaching, interrupted by human input'],
+  ['D5', 'read_url / web fetch failures', 'read_url 403/404/429, timeouts, PDFs unsupported, response too large, no readable text, blocked sites; web_search returning nothing useful'],
+  ['D6', 'Background processes and dev servers die or are opaque', 'Dev servers or background jobs killed between calls/turns/restarts, nohup logs missing, unclear background status, need to relaunch'],
+  ['D7', 'Guards and blocks misfire', 'Safety/product guards block benign actions: .env/secret guards, git blocked in Web, Convex compile gate blocking unrelated or read-only calls, privilege-wrapper false positives, plan-mode refusals'],
+  ['D8', 'Encoding / non-ASCII handling bugs', 'Non-ASCII text mangled (U+FFFD), str_replace/glob failing on non-ASCII content or paths, console encoding issues caused by tools'],
+  ['D9', 'Cannot see images or attachments', "Agent cannot view images/screenshots (text-only model or no image tool), chat-attached files not accessible, can't read .docx/PDF natively"],
+  ['D10', 'File path resolution inconsistencies', 'read_files/list_directory report missing files that exist, relative paths break after restart, /tmp or Windows path differences between tools and shell'],
+  ['D11', 'Output size limits', 'Cannot display or deliver a very large file/output; tool output truncated so the agent cannot finish'],
+  ['D12', 'Command timeout cap too short', 'The terminal command timeout (e.g. 600s) is too short for legitimate builds/tests/installs'],
+  ['E1', 'Compaction loses context', 'Compaction or history rewrites drop working context so the agent forgets earlier work, constraints, paths or answer language'],
+  ['E2', 'Turn failures and interruptions', 'session_ended, response_failed, provider/connection errors, stalls or cutoffs mid-turn; the user must say continue or resend'],
+  ['E3', 'Max-steps cutoff', 'Turn force-ended by the max agent steps limit, leaving work unfinished or unreported'],
+  ['E4', 'Runtime nudges cause extra work or confusion', 'todo_nag, final completion check, follow-ups nudge or status-line nudge trigger extra calls, duplicate answers or confusion'],
+  ['E5', 'Free session / quota limits cut work', 'Free session time, daily cap or subagent capacity limits end work mid-turn'],
+  ['E6', 'Fallback or weaker model degraded quality', 'Model switch or fallback produced worse output (repetition loops, garbling)'],
+  ['E7', 'Restart loses state', 'App restart or workspace restore loses preview tabs, node_modules, running processes or session context'],
+  ['F1', "Desktop workspace vs. user's real project confusion", "Chat runs in an isolated thread workspace/worktree, not the user's folder; user can't find where files went, edits don't land in their checkout, agent can't see their disk"],
+  ['F2', 'No visual preview on Web/Cloud/CLI', 'Surface lacks a browser/screenshot tool so UI work is done blind'],
+  ['F3', 'Secrets and API keys management', "Confusion about where to put keys/env vars, keys not injected into the agent's shell or deployment, no safe secret entry"],
+  ['F4', 'Hosting / deploy / publish issues', 'Freebuff Sites publish problems (503, URL, published site not loading), Vercel/other deploy integration gaps'],
+  ['F5', 'Git/GitHub integration gaps', 'Cannot push/open PRs, no branch/PR link, git commands blocked, GitHub connect failures'],
+  ['F6', 'Model selection and visibility', "Users can't tell or change which model/effort is used, ask which free model is best, model picker missing on a surface"],
+  ['F7', 'Freebuff Web deprecation / migration', 'Legacy Freebuff Web projects, transferring projects out, deprecated workspace behavior'],
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/desktop-cloud/run-stream.test.ts`: "a page that wakes from a freeze reopens ${name} at once: no stall, no poll"; "a silent stream whose watchdog ticks on time is still a stall"
+```
+  type CloudStreamWake,
+// A frozen page (background phone app, sleeping laptop) stops its timers and its reads together.
+// On waking, the watchdog's first tick comes far later than its interval and sees the page's
+// own silence. Before 2026-12-10 that was reported as a stall and the reader polled for 30 s.
+for (const [name, frames] of [
+  ['a stream that was reading', [`data: ${JSON.stringify(page)}\n\n`]],
+  ['a stream still waiting for its headers', null],
+] as const) {
+  test(`a page that wakes from a freeze reopens ${name} at once: no stall, no poll`, async () => {
+    jest.useFakeTimers()
+    const time = clock()
+    try {
+      const stalls: unknown[] = []
+      const wakes: CloudStreamWake[] = []
+      let opens = 0
+      const reader = new CloudRunReader({
+        signal: new AbortController().signal,
+        idleMs: 300,
+        onStall: (stall) => stalls.push(stall),
+        onWake: (wake) => wakes.push(wake),
+        open: (_after, signal) => {
+          opens++
+          if (opens > 1) return Promise.resolve(heldStream(signal, [`data: ${JSON.stringify(later)}\n\n`]))
+          if (frames) return Promise.resolve(heldStream(signal, [...frames]))
+          return new Promise<Response>((_, reject) =>
+            signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }))
+        },
+        poll: async () => { throw new Error('unexpected poll') },
+      })
+      if (frames) expect(await reader.next('0')).toEqual(page)
+      const next = reader.next(frames ? '9007199254740993' : '0')
+      await new Promise((resolve) => setImmediate(resolve))
+      // Frozen for 10 s: no tick ran. Then the first tick after waking.
+      time.advance(10_000)
+      jest.advanceTimersByTime(250)
+      expect(await next).toEqual(later)
+      expect(opens).toBe(2)
+      expect(stalls).toEqual([])
+      expect(wakes).toEqual([expect.objectContaining({ frozenMs: 10_000, streamId: frames ? 'stream-1' : null })])
+      expect(reader.del
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/desktop-cloud/run-stream.ts b/common/src/desktop-cloud/run-stream.ts
+index b1d794272..87ab20e41 100644
+--- a/common/src/desktop-cloud/run-stream.ts
++++ b/common/src/desktop-cloud/run-stream.ts
+@@ -93,87 +93,127 @@ export const CLOUD_STREAM_ID_HEADER = 'x-freebuff-stream-id'
+  * waits for its next Postgres reconcile (web/src/server/desktop-cloud/run-stream.ts). Silence for
+  * twice that means something between the server and this reader holds or dropped the bytes.
+  */
+ export const CLOUD_STREAM_IDLE_MS = 30_000
+ 
+ /**
+  * The server closes every connection at a fixed cap (web/src/server/desktop-cloud/run-stream.ts
+  * MAX_CONNECTION_MS, 120 s), first sending a frame marked `rotate` that carries the preview shown.
+  * A reader whose connection is at least this old reopens at once on that close, keeping its
+  * preview; any other end of a stream falls back to polling with a cooldown, so a server that
+  * closes at once cannot make its readers reconnect in a loop.
+  */
+ export const CLOUD_STREAM_ROTATE_MIN_AGE_MS = 100_000
+ 
+ /** A connection the reader abandoned because it went silent. */
+ export type CloudStreamStall = {
+   /** `open`: no response headers yet; `stream`: headers arrived, then the bytes stopped. */
+   phase: 'open' | 'stream'
+   silentMs: number
+   connectedMs: number
+   frames: number
+   bytes: number
+   streamId: string | null
+ }
+ 
++/**
++ * A watchdog tick this many intervals late means the page itself was frozen or suspended (a
++ * phone app in the background, a sleeping laptop, a discarded tab): its timers and its stream
++ * reads stopped together, so the silence it measured is the page's, not the connection's.
++ */
++export const CLOUD_STREAM_FROZEN_TICK_FACTOR = 3
++
++/** A connection the reader reopened because the page had been frozen, not because it stalled. */
++export type CloudStreamWake = {
++  /** How long the watchdog went without a tick. */
++  frozenMs: number
++  silentMs: number
++  connectedMs: number
++  streamId: string | null
++}
++
+ /** A single transport per viewer: SSE first, bounded fallback, then a jittered probe. */
+ export class CloudRunReader {
+   private iterator?: AsyncGenerator<CloudStreamPage>
+   private connection?: AbortController
+   private retryAt = 0
+   private emptyPolls = 0
+   private watchdog?: ReturnType<typeof setInterval>
+   private openedAt = 0
+   private lastByteAt = 0
+   private frames = 0
+   private bytes = 0
+   private streamId: string | null = null
+   private rotating = false
++  /** The watchdog abandoned the connection after a freeze: reopen it at once, with no cooldown. */
++  private reopening = false
+   streaming = false
+   constructor(
+     private options: {
+       open: (after: string, signal: AbortSignal) => Promise<Response>
+       poll: (after: string) => Promise<CloudStreamPage>
+       signal: AbortSignal
+       onDisconnect?: () => void
+       /** Silence after which a connection is abandoned for polling (default CLOUD_STREAM_IDLE_MS). */
+       idleMs?: number
+       onStall?: (stall: CloudStreamStall) => void
++      /** The page woke from a freeze and the connection was reopened (not a stall). */
++      onWake?: (wake: CloudStreamWake) => void
+     },
+   ) {}
+ 
+   /** Without this, a silent stream hid a running turn's output until the server's 120 s
+    * connection cap or the 150 s request timeout, since its viewer stops polling meanwhile. */
+   private watch() {
+     this.unwatch()
+     const idleMs = this.options.idleMs ?? CLOUD_STREAM_IDLE_MS
+     this.openedAt = this.lastByteAt = Date.now()
+     this.frames = this.bytes = 0
+     this.streamId = null
++    const tickMs = Math.max(250, Math.min(5000, idleMs / 6))
++    let lastTickAt = this.openedAt
+     this.watchdog = setInterval(() => {
+       const now = Date.now()
++      const sinceTick = now - lastTickAt
++      lastTickAt = now
+       if (!this.connection || now - this.lastByteAt < idleMs) return
++      // A frozen page woke: its reads stopped with its timers, so the silence says nothing about
++      // the connection. Reopen at once (it resumes from the last frame read) rather than report
++      // a stall and poll for 30 s. Before 2026-12-10 this was ~5.5 of the ~14 stalls per 1k runs.
++      if (sinceTick > tickMs * CLOUD_STREAM_FROZEN_TICK_FACTOR) {
++        const wake: CloudStreamWake = {
++          frozenMs: sinceTick,
++          silentMs: now - this.lastByteAt,
++          connectedMs: now - this.openedAt,
++          streamId: this.streamId,
++        }
++        this.unwatch()
++        this.reopening = true
++        this.connection.abort()
++        try { this.options.onWake?.(wake) } catch { /* Diagnostics cannot alter the transport. */ }
++        return
++      }
+       const stall: CloudStreamStall = {
+         phase: this.iterator ? 'stream' : 'open',
+         silentMs: now - this.lastByteAt,
+         connectedMs: now - this.openedAt,
+         frames: this.frames,
+         bytes: this.bytes,
+         streamId: this.streamId,
+       }
+       this.unwatch()
+       this.connection.abort()
+       try { this.options.onStall?.(stall) } catch { /* Diagnostics cannot alter the transport. */ }
+     }, Math.max(250, Math.min(5000, idleMs / 6)))
+     ;(this.watchdog as { unref?: () => void }).unref?.()
+   }
+   private unwatch() {
+     clearInterval(this.watchdog)
+     this.watchdog = undefined
+   }
+ 
+   async next(after: string): Promise<CloudStreamPage> {
+     this.options.signal.throwIfAborted()
+     if (!this.iterator && Date.now() >= this.retryAt) {
+       this.connection = new AbortController()
+       this.watch()
+       try {
+@@ -186,74 +226,82 @@ export class CloudRunReader {
+           ]),
+         )
+         if ([401, 403].includes(response.status)) {
+           this.unwatch()
+           await response.body?.cancel()
+           throw new CloudStreamHttpError(response.status)
+         }
+         if (
+           response.ok &&
+           response.headers.get('content-type')?.includes('text/event-stream')
+         ) {
+           this.lastByteAt = Date.now()
+           this.streamId = response.headers.get(CLOUD_STREAM_ID_HEADER)
+           this.iterator = readCloudRunStream(response, (bytes) => {
+             this.lastByteAt = Date.now()
+             this.bytes += bytes
+           })
+           this.streaming = true
+         } else {
+           await response.body?.cancel()
+           this.cooldown()
+         }
+       } catch (error) {
+         if (error instanceof CloudStreamHttpError) throw error
+         this.options.signal.throwIfAborted()
++        if (this.takeReopen()) return this.next(after)
+         this.cooldown()
+       }
+     }
+     if (this.iterator) {
+       try {
+         const result = await this.iterator.next()
+         if (!result.done) {
+           this.frames++
+           this.rotating =
+             result.value.rotate === true &&
+             Date.now() - this.openedAt >= CLOUD_STREAM_ROTATE_MIN_AGE_MS
+           return result.value
+         }
+         if (this.rotating) {
+           // The server's planned close: reopen now, and leave the preview for the new stream.
+           await this.close()
+           return this.next(after)
+         }
+       } catch {
+         this.options.signal.throwIfAborted()
+       }
+       await this.close()
++      if (this.takeReopen()) return this.next(after)
+       this.cooldown()
+     }
+     const page = await this.options.poll(after)
+     this.emptyPolls = page.events.length ? 0 : Math.min(3, this.emptyPolls + 1)
+     return page
+   }
+   get delayMs() {
+     if (this.streaming) return 0
+     return (
+       Math.min(5000, 1000 * 2 ** this.emptyPolls) * (1 + Math.random() * 0.2)
+     )
+   }
++  /** Whether the watchdog asked for a reopen after a freeze; clears the request. */
++  private takeReopen() {
++    if (!this.reopening) return false
++    this.reopening = false
++    return true
++  }
+   private cooldown() {
+     this.unwatch()
+     this.options.onDisconnect?.()
+     this.streaming = false
+     this.retryAt = Date.now() + 30_000 * (1 + Math.random() * 0.2)
+   }
+   async close() {
+     this.unwatch()
+     this.connection?.abort()
+     await this.iterator?.return(undefined).catch(() => {})
+     this.iterator = undefined
+     this.rotating = false
+     this.streaming = false
+   }
+ }
+
+```
