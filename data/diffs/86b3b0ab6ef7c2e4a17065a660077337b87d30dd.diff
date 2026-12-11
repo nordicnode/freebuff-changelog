@@ -1,0 +1,296 @@
+diff --git a/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts b/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
+index 03e3495db..ccf6ddb49 100644
+--- a/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
++++ b/packages/agent-runtime/src/__tests__/compact-context-loop.test.ts
+@@ -787,50 +787,89 @@ describe('compactContext in loopAgentSteps', () => {
+       // Without this, the request lived only inside the summary, and an edit
+       // of it later could not find it and cleared the whole chat.
+       const result = await runLoop(smallBudget, idleHistory(0).slice(0, -1), {
+         prompt: 'THE NEW REQUEST',
+         state: measured(60_000),
+       })
+       expect(order[0]).toBe('agent')
+       const sent = seenMessages[0]
+       expect(textOf(sent[1])).toContain('<conversation_summary>')
+       expect(textOf(sent[2])).toBe('THE NEW REQUEST')
+       expect(
+         result.agentState.messageHistory.filter((m) =>
+           m.tags?.includes('USER_PROMPT'),
+         ),
+       ).toHaveLength(1)
+     })
+ 
+     it('decides on the provider count only, never a text estimate', async () => {
+       // ~55k of text and no count for it: no decision until a response.
+       await runLoop(smallBudget, idleHistory(0), { reportedInput: null })
+       await settle()
+       expect(summaryRequests).toHaveLength(0)
+       expect(JSON.stringify(seenMessages[0])).toContain('BULKY FILE BODY')
+     })
+ 
++    it('compacts on the next turn after the provider refused the prompt as too long', async () => {
++      // No receipt said the context was large, so nothing compacted and the
++      // provider refused it. Without this every later send is refused too.
++      const refusal = Object.assign(
++        new Error(
++          "Input length (1049737) exceeds model's maximum context length (1048576).",
++        ),
++        { statusCode: 400 },
++      )
++      const refused = await runLoop(smallBudget, idleHistory(0).slice(0, -1), {
++        prompt: 'THE REFUSED REQUEST',
++        reportedInput: null,
++        step: () => {
++          throw refusal
++        },
++      })
++      expect(refused.output.type).toBe('error')
++      expect(refused.agentState.contextTokenBaseline?.tokens).toBe(4097)
++      expect(JSON.stringify(seenMessages[0])).toContain('BULKY FILE BODY')
++
++      seenMessages.length = 0
++      const next = await runLoop(
++        smallBudget,
++        refused.agentState.messageHistory,
++        {
++          prompt: 'TRY AGAIN',
++          state: {
++            contextTokenBaseline: refused.agentState.contextTokenBaseline,
++          },
++        },
++      )
++      expect(next.output.type).not.toBe('error')
++      const sent = joined(seenMessages[0])
++      expect(sent).toContain('TRY AGAIN')
++      expect(JSON.stringify(seenMessages[0])).not.toContain(
++        'BULKY FILE BODY '.repeat(1_000),
++      )
++    })
++
+     it('uses a ready summary while a newer one is still in progress', async () => {
+       // The newer summary never finishes: waiting for it would hang the run.
+       conversationSummaries('thread-1:test-agent-id').start(
+         70_000,
+         () => new Promise(() => {}),
+       )
+       const history = idleHistory(0)
+       const budget = {
+         ...baseTemplate,
+         compactContext: { maxContextLength: 60_000 },
+       } as AgentTemplate
+       await runLoop(budget, history, {
+         state: {
+           compactionSummary: readySummary(history),
+           ...measured(55_000),
+         },
+       })
+       const sent = joined(seenMessages[0])
+       expect(sent).toContain('MODEL SUMMARY')
+       expect(sent).toContain('the live question')
+     })
+ 
+     it('uses a ready summary without waiting for a new one', async () => {
+       const history = idleHistory(0)
+       const budget = {
+diff --git a/packages/agent-runtime/src/compaction.ts b/packages/agent-runtime/src/compaction.ts
+index 0c041ef23..f4c977d6b 100644
+--- a/packages/agent-runtime/src/compaction.ts
++++ b/packages/agent-runtime/src/compaction.ts
+@@ -103,25 +103,41 @@ export function automaticCompactionIsWorthwhile(params: {
+   thresholdTokens: number
+   fixedTokenCount: number
+   maxOutputTokens?: number
+ }): boolean {
+   return (
+     compactedContextCeiling(params) <=
+     Math.floor(params.thresholdTokens * COMPACTION_LOW_WATER)
+   )
+ }
+ 
+ /**
+  * Why the run stops when compaction left it over the hard budget, and the way
+  * out. A BYOK connection's window is the user's own setting; a hosted model's
+  * is fixed, so there the way out is another model. web's Desktop Cloud error
+  * passthrough matches the opening words.
+  */
+ export function compactionOverBudgetMessage(params: {
+   maxContextLength: number
+   byok: boolean
+ }): string {
+   const remedy = params.byok
+     ? 'give a BYOK connection a larger context window if its model supports one'
+     : 'switch to a model with a larger context window'
+   return `Compaction could not bring this conversation under the model's ${params.maxContextLength.toLocaleString('en-US')}-token context budget. History has been preserved. Start a new thread, or ${remedy}.`
+ }
++
++/**
++ * Whether a provider refused the request because the prompt is longer than the
++ * model's window. The runtime sizes a context from the usage the last response
++ * reported; when that was low, no compaction ran and no later response can
++ * correct it, so every send is refused the same way.
++ */
++export function isContextOverflowRefusal(
++  statusCode: number | undefined,
++  message: string,
++): boolean {
++  return (
++    statusCode === 400 &&
++    /maximum context length|prompt is too long/i.test(message)
++  )
++}
+diff --git a/packages/agent-runtime/src/run-agent-step.ts b/packages/agent-runtime/src/run-agent-step.ts
+index 41af7c3d9..6332cd008 100644
+--- a/packages/agent-runtime/src/run-agent-step.ts
++++ b/packages/agent-runtime/src/run-agent-step.ts
+@@ -32,50 +32,51 @@ import {
+   isFetchIdleTimeoutError,
+   isTransientNetworkError,
+ } from '@codebuff/common/util/error'
+ import { serializeCacheDebugCorrelation } from '@codebuff/common/util/cache-debug'
+ import {
+   assistantMessage,
+   dropUnansweredToolCalls,
+   systemMessage,
+   userMessage,
+ } from '@codebuff/common/util/messages'
+ import { type ToolSet } from 'ai'
+ import { cloneDeep, mapValues } from 'lodash'
+ import z from 'zod/v4'
+ 
+ import { compactHistoryNow } from './compact-history'
+ import type { CompactionTrigger } from './compact-history'
+ import {
+   closeCompactionWindow,
+   openCompactionWindow,
+ } from './compaction-followup'
+ import type { CompactionWindow } from './compaction-followup'
+ import {
+   automaticCompactionIsWorthwhile,
+   automaticCompactionPostCeiling,
+   compactionOverBudgetMessage,
++  isContextOverflowRefusal,
+ } from './compaction'
+ import {
+   applyConversationSummary,
+   CONTINUATION_PROMPT_TAG,
+   manualCompactionIsWorthwhile,
+   conversationSummaries,
+   isIdleReturn,
+   midTurnSummaryIsDue,
+   PERSONAL_TAIL_TOKENS,
+   summarizeAndLog,
+   summaryBandStart,
+   summaryIdleMs,
+   summaryIsDue,
+   summaryRequestHistory,
+   summaryTargetTokens,
+   summaryReasoningOptions,
+   untilAborted,
+ } from './conversation-summary'
+ import { CACHE_DEBUG_FULL_LOGGING } from './constants'
+ import { getMCPToolData } from './mcp'
+ import {
+   runProjectProfileReport,
+   shouldOfferProjectProfileTool,
+ } from './project-profile'
+ import { getAgentStreamFromTemplate } from './prompt-agent-stream'
+@@ -2845,67 +2846,98 @@ export async function loopAgentSteps(
+     let fallbackMessage: string
+     if (isModelLoop) {
+       fallbackMessage = error.message
+     } else if (isIdleTimeout) {
+       fallbackMessage = FETCH_IDLE_TIMEOUT_USER_MESSAGE
+     } else if (isNetworkError) {
+       fallbackMessage = TRANSIENT_NETWORK_ERROR_USER_MESSAGE
+     } else if (error instanceof Error) {
+       const includeStack =
+         apiErrorDetails.statusCode === undefined && error.stack
+       fallbackMessage =
+         error.message + (includeStack ? `\n\n${error.stack}` : '')
+     } else {
+       fallbackMessage = String(error)
+     }
+     const errorMessage = apiErrorDetails.message ?? fallbackMessage
+     const statusCode = apiErrorDetails.statusCode
+ 
+     const status = signal.aborted ? 'cancelled' : 'failed'
+     // A refused message is not kept: the next turn would send it anyway.
+     const refused =
+       error instanceof UserContentTooLargeError ? error.refused : undefined
+     if (refused)
+       currentAgentState.messageHistory =
+         currentAgentState.messageHistory.filter((m) => !refused.includes(m))
++    const overflowed =
++      !!agentTemplate.compactContext &&
++      isContextOverflowRefusal(statusCode, errorMessage)
+     // Not after a refusal: an unpaid request, a refused message or a history
+     // over its budget would only be refused again.
+-    if (statusCode !== 402 && !refused && !stoppedOverBudget)
++    if (statusCode !== 402 && !refused && !stoppedOverBudget && !overflowed)
+       startSummaryAfterTurnStopped()
+     // End the failed turn in the root's history, as a cancellation is ended
+     // above: left bare, its prompt joins the next one in the live request
+     // that compaction keeps verbatim. A 402 propagates; the SDK ends it.
+     if (!initialAgentState.parentId && statusCode !== 402) {
+       currentAgentState.messageHistory = [
+         ...currentAgentState.messageHistory,
+         userMessage(
+           withSystemTags(
+             refused ? USER_PROMPT_REFUSED_NOTE : noteWithCause(TURN_FAILED_NOTE),
+           ),
+         ),
+       ]
+     }
++    // The provider has measured this history: over the window. Recorded as
++    // over budget, so the next turn compacts before its first request instead
++    // of sending the same history into the same refusal.
++    if (overflowed) {
++      currentAgentState.contextTokenBaseline = {
++        model: agentTemplate.model,
++        tokens: maxContextLength + 1,
++        estimatedTokens: estimateContextTokens({
++          agentState: {
++            ...currentAgentState,
++            contextTokenBaseline: undefined,
++          },
++          model: agentTemplate.model,
++          systemPrompt: system,
++          toolsForTokenCount,
++        }),
++        scale: 1,
++      }
++      logger.warn(
++        {
++          metric: 'context_overflow_refused',
++          model: agentTemplate.model,
++          runId,
++          max_context_length: maxContextLength,
++        },
++        'Provider refused the prompt as too long; the next turn compacts first',
++      )
++    }
+     // A failed turn still leaves history behind, and the host still shows the
+     // user a context reading before their next message.
+     recountContextTokensForTurnEnd()
+     endTurnTally(runId)
+     await finishAfter(runSummaries, () =>
+       finishAgentRun({
+         ...params,
+         runId,
+         status,
+         totalSteps,
+         directCredits: currentAgentState.directCreditsUsed,
+         totalCredits: currentAgentState.creditsUsed,
+         errorMessage,
+         turnKpis: takeTurnKpis(runId),
+       }),
+     )
+ 
+     // Payment required errors (402) should propagate
+     if (statusCode === 402) {
+       throw error
+     }
+ 
+     return {
+       agentState: currentAgentState,
+       output: {
