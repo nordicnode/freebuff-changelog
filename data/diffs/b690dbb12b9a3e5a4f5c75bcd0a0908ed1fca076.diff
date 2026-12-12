@@ -1,0 +1,179 @@
+diff --git a/common/src/util/__tests__/zlib-one-pass.test.ts b/common/src/util/__tests__/zlib-one-pass.test.ts
+index 8eecde8e9..c64620622 100644
+--- a/common/src/util/__tests__/zlib-one-pass.test.ts
++++ b/common/src/util/__tests__/zlib-one-pass.test.ts
+@@ -1,62 +1,80 @@
+ import { describe, expect, it } from 'bun:test'
+ import { randomBytes } from 'node:crypto'
+ import { gunzipSync, gzipSync } from 'node:zlib'
+ 
+-import { gunzipOnePass, gzipOnePass } from '../zlib-one-pass'
++import { gunzipOnePass, gunzipPieceBytes, gzipOnePass } from '../zlib-one-pass'
+ 
+ // JSON-like text with incompressible base64 runs, as a Cloud request body.
+ function body(bytes: number): Buffer {
+   const parts: string[] = []
+   let size = 0
+   for (let i = 0; size < bytes; i++) {
+     const part =
+       i % 3 === 0
+         ? randomBytes(4096).toString('base64')
+         : `{"role":"user","content":"step ${i} changed src/foo.ts"},`
+     parts.push(part)
+     size += part.length
+   }
+   return Buffer.from(parts.join('').slice(0, bytes))
+ }
+ 
+ const MAX = 64 * 1024 * 1024
+ 
+ describe('gunzipOnePass', () => {
+   it('decodes bodies of every size exactly, past one piece too', async () => {
+     for (const size of [0, 100, 300_000, 3_000_000, 20_000_000]) {
+       const raw = body(size)
+       const decoded = await gunzipOnePass(gzipSync(raw), {
+         maxOutputLength: MAX,
+       })
+       expect(decoded.equals(raw)).toBe(true)
+     }
+   })
+ 
+   it('refuses a body whose trailer misstates its size', async () => {
+     const raw = body(100_000)
+     for (const claimed of [0, 50_000, 16 * 1024 * 1024]) {
+       const wire = gzipSync(raw)
+       wire.writeUInt32LE(claimed, wire.byteLength - 4)
+       await expect(
+         gunzipOnePass(wire, { maxOutputLength: MAX }),
+       ).rejects.toThrow()
+     }
+   })
+ 
++  it('sizes the piece by what a short body could decode to, not its trailer', () => {
++    const wire = gzipSync(Buffer.from('{"a":1}'))
++    wire.writeUInt32LE(0xffffffff, wire.byteLength - 4)
++    expect(gunzipPieceBytes(wire, MAX)).toBeLessThanOrEqual(
++      wire.byteLength * 1032 + 1,
++    )
++  })
++
++  it('keeps an honest trailer as the piece, even for the most compressible body', () => {
++    for (const raw of [Buffer.alloc(8 * 1024 * 1024), body(3_000_000)]) {
++      for (const level of [1, 6, 9]) {
++        expect(gunzipPieceBytes(gzipSync(raw, { level }), MAX)).toBe(
++          raw.byteLength + 1,
++        )
++      }
++    }
++  })
++
+   it('refuses past maxOutputLength', async () => {
+     const bomb = gzipSync(Buffer.alloc(8 * 1024 * 1024))
+     await expect(
+       gunzipOnePass(bomb, { maxOutputLength: 1024 * 1024 }),
+     ).rejects.toMatchObject({ code: 'ERR_BUFFER_TOO_LARGE' })
+   })
+ })
+ 
+ describe('gzipOnePass', () => {
+   it('round-trips bodies of every size', async () => {
+     const text = Buffer.from('{"role":"user","content":"ok"},'.repeat(100_000))
+     for (const raw of [body(2_000), body(3_000_000), body(20_000_000), text]) {
+       const wire = await gzipOnePass(raw, { level: 6 })
+       expect(gunzipSync(wire).equals(raw)).toBe(true)
+     }
+   })
+ })
+diff --git a/common/src/util/zlib-one-pass.ts b/common/src/util/zlib-one-pass.ts
+index c29ad559c..0ddaa26eb 100644
+--- a/common/src/util/zlib-one-pass.ts
++++ b/common/src/util/zlib-one-pass.ts
+@@ -29,65 +29,85 @@ function chunkSize(expectedBytes: number): number {
+  * is copied out: a piece sized to a wrong guess (compressed size, or the
+  * trailer of a multi-member gzip body) is never held past the call.
+  */
+ function exact(result: Buffer<ArrayBuffer>): Buffer<ArrayBuffer> {
+   return result.buffer.byteLength > 2 * result.byteLength + MIN_CHUNK_BYTES
+     ? Buffer.from(result)
+     : result
+ }
+ 
+ /**
+  * The size a gzip body says it decodes to: the last member's ISIZE (RFC 1952
+  * §2.3.1, the length mod 2^32). Only a hint for the piece size: zlib checks
+  * it against the decoded length and refuses a body where it is wrong.
+  */
+ function gzipTrailerSize(input: Uint8Array): number {
+   if (input.byteLength < 18) return 0
+   const at = input.byteLength - 4
+   return (
+     input[at]! +
+     input[at + 1]! * 2 ** 8 +
+     input[at + 2]! * 2 ** 16 +
+     input[at + 3]! * 2 ** 24
+   )
+ }
+ 
++/** Deflate's largest possible expansion, per zlib's documentation (1032:1). */
++const MAX_DEFLATE_RATIO = 1032
++
++/**
++ * The output piece for gunzipping `input`. The trailer is the sender's word,
++ * so it is believed only up to what `input` could possibly decode to: a short
++ * body cannot reserve a 16 MB piece. An honest trailer is never cut, since
++ * gzip's own best ratio stays under deflate's limit.
++ */
++export function gunzipPieceBytes(
++  input: Uint8Array,
++  maxOutputLength: number,
++): number {
++  const expected = Math.min(
++    gzipTrailerSize(input),
++    input.byteLength * MAX_DEFLATE_RATIO,
++    maxOutputLength,
++  )
++  // One byte over: a piece filled exactly makes zlib ask for another.
++  return chunkSize(expected + 1)
++}
++
+ /**
+  * `gunzip` in one pass for an honest trailer. `maxOutputLength` is checked
+  * after each piece, so inflation stops within one piece of it.
+  */
+ export function gunzipOnePass(
+   input: Uint8Array,
+   options: { maxOutputLength: number },
+ ): Promise<Buffer<ArrayBuffer>> {
+   const { maxOutputLength } = options
+-  // One byte over: a piece filled exactly makes zlib ask for another.
+-  const expected = Math.min(gzipTrailerSize(input), maxOutputLength) + 1
+   return new Promise((resolve, reject) => {
+     gunzip(
+       input,
+-      { maxOutputLength, chunkSize: chunkSize(expected) },
++      { maxOutputLength, chunkSize: gunzipPieceBytes(input, maxOutputLength) },
+       (error, result) => {
+         if (error) reject(error)
+         else resolve(exact(result))
+       },
+     )
+   })
+ }
+ 
+ /**
+  * `gzip` in one pass: compressed JSON is smaller than its input, and bytes
+  * that do not compress grow by a few bytes per 16 KB block, which the margin
+  * covers.
+  */
+ export function gzipOnePass(
+   input: Uint8Array,
+   options: { level: number },
+ ): Promise<Buffer<ArrayBuffer>> {
+   return new Promise((resolve, reject) => {
+     gzip(
+       input,
+       { level: options.level, chunkSize: chunkSize(input.byteLength + 1024) },
+       (error, result) => {
+         if (error) reject(error)
+         else resolve(exact(result))
+       },
