@@ -1,0 +1,283 @@
+diff --git a/common/src/util/__tests__/zlib-one-pass.test.ts b/common/src/util/__tests__/zlib-one-pass.test.ts
+new file mode 100644
+index 000000000..8eecde8e9
+--- /dev/null
++++ b/common/src/util/__tests__/zlib-one-pass.test.ts
+@@ -0,0 +1,62 @@
++import { describe, expect, it } from 'bun:test'
++import { randomBytes } from 'node:crypto'
++import { gunzipSync, gzipSync } from 'node:zlib'
++
++import { gunzipOnePass, gzipOnePass } from '../zlib-one-pass'
++
++// JSON-like text with incompressible base64 runs, as a Cloud request body.
++function body(bytes: number): Buffer {
++  const parts: string[] = []
++  let size = 0
++  for (let i = 0; size < bytes; i++) {
++    const part =
++      i % 3 === 0
++        ? randomBytes(4096).toString('base64')
++        : `{"role":"user","content":"step ${i} changed src/foo.ts"},`
++    parts.push(part)
++    size += part.length
++  }
++  return Buffer.from(parts.join('').slice(0, bytes))
++}
++
++const MAX = 64 * 1024 * 1024
++
++describe('gunzipOnePass', () => {
++  it('decodes bodies of every size exactly, past one piece too', async () => {
++    for (const size of [0, 100, 300_000, 3_000_000, 20_000_000]) {
++      const raw = body(size)
++      const decoded = await gunzipOnePass(gzipSync(raw), {
++        maxOutputLength: MAX,
++      })
++      expect(decoded.equals(raw)).toBe(true)
++    }
++  })
++
++  it('refuses a body whose trailer misstates its size', async () => {
++    const raw = body(100_000)
++    for (const claimed of [0, 50_000, 16 * 1024 * 1024]) {
++      const wire = gzipSync(raw)
++      wire.writeUInt32LE(claimed, wire.byteLength - 4)
++      await expect(
++        gunzipOnePass(wire, { maxOutputLength: MAX }),
++      ).rejects.toThrow()
++    }
++  })
++
++  it('refuses past maxOutputLength', async () => {
++    const bomb = gzipSync(Buffer.alloc(8 * 1024 * 1024))
++    await expect(
++      gunzipOnePass(bomb, { maxOutputLength: 1024 * 1024 }),
++    ).rejects.toMatchObject({ code: 'ERR_BUFFER_TOO_LARGE' })
++  })
++})
++
++describe('gzipOnePass', () => {
++  it('round-trips bodies of every size', async () => {
++    const text = Buffer.from('{"role":"user","content":"ok"},'.repeat(100_000))
++    for (const raw of [body(2_000), body(3_000_000), body(20_000_000), text]) {
++      const wire = await gzipOnePass(raw, { level: 6 })
++      expect(gunzipSync(wire).equals(raw)).toBe(true)
++    }
++  })
++})
+diff --git a/common/src/util/zlib-one-pass.ts b/common/src/util/zlib-one-pass.ts
+new file mode 100644
+index 000000000..c29ad559c
+--- /dev/null
++++ b/common/src/util/zlib-one-pass.ts
+@@ -0,0 +1,96 @@
++import { gunzip, gzip } from 'node:zlib'
++
++/**
++ * zlib's async whole-buffer calls, sized to finish in one pass.
++ *
++ * Node's and Bun's `gzip`/`gunzip` write their output in `chunkSize` pieces,
++ * 16 KB by default, and every piece is one trip to the thread pool and back
++ * through the event loop. On a busy server each trip waits for a loop turn:
++ * a Cloud runner request decoding to 3 MB took ~190 turns, so web's chat
++ * completions route spent 0.5-0.65 s in its gunzip on the slow requests
++ * (2026-12-12, 43% of all runner-request preparation time) for ~7 ms of
++ * work. With the output sized to the whole result it is one trip.
++ */
++
++/** zlib's default piece: a guess never makes a call slower than before. */
++const MIN_CHUNK_BYTES = 16 * 1024
++/** A larger output takes a few trips rather than one huge allocation. */
++const MAX_CHUNK_BYTES = 16 * 1024 * 1024
++
++function chunkSize(expectedBytes: number): number {
++  return Math.min(
++    Math.max(Math.ceil(expectedBytes), MIN_CHUNK_BYTES),
++    MAX_CHUNK_BYTES,
++  )
++}
++
++/**
++ * A one-piece result is a view of that piece, so one that fills little of it
++ * is copied out: a piece sized to a wrong guess (compressed size, or the
++ * trailer of a multi-member gzip body) is never held past the call.
++ */
++function exact(result: Buffer<ArrayBuffer>): Buffer<ArrayBuffer> {
++  return result.buffer.byteLength > 2 * result.byteLength + MIN_CHUNK_BYTES
++    ? Buffer.from(result)
++    : result
++}
++
++/**
++ * The size a gzip body says it decodes to: the last member's ISIZE (RFC 1952
++ * §2.3.1, the length mod 2^32). Only a hint for the piece size: zlib checks
++ * it against the decoded length and refuses a body where it is wrong.
++ */
++function gzipTrailerSize(input: Uint8Array): number {
++  if (input.byteLength < 18) return 0
++  const at = input.byteLength - 4
++  return (
++    input[at]! +
++    input[at + 1]! * 2 ** 8 +
++    input[at + 2]! * 2 ** 16 +
++    input[at + 3]! * 2 ** 24
++  )
++}
++
++/**
++ * `gunzip` in one pass for an honest trailer. `maxOutputLength` is checked
++ * after each piece, so inflation stops within one piece of it.
++ */
++export function gunzipOnePass(
++  input: Uint8Array,
++  options: { maxOutputLength: number },
++): Promise<Buffer<ArrayBuffer>> {
++  const { maxOutputLength } = options
++  // One byte over: a piece filled exactly makes zlib ask for another.
++  const expected = Math.min(gzipTrailerSize(input), maxOutputLength) + 1
++  return new Promise((resolve, reject) => {
++    gunzip(
++      input,
++      { maxOutputLength, chunkSize: chunkSize(expected) },
++      (error, result) => {
++        if (error) reject(error)
++        else resolve(exact(result))
++      },
++    )
++  })
++}
++
++/**
++ * `gzip` in one pass: compressed JSON is smaller than its input, and bytes
++ * that do not compress grow by a few bytes per 16 KB block, which the margin
++ * covers.
++ */
++export function gzipOnePass(
++  input: Uint8Array,
++  options: { level: number },
++): Promise<Buffer<ArrayBuffer>> {
++  return new Promise((resolve, reject) => {
++    gzip(
++      input,
++      { level: options.level, chunkSize: chunkSize(input.byteLength + 1024) },
++      (error, result) => {
++        if (error) reject(error)
++        else resolve(exact(result))
++      },
++    )
++  })
++}
+diff --git a/sdk/src/impl/model-provider.ts b/sdk/src/impl/model-provider.ts
+index 354a8ed61..bc747fe1a 100644
+--- a/sdk/src/impl/model-provider.ts
++++ b/sdk/src/impl/model-provider.ts
+@@ -1,46 +1,46 @@
+ /**
+  * Builds the language model every request runs on: the Codebuff backend,
+  * which forwards to OpenRouter.
+  */
+ 
+ import path from 'path'
+-import { gzip } from 'node:zlib'
+ 
+ import { BYOK_OPENROUTER_HEADER } from '@codebuff/common/constants/byok'
+ import { isFreeMode } from '@codebuff/common/constants/free-agents'
+ import {
+   FREEBUFF_TURN_SPEND_LIMIT_ERROR_CODE,
+   FREEBUFF_TURN_SPEND_LIMIT_MESSAGE,
+ } from '@codebuff/common/constants/freebuff-errors'
+ import { FREEBUFF_ACTING_USER_HEADER } from '@codebuff/common/constants/freebuff-models'
+ import {
+   FREEBUFF_SSE_GZIP_RECOVERY_HEADER,
+   FREEBUFF_SSE_GZIP_RECOVERY_VALUE,
+ } from '@codebuff/common/constants/sse-compression'
+ import { FREEBUFF_GATE_CODES } from '@codebuff/common/types/freebuff-session'
+ import { isAbortError, isFetchIdleTimeoutError, isTransientNetworkError } from '@codebuff/common/util/error'
++import { gzipOnePass } from '@codebuff/common/util/zlib-one-pass'
+ import {
+   OpenAICompatibleChatLanguageModel,
+   VERSION,
+ } from '@codebuff/llm-providers/openai-compatible'
+ import { APICallError } from 'ai'
+ 
+ import {
+   byokReasoningReplayRetryBody,
+   byokReasoningRetryBody,
+   byokRequestTransform,
+ } from './byok-request'
+ import {
+   chatCompletionsJson,
+   chatCompletionsStream,
+   chatGptResponsesBody,
+ } from './chatgpt-responses'
+ import {
+   CHATGPT_BYOK_PROVIDER,
+   CHATGPT_CODEX_RESPONSES_URL,
+   CHATGPT_ORIGINATOR,
+   CHATGPT_SIGN_IN_AGAIN,
+   ChatGptAuthError,
+   chatGptAccountId,
+ } from '../chatgpt'
+ import { getWebsiteUrl } from '../constants'
+@@ -510,57 +510,53 @@ export function withCodebuffRequestHeaders(
+     } catch {
+       extra = undefined
+     }
+     if (!extra || Object.keys(extra).length === 0) return send(input, init)
+     return send(input, {
+       ...init,
+       headers: { ...plainHeaders(init?.headers), ...extra },
+     })
+   }
+ }
+ 
+ /** Smaller bodies go plain: gzip's frame and the CPU would buy nothing. */
+ const MIN_GZIP_REQUEST_BODY_BYTES = 1024
+ /** zlib's default: ~3.8x on a text-only history at ~7-9 ms CPU per MB (Bun). */
+ const GZIP_REQUEST_LEVEL = 6
+ /** After a backend refuses a gzip body, bodies go plain for this long. */
+ const GZIP_REFUSED_COOLDOWN_MS = 10 * 60_000
+ 
+ let gzipRefusedUntil = 0
+ 
+ /** Test-only: forget a refusal. */
+ export function resetGzipRequestBodyRefusalForTests(): void {
+   gzipRefusedUntil = 0
+ }
+ 
+-function gzipAsync(input: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+-  return new Promise((resolve, reject) => {
+-    gzip(input, { level: GZIP_REQUEST_LEVEL }, (error, result) => {
+-      if (error) reject(error)
+-      else resolve(new Uint8Array(result.buffer, result.byteOffset, result.byteLength))
+-    })
+-  })
++async function gzipAsync(input: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
++  const result = await gzipOnePass(input, { level: GZIP_REQUEST_LEVEL })
++  return new Uint8Array(result.buffer, result.byteOffset, result.byteLength)
+ }
+ 
+ /**
+  * A backend without gzip support (before web's request-body-encoding.ts)
+  * parses the compressed bytes as JSON and answers exactly this. Nothing else
+  * has run by then: parsing is the handler's first step.
+  */
+ async function isGzipUnsupportedRefusal(response: Response): Promise<boolean> {
+   if (response.status !== 400) return false
+   const text = await response.clone().text().catch(() => '')
+   try {
+     return JSON.parse(text)?.message === 'Invalid JSON in request body'
+   } catch {
+     return false
+   }
+ }
+ 
+ /**
+  * `send`, with each request body gzipped and marked `Content-Encoding: gzip`.
+  * Only for the Codebuff backend, which decodes it before anything reads the
+  * body (web/src/server/request-body-encoding.ts); never for a third party.
+  *
+  * Compressed off the event loop (zlib's thread pool), once per attempt: the
+  * AI SDK hands every retry the same string. A body that is not a string or
+  * bytes, is under {@link MIN_GZIP_REQUEST_BODY_BYTES}, or already names a
