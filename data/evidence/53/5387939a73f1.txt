@@ -1,0 +1,896 @@
+Date: 2026-12-12T02:58:37Z
+Category: SDK
+Areas: SDK
+Commit nature: production
+Stats: +65 / -30
+Analysis notes: SDK changes across 2 file(s) (+65/−30).
+Modified files: sdk/src/tools/pinned-fetch.ts, sdk/src/tools/ssrf.ts
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Exports added: unreachableHostError
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "refuses a private answer, no answer and a failed lookup with one message and no address"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `sdk/src/tools/ssrf.ts`:
+```
+/**
+ * Resolves a hostname to one or more IP addresses. Injectable so callers (and
+ * tests) can supply a deterministic resolver instead of hitting real DNS.
+ */
+```
+Subsystem Architecture Documentation (from nearby package guides):
+- From `sdk/README.md`:
+```markdown
+# @codebuff/sdk
+
+Official SDK for Codebuff - AI coding agent and framework
+
+## Installation
+
+```bash
+npm install @codebuff/sdk
+```
+
+## Prerequisites
+
+- Create a Codebuff account and get your [Codebuff API key here](https://www.codebuff.com/api-keys).
+
+## Usage
+
+### Basic Example
+
+```typescript
+import { CodebuffClient } from '@codebuff/sdk'
+
+async function main() {
+  const client = new CodebuffClient({
+    //[freebuff product prompt text omitted]
+    // Get one here: https://www.codebuff.com/api-keys
+    apiKey: process.env.CODEBUFF_API_KEY,
+    cwd: process.cwd(),
+  })
+
+  // First run
+  const runState1 = await client.run({
+    // The agent id. Any agent on the store (https://codebuff.com/store)
+    agent: 'codebuff/base@0.0.16',
+    prompt: 'Create a simple calculator class',
+    handleEvent: (event) => {
+      // All events that happen during the run: agent start/finish, tool calls/results, text responses, errors.
+      console.log('Codebuff Event', JSON.stringify(event))
+    },
+  })
+
+  // Continue the same session with a follow-up
+  const runOrError2 = await client.run({
+    agent: 'codebuff/base@0.0.16',
+    prompt: 'Add unit tests for the calculator',
+    previousRun: runState1, // <-- this is where your next run differs from the previous run
+    handleEvent: (event) => {
+      console.log('Codebuff Event', JSON.stringify(event))
+    },
+  })
+}
+
+main()
+```
+
+### Example 2: Custom Agents and Tools
+
+Here, we create a full agent and custom tools that can be reused between runs.
+
+```typescript
+import { z } from 'zod/v4'
+
+import { CodebuffClient, getCustomToolDefinition } from '@codebuff/sdk'
+
+import type { AgentDefinition } from '@codebuff/sdk'
+
+async function main() {
+  const client = new CodebuffClient({
+    //[freebuff product prompt text omitted]
+    // Get it here: https://www.codebuff.com/profile?tab=api-keys
+    apiKey: process.env.CODEBUFF_API_KEY,
+    // Optional directory agent runs from (if applicable).
+    cwd: process.cwd(),
+  })
+
+  // Define your own custom agents!
+  const myCustomAgent: AgentDefinition = {
+    id: 'my-custom-agent',
+    model: 'google/gemini-3.1-flash-lite',
+    displayName: 'Sentiment analyzer',
+    toolNames: ['fetch_api_data'], // Defined below!
+```
+Complete Source of Modified Files (for complete module context):
+- File `sdk/src/tools/pinned-fetch.ts` (203 lines):
+```
+import http from 'node:http'
+import https from 'node:https'
+import net from 'node:net'
+import { pipeline, Readable } from 'node:stream'
+import zlib from 'node:zlib'
+
+import { resolveAllowedAddresses, unreachableHostError, unwrapHost } from './ssrf'
+
+import type { AddressPolicy, HostLookup } from './ssrf'
+import type { LookupAddress, LookupOptions } from 'node:dns'
+import type { IncomingMessage } from 'node:http'
+
+type LookupCallback = (
+  error: NodeJS.ErrnoException | null,
+  address: string | LookupAddress[],
+  family?: number,
+) => void
+
+/**
+ * A `lookup` for `net.connect` that resolves through `lookupHost`, refuses the
+ * host if ANY answer is blocked, and hands the connection only the addresses
+ * it just validated.
+ *
+ * This is what closes DNS rebinding: the address that is checked is the
+ * address that is connected to, in one resolution, instead of a check that
+ * resolves the name and a fetch that resolves it again on its own.
+ */
+export function validatingLookup(opts: {
+  lookupHost?: HostLookup
+  isBlocked?: AddressPolicy
+}) {
+  return (
+    hostname: string,
+    options: LookupOptions,
+    callback: LookupCallback,
+  ): void => {
+    resolveAllowedAddresses(hostname, opts).then(
+      (addresses) => {
+        const wanted =
+          options?.family === 4 || options?.family === 6 ? options.family : 0
+        const entries = addresses
+          .map((address) => ({ address, family: net.isIP(address) }))
+          .filter((entry) => entry.family !== 0)
+          .filter((entry) => wanted === 0 || entry.family === wanted)
+        if (entries.length === 0) {
+          const error: NodeJS.ErrnoException = unreachableHostError(hostname)
+          error.code = 'ENOTFOUND'
+          callback(error, '', 0)
+          return
+        }
+        if (options?.all) callback(null, entries)
+        else callback(null, entries[0]!.address, entries[0]!.family)
+      },
+      (error: unknown) =>
+        callback(
+          error instanceof Error ? error : new Error(String(error)),
+          '',
+          0,
+        ),
+    )
+  }
+}
+
+function abortError(): Error {
+  const error = new Error('The operation was aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+/** The body, decompressed the way `fetch` would. */
+function decodedBody(response: IncomingMessage): Readable {
+  const encoding = String(response.headers['content-encoding'] ?? '')
+    .trim()
+    .toLowerCase()
+  const decoder =
+    encoding === 'gzip' || encoding === 'x-gzip'
+      ? zlib.createGunzip()
+      : encoding === 'deflate'
+        ? zlib.createInflate()
+        : encoding === 'br'
+          ? zlib.createBrotliDecompress()
+          : null
+  if (!decoder) return response
+  return pipeline(response, decoder, () => {}) as unknown as Readable
+}
+
+function toResponse(response: IncomingMessage): Response {
+  const status = response.statusCode ?? 0
+  if (status < 200 || status > 599) {
+    response.destroy()
+    throw new Error(`Unexpected HTTP status ${status}`)
+  }
+  const headers = new Headers()
+  const decoding = /^(x-gzip|gzip|deflate|br)$/i.test(
+    String(response.headers['content-encoding'] ?? '').trim(),
+  )
+  for (const [name, value] of Object.entries(response.headers)) {
+    if (value === undefined) continue
+    // The body handed on is decoded, so its encoding and length no longer apply.
+    if (decoding && (name === 'content-encoding' || name === 'content-length'))
+      continue
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(name, item)
+    } else {
+      headers.set(name, value)
+    }
+  }
+  if (NULL_BODY_STATUSES.has(status)) {
+    response.resume()
+    return new Response(null, {
+      status,
+      statusText: response.statusMessage,
+      headers,
+    })
+  }
+  const body = Readable.toWeb(decodedBody(response)) as unknown as BodyInit
+  return new Response(body, {
+    status,
+    statusText: response.statusMessage,
+    headers,
+  })
+}
+
+/**
+ * A GET whose connection is pinned to addresses validated against `isBlocked`
+ * (by default every private, reserved, link-local, loopback, CGNAT and
+ * unique-local range, IPv4 and IPv6, IPv4-mapped included).
+ *
+ * Same contract as `fetch(url, { redirect: 'manual' })`: a redirect comes back
+ * as the 3xx response, and the caller validates the next hop before calling
+ * again. Uses `node:http`/`node:https` rather than `fetch` because a
+ * `lookup` hook is the one place every runtime we ship on lets the caller
+ * choose the address a socket connects to; TLS still verifies the hostname.
+ */
+export function pinnedFetch(
+  url: string | URL,
+  init: {
+    headers?: Record<string, string>
+    signal?: AbortSignal
+    lookupHost?: HostLookup
+    isBlocked?: AddressPolicy
+  } = {},
+): Promise<Response> {
+  const target = typeof url === 'string' ? new URL(url) : url
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return Promise.reject(
+      new Error('Only http:// and https:// URLs are supported'),
+    )
+  }
+  const signal = init.signal
+  if (signal?.aborted) return Promise.reject(abortError())
+
+  const transport = target.protocol === 'https:' ? https : http
+  return new Promise<Response>((resolve, reject) => {
+    const request = transport.request({
+      protocol: target.protocol,
+      hostname: unwrapHost(target.hostname),
+      port: target.port || undefined,
+      path: `${target.pathname}${target.search}`,
+      method: 'GET',
+      headers: {
+        ...init.headers,
+        'accept-encoding': 'gzip, deflate, br',
+      },
+      // No shared agent: a pooled socket could outlive the address it was
+      // validated for.
+      agent: false,
+      lookup: validatingLookup({
+        lookupHost: init.lookupHost,
+        isBlocked: init.isBlocked,
+      }),
+    })
+
+    let response: IncomingMessage | undefined
+    const onAbort = () => {
+      const error = abortError()
+      request.destroy(error)
+      response?.destroy(error)
+      reject(error)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const done = () => signal?.removeEventListener('abort', onAbort)
+
+    request.on('error', (error) => {
+      done()
+      reject(error)
+    })
+    request.on('response', (incoming) => {
+      response = incoming
+      incoming.on('close', done)
+      try {
+        resolve(toResponse(incoming))
+      } catch (error) {
+        done()
+        reject(error)
+      }
+    })
+    request.end()
+  })
+}
+```
+- File `sdk/src/tools/ssrf.ts` (171 lines):
+```
+import dns from 'node:dns'
+import net from 'node:net'
+import { promisify } from 'node:util'
+
+import ipaddr from 'ipaddr.js'
+
+/**
+ * Resolves a hostname to one or more IP addresses. Injectable so callers (and
+ * tests) can supply a deterministic resolver instead of hitting real DNS.
+ */
+export type HostLookup = (hostname: string) => Promise<string[]>
+
+/** Whether an address may not be fetched. */
+export type AddressPolicy = (ip: string) => boolean
+
+/** Error thrown when a URL is rejected for SSRF reasons. */
+export class SsrfError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SsrfError'
+  }
+}
+
+const lookupAsync = promisify(dns.lookup)
+
+export const defaultLookup: HostLookup = async (hostname) => {
+  const results = await lookupAsync(hostname, { all: true, verbatim: true })
+  return results.map((result) => result.address)
+}
+
+/**
+ * Ranges that are not globally routable but that ipaddr.js classifies as
+ * `unicast`: IPv4-compatible IPv6 (`::a.b.c.d`, deprecated), benchmarking
+ * (198.18.0.0/15), site-local IPv6 (deprecated) and local-use NAT64.
+ */
+const EXTRA_BLOCKED_RANGES: ReadonlyArray<[ipaddr.IPv4 | ipaddr.IPv6, number]> =
+  [
+    ipaddr.parseCIDR('::/96'),
+    ipaddr.parseCIDR('198.18.0.0/15'),
+    ipaddr.parseCIDR('fec0::/10'),
+    ipaddr.parseCIDR('64:ff9b:1::/48'),
+  ]
+
+/**
+ * Returns true if an IP address is anything other than a globally-routable
+ * public unicast address (i.e. loopback, private, link-local, unique-local,
+ * carrier-grade NAT, multicast, reserved, unspecified, etc.). Unparseable
+ * input is treated as blocked.
+ */
+export function isBlockedAddress(ip: string): boolean {
+  let addr: ipaddr.IPv4 | ipaddr.IPv6
+  try {
+    addr = ipaddr.parse(ip)
+  } catch {
+    return true
+  }
+
+  // Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) so they are
+  // classified by their embedded IPv4 range rather than as generic IPv6.
+  if (addr.kind() === 'ipv6') {
+    const v6 = addr as ipaddr.IPv6
+    if (v6.isIPv4MappedAddress()) {
+      addr = v6.toIPv4Address()
+    }
+  }
+
+  if (addr.range() !== 'unicast') return true
+  const parsed = addr
+  return EXTRA_BLOCKED_RANGES.some(([range, bits]) =>
+    range.kind() === 'ipv4'
+      ? parsed.kind() === 'ipv4' &&
+        (parsed as ipaddr.IPv4).match(range as ipaddr.IPv4, bits)
+      : parsed.kind() === 'ipv6' &&
+        (parsed as ipaddr.IPv6).match(range as ipaddr.IPv6, bits),
+  )
+}
+
+/**
+ * Strips IPv6 brackets that `URL.hostname` keeps (e.g. "[::1]" -> "::1").
+ */
+export function unwrapHost(hostname: string): string {
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return hostname.slice(1, -1)
+  }
+  return hostname
+}
+
+/**
+ * The one refusal for a hostname that does not resolve, or resolves to an
+ * address we may not fetch. One message for both, naming no address: on Cloud
+ * the fetch runs on our worker, so telling the cases apart, or printing what a
+ * name resolved to, would map our private network's names and addresses
+ * (AB827V0 1174).
+ */
+export function unreachableHostError(host: string): SsrfError {
+  return new SsrfError(
+    `Could not fetch "${host}": it does not resolve to a public address`,
+  )
+}
+
+/**
+ * Resolves `host` and returns its addresses only if EVERY one is allowed;
+ * otherwise throws {@link unreachableHostError}. One blocked answer refuses
+ * the host, because a connection may use any of them.
+ */
+export async function resolveAllowedAddresses(
+  host: string,
+  opts: { lookupHost?: HostLookup; isBlocked?: AddressPolicy } = {},
+): Promise<string[]> {
+  const lookupHost = opts.lookupHost ?? defaultLookup
+  const isBlocked = opts.isBlocked ?? isBlockedAddress
+  let addresses: string[]
+  try {
+    addresses = await lookupHost(host)
+  } catch {
+    throw unreachableHostError(host)
+  }
+  if (addresses.length === 0 || addresses.some((ip) => isBlocked(ip))) {
+    throw unreachableHostError(host)
+  }
+  return addresses
+}
+
+/**
+ * Throws an {@link SsrfError} if the URL is not safe to fetch from the server:
+ * non-http(s) schemes, IP literals in a private/reserved range, or hostnames
+ * that resolve to such a range.
+ *
+ * IP literals are always checked synchronously (no DNS needed). Hostname
+ * resolution is performed via `lookupHost` unless `resolveDns` is false — this
+ * lets callers that supply their own `fetch` (e.g. unit tests with stubbed
+ * responses) skip the network lookup while still rejecting literal addresses.
+ *
+ * This check alone does not pin the address a later connection uses; the
+ * default `read_url` transport (`pinned-fetch.ts`) validates again at connect
+ * time and connects only to the addresses it validated.
+ */
+export async function assertUrlAllowed(
+  url: URL,
+  opts: {
+    lookupHost?: HostLookup
+    resolveDns?: boolean
+    isBlocked?: AddressPolicy
+  } = {},
+): Promise<void> {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new SsrfError('Only http:// and https:// URLs are supported')
+  }
+
+  const host = unwrapHost(url.hostname)
+  const isBlocked = opts.isBlocked ?? isBlockedAddress
+
+  if (net.isIP(host) !== 0) {
+    if (isBlocked(host)) {
+      throw new SsrfError(
+        `Refusing to fetch private or reserved address: ${host}`,
+      )
+    }
+    return
+  }
+
+  if (opts.resolveDns === false) {
+    return
+  }
+
+  await resolveAllowedAddresses(host, {
+    lookupHost: opts.lookupHost,
+    isBlocked,
+  })
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/__tests__/integration/api-integration.test.ts` (3 matching lines):
+```
+// Note: fetchWithRetry does retry network errors, so we expect multiple calls
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+      expect(
+        testLogger.error.mock.calls.some(([payload]) =>
+          JSON.stringify(payload).includes('Network connection lost'),
+        ),
+      ).toBe(true)
+    })
+
+    test('should handle DNS resolution failures gracefully', async () => {
+      const fetchMock = setFetchMock(async () => {
+        const error = new Error('getaddrinfo ENOTFOUND api.codebuff.local')
+        error.name = 'ENOTFOUND'
+        throw error
+      })
+      const testLogger = createLoggerMocks()
+
+      await expect(
+        getUserInfoFromApiKey({
+          apiKey: 'dns-failure-token',
+          fields: ['id'],
+          logger: testLogger,
+        }),
+      ).rejects.toMatchObject({ statusCode: expect.any(Number) })
+
+      // Note: fetchWithRetry does retry network errors, so we expect multiple calls
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+      expect(
+        testLogger.error.mock.calls.some(([payload]) =>
+          JSON.stringify(payload).includes('ENOTFOUND'),
+        ),
+      ).toBe(true)
+    })
+  })
+})
+```
+- File `cli/src/utils/__tests__/freebuff-session-api.test.ts` (1 matching line):
+```
+test('a request that got no answer is a network error, a refused one is not', () => {
+  const timeout = new Error('The operation timed out.')
+  timeout.name = 'TimeoutError'
+  expect(isFreebuffSessionNetworkError(timeout)).toBe(true)
+  expect(isFreebuffSessionNetworkError(new Error('fetch failed'))).toBe(true)
+  const withCause = new Error('fetch failed')
+  ;(withCause as Error & { cause: Error }).cause = new Error(
+    'connect ECONNREFUSED 216.24.57.16:443',
+  )
+  expect(isFreebuffSessionNetworkError(withCause)).toBe(true)
+  expect(
+    isFreebuffSessionNetworkError(
+      new Error('getaddrinfo ENOTFOUND codebuff.com'),
+    ),
+  ).toBe(true)
+
+  expect(
+    isFreebuffSessionNetworkError(
+      new FreebuffSessionRequestError('slow down', 429),
+    ),
+  ).toBe(false)
+  expect(
+    isFreebuffSessionNetworkError(new Error('Unexpected token < in JSON')),
+  ).toBe(false)
+  expect(isFreebuffSessionNetworkError('fetch failed')).toBe(false)
+```
+- File `cli/src/utils/freebuff-session-api.ts` (1 matching line):
+```
+return sessionBaseUrl()
+  }
+}
+
+/**
+ * A network-layer failure: nothing came back, as opposed to a response we did
+ * not like. Bun's `fetch` surfaces these as `fetch failed`, a TimeoutError, or
+ * a bare socket code.
+ */
+export function isFreebuffSessionNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (isFreebuffSessionTimeoutError(error)) return true
+  return /fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|network/i.test(
+    `${error.message} ${(error.cause as Error | undefined)?.message ?? ''}`,
+  )
+}
+
+/**
+ * What the landing screen shows for a session request that never got an
+ * answer.
+ *
+ * Until 2026-09-19 it printed the runtime's error verbatim, so a user whose
+ * ISP could not route to this host — while every browser on the machine
+ * reached freebuff.com, which sits on a different address — read
+ * `The operation timed out.` and reinstalled. Four PLDT (Philippines) users
+```
+- File `common/src/doctor/node/network.ts` (1 matching line):
+```
+}
+
+// ---------------------------------------------------------------- reachability
+
+export type NetworkErrorKind = 'dns' | 'refused' | 'timeout' | 'reset' | 'tls' | 'offline' | 'other'
+
+const TLS_ERROR = /CERT|certificate|SSL|TLS|self[- ]signed|UNABLE_TO_(?:GET|VERIFY)/i
+
+export function classifyNetworkError(error: unknown): NetworkErrorKind {
+  const e = error as { code?: unknown; name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } } | undefined
+  const text = [e?.code, e?.name, e?.message, e?.cause?.code, e?.cause?.message].filter(v => typeof v === 'string').join(' ')
+  if (TLS_ERROR.test(text)) return 'tls'
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|DNS|resolve host/i.test(text)) return 'dns'
+  if (/ECONNREFUSED|ConnectionRefused/i.test(text)) return 'refused'
+  if (/ETIMEDOUT|Timeout|timed out|AbortError/i.test(text)) return 'timeout'
+  if (/ECONNRESET|socket hang up|ConnectionClosed|EPIPE/i.test(text)) return 'reset'
+  if (/ENETUNREACH|EHOSTUNREACH|FailedToOpenSocket|network is unreachable/i.test(text)) return 'offline'
+  return 'other'
+}
+
+export type Endpoint = { id: string; label: string; url: string }
+export type EndpointResult = { endpoint: Endpoint; ms: number } & ({ ok: true; status: number } | { ok: false; error: NetworkErrorKind })
+
+export async function probeEndpoint(endpoint: Endpoint, options: { fetch?: Fetch; timeoutMs?: number; now?: () => number } = {}): Promise<EndpointResult> {
+  const now = options.now ?? Date.now
+```
+- File `common/src/util/__tests__/error-api-details.test.ts` (1 matching line):
+```
+const error = Object.assign(
+        new Error(
+          `${code} fetching "https://www.codebuff.com/api/v1/chat/completions". For more information, pass \`verbose: true\` in the second argument to fetch()`,
+        ),
+        { code },
+      )
+      expect(isTransientNetworkError(error)).toBe(true)
+    }
+  })
+
+  it('detects DNS failures, keeping ETIMEOUT apart from ETIMEDOUT', () => {
+    // Bun's shape for a host that will not resolve (COD-965).
+    for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'ETIMEOUT']) {
+      const error = Object.assign(
+        new Error(`getaddrinfo ${code} www.codebuff.com`),
+        { code },
+      )
+      expect(isTransientNetworkError(error)).toBe(true)
+    }
+    expect(isTransientNetworkError({ code: 'ENOTFOUND' })).toBe(true)
+    expect(
+      isTransientNetworkError(Object.assign(new Error('x'), { code: 'ETIME' })),
+    ).toBe(false)
+  })
+```
+- File `common/src/util/__tests__/error-diagnostics.test.ts` (1 matching line):
+```
+['Convex id jd7f3k2m9q8w4e6r1t5y has no row', 'Convex id <id> has no row'],
+    ['Token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcd rejected', 'Token <id> rejected'],
+    ['Upload of 104857600 bytes took 120000ms', 'Upload of <n> bytes took 120000ms'],
+  ])('%s', (raw, expected) => {
+    expect(normalizeErrorMessage(raw)).toBe(expected)
+  })
+
+  test('keeps the words, codes and short numbers that tell failures apart', () => {
+    for (const message of [
+      'The operation timed out.',
+      'Cloud history request failed (404)',
+      'SQLITE_FULL: database or disk is full',
+      'getaddrinfo ENOTFOUND www.codebuff.com',
+      "This chat’s checkout is locked after its first run",
+      "can't open the folder: Desktop's profile was reset",
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+    ])
+      expect(normalizeErrorMessage(message)).toBe(message)
+  })
+
+  test('takes the first line, collapses whitespace and caps the length', () => {
+    expect(normalizeErrorMessage('Request failed\n    at /Users/jane/app/server.ts:12:3')).toBe('Request failed')
+    expect(normalizeErrorMessage('  too\t many   spaces ')).toBe('too many spaces')
+    const long = normalizeErrorMessage('word '.repeat(100))!
+    expect(long).toHaveLength(200)
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `sdk/src/__tests__/read-url-dns-pinning.test.ts`
+```
+/** The one refusal for a host that has no public address (ssrf.ts). */
+const unreachable = (host: string) =>
+  `Could not fetch "${host}": it does not resolve to a public address`
+      errorMessage: unreachable('localhost'),
+      errorMessage: unreachable('localhost'),
+        errorMessage: unreachable('localhost'),
+      // The second hop's host, refused before its request.
+      errorMessage: unreachable('internal.example'),
+    ).rejects.toThrow('it does not resolve to a public address')
+```
+- File `sdk/src/__tests__/read-url.test.ts`: "refuses a private answer, no answer and a failed lookup with one message and no address"
+```
+        'Could not fetch "intranet.example.com": it does not resolve to a public address',
+  // AB827V0 1174: on Cloud this runs on our worker, so a refusal that printed
+  // the resolved address, or told a private answer from no answer, mapped our
+  // private network's names.
+  it('refuses a private answer, no answer and a failed lookup with one message and no address', async () => {
+    const attempt = (lookupHost: (host: string) => Promise<string[]>) =>
+      readUrl({
+        url: 'http://cache.internal.example/',
+        resolveDns: true,
+        lookupHost,
+        fetch: async () => {
+          throw new Error('fetch should not be called')
+        },
+      }).then((result) => result[0].value)
+    const outcomes = await Promise.all([
+      attempt(async () => ['10.0.0.5']),
+      attempt(async () => ['93.184.216.34', '172.16.4.2']),
+      attempt(async () => []),
+      attempt(async () => {
+        throw Object.assign(new Error('getaddrinfo ENOTFOUND cache.internal.example'), {
+          code: 'ENOTFOUND',
+        })
+      }),
+    ])
+    for (const outcome of outcomes)
+      expect(outcome).toEqual({
+        url: 'http://cache.internal.example/',
+        errorMessage:
+          'Could not fetch "cache.internal.example": it does not resolve to a public address',
+      })
+  })
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/sdk/src/tools/pinned-fetch.ts b/sdk/src/tools/pinned-fetch.ts
+index 334bc33e7..1969d13be 100644
+--- a/sdk/src/tools/pinned-fetch.ts
++++ b/sdk/src/tools/pinned-fetch.ts
+@@ -1,73 +1,71 @@
+ import http from 'node:http'
+ import https from 'node:https'
+ import net from 'node:net'
+ import { pipeline, Readable } from 'node:stream'
+ import zlib from 'node:zlib'
+ 
+-import { resolveAllowedAddresses, unwrapHost } from './ssrf'
++import { resolveAllowedAddresses, unreachableHostError, unwrapHost } from './ssrf'
+ 
+ import type { AddressPolicy, HostLookup } from './ssrf'
+ import type { LookupAddress, LookupOptions } from 'node:dns'
+ import type { IncomingMessage } from 'node:http'
+ 
+ type LookupCallback = (
+   error: NodeJS.ErrnoException | null,
+   address: string | LookupAddress[],
+   family?: number,
+ ) => void
+ 
+ /**
+  * A `lookup` for `net.connect` that resolves through `lookupHost`, refuses the
+  * host if ANY answer is blocked, and hands the connection only the addresses
+  * it just validated.
+  *
+  * This is what closes DNS rebinding: the address that is checked is the
+  * address that is connected to, in one resolution, instead of a check that
+  * resolves the name and a fetch that resolves it again on its own.
+  */
+ export function validatingLookup(opts: {
+   lookupHost?: HostLookup
+   isBlocked?: AddressPolicy
+ }) {
+   return (
+     hostname: string,
+     options: LookupOptions,
+     callback: LookupCallback,
+   ): void => {
+     resolveAllowedAddresses(hostname, opts).then(
+       (addresses) => {
+         const wanted =
+           options?.family === 4 || options?.family === 6 ? options.family : 0
+         const entries = addresses
+           .map((address) => ({ address, family: net.isIP(address) }))
+           .filter((entry) => entry.family !== 0)
+           .filter((entry) => wanted === 0 || entry.family === wanted)
+         if (entries.length === 0) {
+-          const error: NodeJS.ErrnoException = new Error(
+-            `Could not resolve host "${hostname}"`,
+-          )
++          const error: NodeJS.ErrnoException = unreachableHostError(hostname)
+           error.code = 'ENOTFOUND'
+           callback(error, '', 0)
+           return
+         }
+         if (options?.all) callback(null, entries)
+         else callback(null, entries[0]!.address, entries[0]!.family)
+       },
+       (error: unknown) =>
+         callback(
+           error instanceof Error ? error : new Error(String(error)),
+           '',
+           0,
+         ),
+     )
+   }
+ }
+ 
+ function abortError(): Error {
+   const error = new Error('The operation was aborted')
+   error.name = 'AbortError'
+   return error
+ }
+ 
+ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+ 
+diff --git a/sdk/src/tools/ssrf.ts b/sdk/src/tools/ssrf.ts
+index 681e0ac14..0d76a2d45 100644
+--- a/sdk/src/tools/ssrf.ts
++++ b/sdk/src/tools/ssrf.ts
+@@ -63,82 +63,82 @@ export function isBlockedAddress(ip: string): boolean {
+       addr = v6.toIPv4Address()
+     }
+   }
+ 
+   if (addr.range() !== 'unicast') return true
+   const parsed = addr
+   return EXTRA_BLOCKED_RANGES.some(([range, bits]) =>
+     range.kind() === 'ipv4'
+       ? parsed.kind() === 'ipv4' &&
+         (parsed as ipaddr.IPv4).match(range as ipaddr.IPv4, bits)
+       : parsed.kind() === 'ipv6' &&
+         (parsed as ipaddr.IPv6).match(range as ipaddr.IPv6, bits),
+   )
+ }
+ 
+ /**
+  * Strips IPv6 brackets that `URL.hostname` keeps (e.g. "[::1]" -> "::1").
+  */
+ export function unwrapHost(hostname: string): string {
+   if (hostname.startsWith('[') && hostname.endsWith(']')) {
+     return hostname.slice(1, -1)
+   }
+   return hostname
+ }
+ 
++/**
++ * The one refusal for a hostname that does not resolve, or resolves to an
++ * address we may not fetch. One message for both, naming no address: on Cloud
++ * the fetch runs on our worker, so telling the cases apart, or printing what a
++ * name resolved to, would map our private network's names and addresses
++ * (AB827V0 1174).
++ */
++export function unreachableHostError(host: string): SsrfError {
++  return new SsrfError(
++    `Could not fetch "${host}": it does not resolve to a public address`,
++  )
++}
++
+ /**
+  * Resolves `host` and returns its addresses only if EVERY one is allowed;
+- * otherwise throws an {@link SsrfError}. One blocked answer refuses the host,
+- * because a connection may use any of them.
++ * otherwise throws {@link unreachableHostError}. One blocked answer refuses
++ * the host, because a connection may use any of them.
+  */
+ export async function resolveAllowedAddresses(
+   host: string,
+   opts: { lookupHost?: HostLookup; isBlocked?: AddressPolicy } = {},
+ ): Promise<string[]> {
+   const lookupHost = opts.lookupHost ?? defaultLookup
+   const isBlocked = opts.isBlocked ?? isBlockedAddress
+   let addresses: string[]
+   try {
+     addresses = await lookupHost(host)
+-  } catch (error) {
+-    throw new SsrfError(
+-      `Could not resolve host "${host}": ${
+-        error instanceof Error ? error.message : 'unknown error'
+-      }`,
+-    )
+-  }
+-
+-  if (addresses.length === 0) {
+-    throw new SsrfError(`Could not resolve host "${host}"`)
++  } catch {
++    throw unreachableHostError(host)
+   }
+-
+-  for (const ip of addresses) {
+-    if (isBlocked(ip)) {
+-      throw new SsrfError(
+-        `Host "${host}" resolves to a private or reserved address (${ip})`,
+-      )
+-    }
++  if (addresses.length === 0 || addresses.some((ip) => isBlocked(ip))) {
++    throw unreachableHostError(host)
+   }
+   return addresses
+ }
+ 
+ /**
+  * Throws an {@link SsrfError} if the URL is not safe to fetch from the server:
+  * non-http(s) schemes, IP literals in a private/reserved range, or hostnames
+  * that resolve to such a range.
+  *
+  * IP literals are always checked synchronously (no DNS needed). Hostname
+  * resolution is performed via `lookupHost` unless `resolveDns` is false — this
+  * lets callers that supply their own `fetch` (e.g. unit tests with stubbed
+  * responses) skip the network lookup while still rejecting literal addresses.
+  *
+  * This check alone does not pin the address a later connection uses; the
+  * default `read_url` transport (`pinned-fetch.ts`) validates again at connect
+  * time and connects only to the addresses it validated.
+  */
+ export async function assertUrlAllowed(
+   url: URL,
+   opts: {
+     lookupHost?: HostLookup
+     resolveDns?: boolean
+     isBlocked?: AddressPolicy
+   } = {},
+
+```
