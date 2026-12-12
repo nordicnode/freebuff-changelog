@@ -1,0 +1,342 @@
+diff --git a/cli/src/hooks/__tests__/use-send-message.test.tsx b/cli/src/hooks/__tests__/use-send-message.test.tsx
+index a83e09e93f..9292248bcb 100644
+--- a/cli/src/hooks/__tests__/use-send-message.test.tsx
++++ b/cli/src/hooks/__tests__/use-send-message.test.tsx
+@@ -15,6 +15,7 @@ import {
+ import { setProjectRoot, tryGetProjectRoot } from '../../project-files'
+ import { useChatStore } from '../../state/chat-store'
+ import { freebuffChatModel } from '../../state/freebuff-chat-store'
++import { getSelectedFreebuffModel } from '../../state/freebuff-model-store'
+ import { useFreebuffSessionStore } from '../../state/freebuff-session-store'
+ import { useByokSelectionStore } from '../../utils/byok'
+ import { stopActiveRun } from '../../utils/active-run'
+@@ -364,6 +365,58 @@ describe('useSendMessage continuation state', () => {
+     }
+   })
+ 
++  test('records the turn usage and the model on the saved reply', async () => {
++    const { setup, root } = await mountHost()
++    const run = sendMessageFromHost!({
++      content: 'count my tokens',
++      agentMode: 'LITE',
++    })
++
++    try {
++      await waitFor('SDK run', () => runCalls.length === 1)
++      // The SDK reports one receipt per root model request; a turn can have
++      // several, and the chat file gets their sum.
++      const reportUsage = runCalls[0].runConfig.onUsage
++      expect(typeof reportUsage).toBe('function')
++      reportUsage({
++        inputTokens: 1200,
++        outputTokens: 80,
++        cachedInputTokens: 1000,
++        totalTokens: 1280,
++        isRoot: true,
++      })
++      reportUsage({
++        inputTokens: 30,
++        outputTokens: 20,
++        cachedInputTokens: 0,
++        totalTokens: 50,
++        isRoot: true,
++      })
++      runCalls[0].resolve({
++        ...makeRunState('usage'),
++        output: { type: 'lastMessage', value: [] },
++      } as RunState)
++      await run
++
++      const saved = JSON.parse(
++        fs.readFileSync(path.join(testRoot, 'chat-messages.json'), 'utf8'),
++      ).at(-1)
++      // ccusage reads `metadata.model` and these exact token keys.
++      expect(saved.metadata.model).toBe(getSelectedFreebuffModel())
++      expect(saved.metadata.usage).toEqual({
++        inputTokens: 1230,
++        outputTokens: 100,
++        cacheReadInputTokens: 1000,
++        totalTokens: 1330,
++      })
++    } finally {
++      settlePendingRuns()
++      await run
++      flushSync(() => root.unmount())
++      setup.renderer.destroy()
++    }
++  })
++
+   test('follow-ups inherit rejected and aborted run snapshots without stale replacement', async () => {
+     const { setup, root } = await mountHost()
+     const runs: Promise<void>[] = []
+diff --git a/cli/src/hooks/helpers/send-message.ts b/cli/src/hooks/helpers/send-message.ts
+index d2ba708d6e..49da282860 100644
+--- a/cli/src/hooks/helpers/send-message.ts
++++ b/cli/src/hooks/helpers/send-message.ts
+@@ -43,7 +43,7 @@ import type {
+   PendingImageAttachment,
+   PendingTextAttachment,
+ } from '../../types/store'
+-import type { ChatMessage } from '../../types/chat'
++import type { ChatMessage, ChatTurnUsage } from '../../types/chat'
+ import type { FreebuffGateErrorKind } from '../../utils/error-handling'
+ import type { SendMessageTimerController } from '../../utils/send-message-timer'
+ import type { StreamController } from '../stream-state'
+@@ -323,6 +323,10 @@ export const setupStreamingContext = (params: {
+ export const handleRunCompletion = (params: {
+   runState: RunState
+   actualCredits: number | undefined
++  /** The turn's summed token usage, when the provider reported any. */
++  usage?: ChatTurnUsage
++  /** Provider model id the turn ran on. */
++  model?: string
+   timerController: SendMessageTimerController
+   updater: BatchedMessageUpdater
+   aiMessageId: string
+@@ -345,6 +349,8 @@ export const handleRunCompletion = (params: {
+   const {
+     runState,
+     actualCredits,
++    usage,
++    model,
+     timerController,
+     updater,
+     wasAbortedByUser,
+@@ -459,6 +465,13 @@ export const handleRunCompletion = (params: {
+   updater.markComplete({
+     ...(completionTime && { completionTime }),
+     ...(actualCredits !== undefined && { credits: actualCredits }),
++    // Written to chat-messages.json for usage trackers that read it.
++    ...((usage || model) && {
++      metadata: {
++        ...(model && { model }),
++        ...(usage && { usage }),
++      },
++    }),
+   })
+ }
+ 
+diff --git a/cli/src/hooks/use-send-message.ts b/cli/src/hooks/use-send-message.ts
+index 74b8691ae1..2b6aac29d1 100644
+--- a/cli/src/hooks/use-send-message.ts
++++ b/cli/src/hooks/use-send-message.ts
+@@ -36,6 +36,7 @@ import {
+ import { createEventHandlerState } from '../utils/create-event-handler-state'
+ import { captureCliFunnel, cliFunnelKey } from '../utils/cli-product-funnel'
+ import { createCliRunFunnel } from '../utils/cli-run-funnel'
++import { createTurnUsageAccumulator } from '../utils/turn-usage'
+ import { createRunConfig } from '../utils/create-run-config'
+ import { getAgentIdForMode } from '../utils/freebuff-agent-selection'
+ import {
+@@ -823,6 +824,14 @@ export const useSendMessage = ({
+       // called at the start of sendMessage to ensure they happen synchronously
+       // before any async work, so the router can correctly detect busy state.
+       let actualCredits: number | undefined
++      // The turn's tokens, summed as its usage receipts arrive, and the model
++      // it ran on: both land on the reply as `metadata.usage` / `metadata.model`
++      // so chat files carry what usage trackers (ccusage) need. The model is
++      // read once, here, so a pick made mid-run can't relabel this turn. An
++      // own-key turn neither spends Freebuff credits nor runs a Freebuff model,
++      // so it records neither.
++      const turnUsage = createTurnUsageAccumulator()
++      const turnModel = shouldUseByok ? undefined : getSelectedFreebuffModel()
+ 
+       // Checkpoint the turn to disk immediately so that killing the process
+       // (closed terminal, crash) can't lose the user's prompt, then keep the
+@@ -962,6 +971,11 @@ export const useSendMessage = ({
+                 runKills.event(event)
+               },
+               observeChunk: (chunk) => runFunnel.chunk(chunk),
++              // Only a Freebuff turn's receipts belong in the chat file: an
++              // own-key turn's tokens are not Freebuff usage.
++              ...(shouldUseByok
++                ? {}
++                : { onUsage: (receipt) => turnUsage.add(receipt) }),
+               signal: abortController.signal,
+               // BYOK never enters the Freebuff free-mode admission or budget path.
+               costMode: byok ? 'normal' : AGENT_MODE_TO_COST_MODE[agentMode],
+@@ -1242,6 +1256,8 @@ export const useSendMessage = ({
+         handleRunCompletion({
+           runState,
+           actualCredits,
++          usage: turnUsage.get(),
++          model: turnModel,
+           timerController,
+           updater,
+           aiMessageId,
+diff --git a/cli/src/types/chat.ts b/cli/src/types/chat.ts
+index ff2a8e09aa..a48ec74007 100644
+--- a/cli/src/types/chat.ts
++++ b/cli/src/types/chat.ts
+@@ -223,9 +223,29 @@ export type AgentMessage = {
+   subAgentCount?: number
+ }
+ 
++/**
++ * Provider-reported token counts for one assistant turn, summed over its model
++ * requests. Written to `metadata.usage` in chat-messages.json, where usage
++ * trackers (ccusage and others) read it. Cache writes are not in the provider
++ * receipt, so they are absent rather than zero.
++ */
++export type ChatTurnUsage = {
++  inputTokens: number
++  outputTokens: number
++  /** Cached prompt tokens read back on this turn. */
++  cacheReadInputTokens: number
++  totalTokens: number
++  /** Present only when every receipt of the turn reported it. */
++  reasoningOutputTokens?: number
++}
++
+ export type ChatMessageMetadata = {
+   /** Working directory where a bash command was executed */
+   bashCwd?: string
++  /** Provider model id this turn ran on, e.g. `deepseek/deepseek-v4-flash`. */
++  model?: string
++  /** The turn's token usage, for usage trackers that read chat files. */
++  usage?: ChatTurnUsage
+   /** UI-only marker for a response created in this process. Restored messages
+    * strip it so ads are never fetched retroactively into settled history. */
+   allowInlineAds?: boolean
+diff --git a/cli/src/utils/__tests__/turn-usage.test.ts b/cli/src/utils/__tests__/turn-usage.test.ts
+new file mode 100644
+index 0000000000..90f03517e4
+--- /dev/null
++++ b/cli/src/utils/__tests__/turn-usage.test.ts
+@@ -0,0 +1,58 @@
++import { describe, expect, test } from 'bun:test'
++
++import { createTurnUsageAccumulator } from '../turn-usage'
++
++import type { AgentUsageData } from '@codebuff/common/types/contracts/llm'
++
++const receipt = (usage: Partial<AgentUsageData>): AgentUsageData => ({
++  inputTokens: 0,
++  outputTokens: 0,
++  cachedInputTokens: 0,
++  totalTokens: 0,
++  isRoot: true,
++  ...usage,
++})
++
++describe('createTurnUsageAccumulator', () => {
++  test('is empty before the first receipt', () => {
++    expect(createTurnUsageAccumulator().get()).toBeUndefined()
++  })
++
++  test('sums a turn’s receipts and records cache reads as cacheReadInputTokens', () => {
++    const usage = createTurnUsageAccumulator()
++    usage.add(
++      receipt({
++        inputTokens: 1200,
++        outputTokens: 80,
++        cachedInputTokens: 1000,
++        totalTokens: 1280,
++      }),
++    )
++    usage.add(
++      receipt({
++        inputTokens: 30,
++        outputTokens: 20,
++        totalTokens: 50,
++      }),
++    )
++
++    expect(usage.get()).toEqual({
++      inputTokens: 1230,
++      outputTokens: 100,
++      cacheReadInputTokens: 1000,
++      totalTokens: 1330,
++    })
++  })
++
++  test('records reasoning tokens only when every receipt reported them', () => {
++    const full = createTurnUsageAccumulator()
++    full.add(receipt({ outputTokens: 10, totalTokens: 10, reasoningOutputTokens: 4 }))
++    full.add(receipt({ outputTokens: 5, totalTokens: 5, reasoningOutputTokens: 2 }))
++    expect(full.get()?.reasoningOutputTokens).toBe(6)
++
++    const partial = createTurnUsageAccumulator()
++    partial.add(receipt({ outputTokens: 10, totalTokens: 10, reasoningOutputTokens: 4 }))
++    partial.add(receipt({ outputTokens: 5, totalTokens: 5 }))
++    expect(partial.get()).not.toHaveProperty('reasoningOutputTokens')
++  })
++})
+diff --git a/cli/src/utils/create-run-config.ts b/cli/src/utils/create-run-config.ts
+index 18b7ff771d..d637cdb807 100644
+--- a/cli/src/utils/create-run-config.ts
++++ b/cli/src/utils/create-run-config.ts
+@@ -11,6 +11,7 @@ import {
+   createToolInputHandler,
+ } from './sdk-event-handlers'
+ 
++import type { AgentUsageData } from '@codebuff/common/types/contracts/llm'
+ import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+ import type { EventHandlerState, StreamChunkEvent } from './sdk-event-handlers'
+ import type { Logger } from '@codebuff/common/types/contracts/logger'
+@@ -52,6 +53,9 @@ export type CreateRunConfigParams = {
+   onBackgroundCommandExit?: (exit: BackgroundCommandExit) => void
+   /** See RunOptions.promptIsContinuation. */
+   promptIsContinuation?: boolean
++  /** Provider-reported usage for each root-agent model request (see
++   *  RunOptions.onUsage). Recorded per turn in chat-messages.json. */
++  onUsage?: (usage: AgentUsageData) => void
+   /** Best-effort native analytics observers, independent of UI projection. */
+   observeEvent?: (event: PrintModeEvent) => void
+   observeChunk?: (event: StreamChunkEvent) => void
+@@ -190,6 +194,7 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
+     drainSteeringMessages,
+     onBackgroundCommandExit,
+     promptIsContinuation,
++    onUsage: params.onUsage,
+     fileFilter: ((filePath: string) => {
+       if (isSensitiveFile(filePath)) return { status: 'blocked' }
+       return { status: 'allow' }
+diff --git a/cli/src/utils/turn-usage.ts b/cli/src/utils/turn-usage.ts
+new file mode 100644
+index 0000000000..429bc643f5
+--- /dev/null
++++ b/cli/src/utils/turn-usage.ts
+@@ -0,0 +1,42 @@
++import type { AgentUsageData } from '@codebuff/common/types/contracts/llm'
++import type { ChatTurnUsage } from '../types/chat'
++
++/**
++ * Sums one turn's provider usage receipts into the object written to
++ * `metadata.usage` in chat-messages.json, which usage trackers (ccusage and
++ * others) read per assistant message.
++ *
++ * Key names follow those trackers: the SDK's `cachedInputTokens` is recorded as
++ * `cacheReadInputTokens`, and a turn's cache write count is not in the receipt,
++ * so it is left out. Reasoning tokens are only recorded when every receipt of
++ * the turn reported them, so the sum is never a half count.
++ */
++export function createTurnUsageAccumulator() {
++  let usage: ChatTurnUsage | undefined
++  let everyReceiptHadReasoning = true
++
++  return {
++    add(receipt: AgentUsageData): void {
++      everyReceiptHadReasoning &&=
++        receipt.reasoningOutputTokens !== undefined
++      const next: ChatTurnUsage = {
++        inputTokens: (usage?.inputTokens ?? 0) + receipt.inputTokens,
++        outputTokens: (usage?.outputTokens ?? 0) + receipt.outputTokens,
++        cacheReadInputTokens:
++          (usage?.cacheReadInputTokens ?? 0) + receipt.cachedInputTokens,
++        totalTokens: (usage?.totalTokens ?? 0) + receipt.totalTokens,
++      }
++      if (everyReceiptHadReasoning) {
++        next.reasoningOutputTokens =
++          (usage?.reasoningOutputTokens ?? 0) +
++          (receipt.reasoningOutputTokens ?? 0)
++      }
++      usage = next
++    },
++
++    /** The turn's sum so far, or undefined before the first receipt. */
++    get(): ChatTurnUsage | undefined {
++      return usage
++    },
++  }
++}
