@@ -1,0 +1,1124 @@
+diff --git a/common/src/desktop-cloud/device-binding.ts b/common/src/desktop-cloud/device-binding.ts
+new file mode 100644
+index 000000000..dc9591bb0
+--- /dev/null
++++ b/common/src/desktop-cloud/device-binding.ts
+@@ -0,0 +1,87 @@
++/**
++ * A folder's device identity and its binding id: how a computer's folder is
++ * named to Cloud's device bridge (docs/desktop/device-execution.md). Desktop
++ * and the CLI both enroll folders, so both derive them here. Node-only.
++ */
++import { createHash } from 'node:crypto'
++import { realpath, stat } from 'node:fs/promises'
++import { dirname } from 'node:path'
++
++import { deviceIdentity } from './device-execution'
++
++import type { BigIntStats } from 'node:fs'
++
++export type FolderStat = (
++  path: string,
++  options: { bigint: true },
++) => Promise<Pick<BigIntStats, 'dev' | 'ino' | 'isDirectory'>>
++
++export type FolderIdentity = { path: string; dev: string; ino: string }
++
++/** The identities a client already bound folders with. */
++export type FolderIdentityRecords = {
++  read(): readonly FolderIdentity[]
++  /** Keeps one identity per path; nothing is written when it is unchanged. */
++  remember(identity: FolderIdentity): void
++}
++
++/**
++ * A folder's identity: its canonical path, filesystem device number and inode.
++ *
++ * The device number (`st_dev`) is the number the OS gave the mounted filesystem at boot, not a
++ * property of the disk. Linux numbers btrfs subvolumes, ZFS datasets, device-mapper volumes (LVM,
++ * LUKS) and NVMe partitions in the order they appear, and macOS numbers APFS volumes by the order
++ * their disk nodes were made, so an untouched folder can come back after a reboot with another
++ * number. Windows reports the volume serial number, which a reboot does not change. Until this
++ * kept the recorded number, such a folder lost its approval at the next launch (`folder-replaced`)
++ * and its chats were refused as "The local checkout changed": 223 of about 2,000 Linux and 695 of
++ * about 3,900 macOS Desktop users in the three days to 2026-11-10, against 282 of about 28,000 on
++ * Windows, nearly all within a minute of launch.
++ *
++ * So on macOS and Linux a folder at the same path with the same inode as a recorded identity keeps
++ * the recorded device number, and with it its approval and binding. A new inode (the folder was
++ * deleted and created again, re-cloned, restored) or a new path is still a different folder. A
++ * volume's own root is left alone: every volume mounted at one place has the same root inode.
++ */
++export async function deviceFolderIdentity(
++  path: string,
++  readStat: FolderStat = stat,
++  records?: FolderIdentityRecords,
++  platform: NodeJS.Platform = process.platform,
++): Promise<FolderIdentity> {
++  const canonicalPath = await realpath(path)
++  const identity = await readStat(canonicalPath, { bigint: true })
++  if (!identity.isDirectory()) throw new Error('Local folder is unavailable')
++  const current = { path: canonicalPath, dev: identity.dev.toString(), ino: identity.ino.toString() }
++  if (!records || platform === 'win32') return current
++  let recorded: FolderIdentity | undefined
++  try {
++    recorded = records.read().find(known => known.path === current.path && known.ino === current.ino)
++  } catch {
++    return current
++  }
++  if (!recorded || recorded.dev === current.dev) return current
++  const parent = dirname(current.path)
++  if (parent === current.path) return current
++  try {
++    if ((await readStat(parent, { bigint: true })).dev.toString() !== current.dev) return current
++  } catch {
++    return current
++  }
++  return { ...current, dev: recorded.dev }
++}
++
++// Keep the original JSON hash for IDs that were represented exactly by the old
++// number format. Large IDs must stay strings: rounding them can bind two
++// different directories to the same identity.
++function bindingIdPart(id: string) {
++  const numeric = Number(id)
++  return Number.isSafeInteger(numeric) ? numeric : id
++}
++
++export function deviceFolderBinding(apiHost: string, accountId: string, installId: string,
++  folder: { path: string; dev: string; ino: string }) {
++  return deviceIdentity(createHash('sha256').update(JSON.stringify([
++    apiHost, accountId, installId, folder.path, bindingIdPart(folder.dev), bindingIdPart(folder.ino),
++  ])).digest('hex'))
++}
+diff --git a/common/src/desktop-cloud/device-execution.ts b/common/src/desktop-cloud/device-execution.ts
+index 8aea366f8..78a455058 100644
+--- a/common/src/desktop-cloud/device-execution.ts
++++ b/common/src/desktop-cloud/device-execution.ts
+@@ -655,50 +655,62 @@ export const deviceValueResult = z
+   })
+   .strict()
+ export const deviceRequest = z.union([
+   deviceReadRequest,
+   deviceExecRequest,
+   deviceToolRequest,
+   deviceManifestRequest,
+   deviceHarnessRequest,
+   deviceReceiptRequest,
+   deviceMoveExportRequest,
+   deviceConnectChatRequest,
+   deviceAgenticOfferFactsRequest,
+   deviceSponsoredExecRequest,
+   deviceGitHubRequest,
+   deviceLocalMcpCallRequest,
+ ])
+ export const deviceResult = z.union([
+   deviceReadResult,
+   deviceExecResult,
+   deviceValueResult,
+   deviceToolFailure,
+ ])
+ export type DeviceToolScope = z.infer<typeof deviceToolScope>
+ export type DeviceRequest = z.infer<typeof deviceRequest>
+ export type DeviceResult = z.infer<typeof deviceResult>
++/**
++ * The refusal of an operation this build cannot read (a newer Cloud's), if the frame is one for
++ * this session and folder. Answering it ends the step at once; ignoring it, or dropping the
++ * link, left the step to its timeout.
++ */
++export function unreadableOperationRefusal(raw: unknown, sessionId: string, bindingId: string) {
++  const frame = raw as { type?: unknown; operation?: Record<string, unknown> } | null
++  const op = frame?.type === 'operation' ? frame.operation : undefined
++  if (!op || op.sessionId !== sessionId || op.bindingId !== bindingId || !deviceIdSchema.safeParse(op.id).success)
++    return undefined
++  return { id: op.id as string, result: { kind: 'error', code: 'refused' } satisfies DeviceResult }
++}
+ /**
+  * How long a device operation may take: the server's deadline for a mutating one, from when it
+  * is posted, and Desktop's cap on its own work, from when it arrives. A read's server deadline
+  * is shorter (DEVICE_OPERATION_MS or the caller's `answerMs`).
+  */
+ export function deviceOperationMs(request: DeviceRequest): number {
+   if (request.method !== 'tool') return DEVICE_EXEC_MS
+   if (request.name === 'request_elevation' || request.name === 'propose_hook') return DEVICE_ELEVATION_MS
+   if (request.name === 'sites_prepare_next') return DEVICE_NEXT_PREPARE_MS
+   return DEVICE_EXEC_MS
+ }
+ export const deviceRegistration = z
+   .object({
+     protocolVersion: z.literal(DEVICE_EXECUTION_VERSION),
+     deviceId: deviceIdSchema,
+     bindingId: deviceIdSchema,
+   })
+   .strict()
+ export const deviceExecutionRegistration = z
+   .object({
+     protocolVersion: z.literal(2),
+     deviceId: deviceIdSchema,
+     bindingId: deviceIdSchema,
+     context: deviceExecutionContext,
+   })
+diff --git a/sdk/src/device/connection.ts b/sdk/src/device/connection.ts
+new file mode 100644
+index 000000000..5ac1a266c
+--- /dev/null
++++ b/sdk/src/device/connection.ts
+@@ -0,0 +1,316 @@
++/**
++ * Enrolls one folder with Cloud's device bridge and keeps it connected, so a
++ * Freebuff turn Cloud runs reaches this computer's files and terminal
++ * (docs/desktop/device-execution.md). The CLI's connection: protocol 3,
++ * advertising nothing beyond native tools, answered by `createDeviceExecutor`.
++ *
++ * One `POST connect` registers the folder, binds its Cloud project and opens
++ * the NDJSON event stream. Each operation is authorized, run, and answered on
++ * `results`; a `cancel` frame aborts it. The server closes the stream every
++ * few minutes, and a stream with no frame for three heartbeats is treated as
++ * dead: it is reopened on the same session and token (`GET {id}/events`), as
++ * Desktop does, so an operation in flight keeps a token its result is taken
++ * with. Only a lapsed session (410) registers again; an execution device's
++ * session id is derived from its binding, so it comes back the same.
++ */
++import {
++  DEVICE_HEARTBEAT_MS,
++  DEVICE_PROJECT_HEADER,
++  DEVICE_SESSION_HEADER,
++  DEVICE_TOKEN_HEADER,
++  deviceCapabilities,
++  deviceFrame,
++  deviceOperationMs,
++  type DeviceExecutionTarget,
++  type DeviceOperation,
++  type DeviceResult,
++  type DeviceSession,
++  unreadableOperationRefusal,
++} from '@codebuff/common/desktop-cloud/device-execution'
++import {
++  deviceFolderBinding,
++  deviceFolderIdentity,
++  type FolderIdentityRecords,
++} from '@codebuff/common/desktop-cloud/device-binding'
++
++import type { DeviceExecutor } from './executor'
++
++const RECONNECT_DELAYS_MS = [250, 1000, 3000, 10_000, 30_000]
++const WATCHDOG_MS = DEVICE_HEARTBEAT_MS * 3
++const REQUEST_MS = 15_000
++
++export type DeviceProject = { id: string; name: string; repoKey?: string }
++
++export type DeviceConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'stopped'
++
++export class DeviceConnectionError extends Error {
++  constructor(
++    message: string,
++    readonly status?: number,
++  ) {
++    super(message)
++    this.name = 'DeviceConnectionError'
++  }
++}
++
++export type DeviceConnection = {
++  /** What a run names in `deviceExecution`. */
++  target: DeviceExecutionTarget
++  /** The Cloud project the folder is bound to. */
++  projectId: string
++  state(): DeviceConnectionState
++  stop(): Promise<void>
++}
++
++export async function connectDevice(params: {
++  /** The web origin the CLI talks to; part of the folder's binding. */
++  apiHost: string
++  token: string
++  accountId: string
++  /** This install's stable id: the registration's `deviceId`. */
++  installId: string
++  root: string
++  project: DeviceProject
++  executor: DeviceExecutor
++  records?: FolderIdentityRecords
++  fetch?: typeof fetch
++  /** Why a reconnect happened, for the CLI's logs; never shown to the model. */
++  onError?: (error: unknown) => void
++}): Promise<DeviceConnection> {
++  const fetcher = params.fetch ?? fetch
++  const base = `${params.apiHost}/api/v1/cloud/device-execution`
++  const auth = { Authorization: `Bearer ${params.token}` }
++  const life = new AbortController()
++  let state: DeviceConnectionState = 'connecting'
++  const setState = (next: DeviceConnectionState) => {
++    if (state !== 'stopped') state = next
++  }
++
++  const request = async (path: string, init: RequestInit, session?: DeviceSession) => {
++    const response = await fetcher(`${base}/${path}`, {
++      ...init,
++      redirect: 'error',
++      headers: {
++        'Content-Type': 'application/json',
++        ...auth,
++        ...(session ? { [DEVICE_TOKEN_HEADER]: session.token } : {}),
++      },
++    })
++    if (!response.ok) {
++      const body = (await response.json().catch(() => null)) as { error?: unknown } | null
++      throw new DeviceConnectionError(
++        typeof body?.error === 'string' ? body.error.slice(0, 512) : `Device bridge answered ${response.status}`,
++        response.status,
++      )
++    }
++    return response
++  }
++
++  const capabilities = deviceCapabilities.parse(
++    await (
++      await request('capabilities?protocolVersion=3&connect=1', {
++        method: 'GET',
++        signal: AbortSignal.timeout(REQUEST_MS),
++      })
++    ).json(),
++  )
++  if (!capabilities.enabled) throw new DeviceConnectionError('Running tools on this computer is unavailable for this account', 403)
++  if (capabilities.nativeProtocolVersion !== 3 || !capabilities.connect)
++    throw new DeviceConnectionError('The server does not support this CLI version; update Freebuff', 426)
++
++  const identity = await deviceFolderIdentity(params.root, undefined, params.records)
++  params.records?.remember(identity)
++  const bindingId = deviceFolderBinding(params.apiHost, params.accountId, params.installId, identity)
++  const registration = {
++    protocolVersion: 3 as const,
++    deviceId: params.installId,
++    bindingId,
++    context: params.executor.context,
++  }
++
++  let session: DeviceSession | undefined
++  let projectId: string | undefined
++  const pending = new Map<string, AbortController>()
++
++  /** One stream: the same session's events, or `POST connect` the first time and after a lapse. */
++  async function openStream(signal: AbortSignal) {
++    if (session) {
++      const response = await request(`${session.sessionId}/events`, { method: 'GET', signal }, session).catch(error => {
++        if (error instanceof DeviceConnectionError && error.status === 410) return null
++        throw error
++      })
++      if (response?.body) return response.body
++    }
++    const response = await request('connect', {
++      method: 'POST',
++      body: JSON.stringify({
++        registration,
++        project: params.project,
++        ...(session ? { sessionId: session.sessionId } : {}),
++      }),
++      signal,
++    })
++    const sessionId = response.headers.get(DEVICE_SESSION_HEADER)
++    const token = response.headers.get(DEVICE_TOKEN_HEADER)
++    if (!sessionId || !token || !response.body) throw new DeviceConnectionError('Invalid device connection')
++    session = { sessionId, token }
++    projectId = response.headers.get(DEVICE_PROJECT_HEADER) ?? projectId
++    return response.body
++  }
++
++  async function answer(op: DeviceOperation) {
++    const abort = new AbortController()
++    pending.set(op.id, abort)
++    const signal = AbortSignal.any([
++      life.signal,
++      abort.signal,
++      AbortSignal.timeout(Math.max(1, Math.min(deviceOperationMs(op.request), op.expiresAt - Date.now()))),
++    ])
++    let result: DeviceResult
++    try {
++      // Nothing has run yet: a failed authorize changes nothing.
++      await (
++        await request(`${op.sessionId}/authorize`, { method: 'POST', body: JSON.stringify({ id: op.id }), signal }, session)
++      ).body?.cancel()
++      result = await params.executor.execute(op, signal)
++    } catch (error) {
++      params.onError?.(error)
++      result = { kind: 'error', code: 'unavailable' }
++    } finally {
++      pending.delete(op.id)
++    }
++    if (op.expiresAt <= Date.now() || life.signal.aborted) return
++    await postResult(op.sessionId, op.id, result)
++  }
++
++  /** With the current token: a lapse may have registered again while the operation ran. */
++  function postResult(sessionId: string, id: string, result: DeviceResult) {
++    return request(
++      `${sessionId}/results`,
++      {
++        method: 'POST',
++        body: JSON.stringify({ id, result }),
++        signal: AbortSignal.any([life.signal, AbortSignal.timeout(REQUEST_MS)]),
++      },
++      session,
++    )
++      .then(response => response.body?.cancel())
++      .catch(params.onError)
++  }
++
++  /** Reads frames until the stream ends, is cancelled, or goes quiet. */
++  async function readFrames(body: ReadableStream<Uint8Array>, onReady: () => void) {
++    const reader = body.getReader()
++    const decoder = new TextDecoder()
++    let buffer = ''
++    let lastFrameAt = Date.now()
++    const watchdog = setInterval(() => {
++      if (Date.now() - lastFrameAt > WATCHDOG_MS) void reader.cancel().catch(() => {})
++    }, DEVICE_HEARTBEAT_MS)
++    try {
++      for (;;) {
++        const { done, value } = await reader.read()
++        if (done) return
++        buffer += decoder.decode(value, { stream: true })
++        for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
++          const line = buffer.slice(0, end).trim()
++          buffer = buffer.slice(end + 1)
++          if (!line) continue
++          lastFrameAt = Date.now()
++          const raw: unknown = JSON.parse(line)
++          const parsed = deviceFrame.safeParse(raw)
++          if (!parsed.success) {
++            // A newer Cloud's operation this build cannot read is refused, as Desktop does.
++            const sessionId = session?.sessionId
++            const refusal = sessionId && unreadableOperationRefusal(raw, sessionId, bindingId)
++            if (refusal) void postResult(sessionId, refusal.id, refusal.result)
++            continue
++          }
++          const frame = parsed.data
++          if (frame.type === 'ready') onReady()
++          else if (frame.type === 'cancel') pending.get(frame.id)?.abort()
++          else if (frame.type === 'operation') {
++            const op = frame.operation
++            if (
++              session &&
++              op.sessionId === session.sessionId &&
++              op.bindingId === bindingId &&
++              op.expiresAt > Date.now() &&
++              !pending.has(op.id)
++            )
++              void answer(op)
++          }
++        }
++      }
++    } finally {
++      clearInterval(watchdog)
++      reader.releaseLock()
++    }
++  }
++
++  // The first stream must come up before the caller submits a run.
++  let firstReady: () => void = () => {}
++  let firstFailed: (error: unknown) => void = () => {}
++  const ready = new Promise<void>((resolveReady, rejectReady) => {
++    firstReady = resolveReady
++    firstFailed = rejectReady
++  })
++  void (async () => {
++    let attempt = 0
++    let everReady = false
++    while (!life.signal.aborted) {
++      try {
++        const body = await openStream(life.signal)
++        await readFrames(body, () => {
++          attempt = 0
++          everReady = true
++          setState('connected')
++          firstReady()
++        })
++      } catch (error) {
++        if (life.signal.aborted) return
++        params.onError?.(error)
++        // A refusal of the account or the folder will not pass on retry.
++        if (error instanceof DeviceConnectionError && error.status && [400, 401, 403, 409].includes(error.status)) {
++          if (!everReady) firstFailed(error)
++          setState('stopped')
++          return
++        }
++      }
++      if (life.signal.aborted) return
++      setState('reconnecting')
++      const wait = RECONNECT_DELAYS_MS[Math.min(attempt++, RECONNECT_DELAYS_MS.length - 1)]!
++      await new Promise(resolveWait => setTimeout(resolveWait, wait))
++    }
++  })()
++
++  let timer: ReturnType<typeof setTimeout> | undefined
++  await Promise.race([
++    ready,
++    new Promise((_, reject) => {
++      timer = setTimeout(() => reject(new DeviceConnectionError('Device connection timed out')), REQUEST_MS)
++    }),
++  ])
++    .catch(error => {
++      life.abort()
++      throw error
++    })
++    .finally(() => clearTimeout(timer))
++
++  return {
++    target: { sessionId: session!.sessionId, bindingId },
++    projectId: projectId ?? params.project.id,
++    state: () => state,
++    async stop() {
++      if (state === 'stopped') return
++      setState('stopped')
++      life.abort()
++      for (const abort of pending.values()) abort.abort()
++      const issued = session
++      if (issued)
++        await request(`${issued.sessionId}/connection`, { method: 'DELETE', signal: AbortSignal.timeout(5000) }, issued)
++          .then(response => response.body?.cancel())
++          .catch(() => {})
++    },
++  }
++}
+diff --git a/sdk/src/device/executor.test.ts b/sdk/src/device/executor.test.ts
+new file mode 100644
+index 000000000..e47c6a874
+--- /dev/null
++++ b/sdk/src/device/executor.test.ts
+@@ -0,0 +1,125 @@
++import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
++import { createHash } from 'node:crypto'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
++
++import { createDeviceExecutor } from './executor'
++
++import type { DeviceOperation } from '@codebuff/common/desktop-cloud/device-execution'
++
++const SESSION = '11111111-1111-4111-a111-111111111111'
++const BINDING = '22222222-2222-4222-a222-222222222222'
++const scope = { workspaceId: 'w1', runId: 'r1', mode: 'build' as const }
++
++let dir: string
++let root: string
++let journal: string
++
++beforeEach(async () => {
++  dir = await mkdtemp(join(tmpdir(), 'device-executor-'))
++  root = join(dir, 'project')
++  journal = join(dir, 'journal')
++  await Bun.write(join(root, '.keep'), '')
++})
++afterEach(() => rm(dir, { recursive: true, force: true }))
++
++function op(id: string, request: DeviceOperation['request']): DeviceOperation {
++  return { id, sessionId: SESSION, bindingId: BINDING, expiresAt: Date.now() + 60_000, request }
++}
++
++function write(id: string, content: string, mode: 'build' | 'plan' = 'build') {
++  return op(id, {
++    method: 'tool',
++    scope: { ...scope, mode },
++    name: 'write_file',
++    input: { type: 'file', path: 'a.txt', content },
++  })
++}
++
++const signal = () => new AbortController().signal
++const ID = '33333333-3333-4333-a333-333333333333'
++
++describe('createDeviceExecutor journal', () => {
++  test('a redelivered step answers its saved result and never runs again, even after a restart', async () => {
++    const first = await createDeviceExecutor({ root, journal })
++    const result = await first.execute(write(ID, 'one'), signal())
++    expect(result.kind).toBe('value')
++    expect(await readFile(join(root, 'a.txt'), 'utf8')).toBe('one')
++
++    await writeFile(join(root, 'a.txt'), 'changed by the user')
++    const restarted = await createDeviceExecutor({ root, journal })
++    expect(await restarted.execute(write(ID, 'one'), signal())).toEqual(result)
++    expect(await readFile(join(root, 'a.txt'), 'utf8')).toBe('changed by the user')
++  })
++
++  test('an id reused for another request is refused', async () => {
++    const executor = await createDeviceExecutor({ root, journal })
++    await executor.execute(write(ID, 'one'), signal())
++    await expect(executor.execute(write(ID, 'two'), signal())).rejects.toThrow('Operation ID reused')
++    expect(await readFile(join(root, 'a.txt'), 'utf8')).toBe('one')
++  })
++
++  test('a step that started but saved no result fails closed and its receipt says unknown', async () => {
++    const request = write(ID, 'one').request
++    const key = createHash('sha256').update(`${SESSION}:${BINDING}:${ID}`).digest('hex')
++    const digest = createHash('sha256').update(JSON.stringify(request)).digest('hex')
++    await Bun.write(join(journal, `${key}.started`), digest)
++    const executor = await createDeviceExecutor({ root, journal })
++    await expect(executor.execute(write(ID, 'one'), signal())).rejects.toThrow()
++    expect(await Bun.file(join(root, 'a.txt')).exists()).toBe(false)
++
++    const receipt = await executor.execute(
++      op('44444444-4444-4444-a444-444444444444', { method: 'receipt', scope, operationId: ID, digest }),
++      signal(),
++    )
++    expect(receipt).toMatchObject({ kind: 'value', value: { state: 'unknown' } })
++  })
++
++  test('a finished step’s receipt carries its result', async () => {
++    const executor = await createDeviceExecutor({ root, journal })
++    const request = write(ID, 'one')
++    const result = await executor.execute(request, signal())
++    const digest = createHash('sha256').update(JSON.stringify(request.request)).digest('hex')
++    const receipt = await executor.execute(
++      op('44444444-4444-4444-a444-444444444444', { method: 'receipt', scope, operationId: ID, digest }),
++      signal(),
++    )
++    expect(receipt).toMatchObject({ kind: 'value', value: { state: 'completed', result } })
++  })
++
++  test('a background command runs, and its chat is not settled until it ends', async () => {
++    const executor = await createDeviceExecutor({ root, journal })
++    const start = op(ID, {
++      method: 'tool',
++      scope,
++      name: 'run_terminal_command',
++      input: { command: 'sleep 30', process_type: 'BACKGROUND' },
++    })
++    const started = await executor.execute(start, signal())
++    expect(started).toMatchObject({ kind: 'value', value: [{ value: { processId: expect.any(Number) } }] })
++    const digest = createHash('sha256').update(JSON.stringify(start.request)).digest('hex')
++    const receipt = () =>
++      executor.execute(
++        op(crypto.randomUUID(), { method: 'receipt', scope, operationId: ID, digest }),
++        signal(),
++      )
++    expect(await receipt()).toMatchObject({ value: { state: 'completed', settled: false } })
++
++    executor.close()
++    let settled = false
++    for (let i = 0; i < 50 && !settled; i++) {
++      await Bun.sleep(100)
++      settled = ((await receipt()) as { value: { settled: boolean } }).value.settled
++    }
++    expect(settled).toBe(true)
++  })
++
++  test('plan mode changes no file', async () => {
++    const executor = await createDeviceExecutor({ root, journal })
++    const result = await executor.execute(write(ID, 'one', 'plan'), signal())
++    expect(result.kind).toBe('tool_error')
++    expect(await Bun.file(join(root, 'a.txt')).exists()).toBe(false)
++  })
++})
+diff --git a/sdk/src/device/executor.ts b/sdk/src/device/executor.ts
+new file mode 100644
+index 000000000..d39201ff2
+--- /dev/null
++++ b/sdk/src/device/executor.ts
+@@ -0,0 +1,377 @@
++/**
++ * Answers Cloud's device operations for one folder, so a Freebuff turn that
++ * Cloud runs can use this computer's files and terminal
++ * (docs/desktop/device-execution.md). The CLI's executor: only what a Freebuff
++ * agent turn sends (`manifest`, `tool`, `exec`, `receipt`), with the SDK's own
++ * tool adapters, as the CLI's local loop runs them. Anything else is refused,
++ * and the registration advertises none of it.
++ *
++ * A BACKGROUND command runs as in the local loop: its result names its log
++ * files and PID, which the agent reads and stops with later terminal calls. It
++ * lives until `close()` (or the process exits), not until its operation ends.
++ *
++ * The journal rule is Desktop's (freebuff-desktop/.../device-executor.ts): a
++ * changing step writes its `.started` marker BEFORE any side effect, and its
++ * result after. A crash between the two is unknown, never replayed; a
++ * redelivered operation with the same request answers the saved result.
++ */
++import { spawn } from 'node:child_process'
++import { createHash } from 'node:crypto'
++import { promises as fs } from 'node:fs'
++import { mkdir, open, opendir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
++import { homedir } from 'node:os'
++import { join, resolve } from 'node:path'
++
++import {
++  DEVICE_EXEC_FRAME_BYTES,
++  deviceRequest,
++  deviceResult,
++  type DeviceOperation,
++  type DeviceResult,
++  type DeviceToolScope,
++} from '@codebuff/common/desktop-cloud/device-execution'
++import {
++  refusedUserFolderDelete,
++  userFolderDeleteRefusal,
++} from '@codebuff/common/desktop-cloud/user-folder-delete'
++
++import { getSystemProcessEnv } from '../env'
++import { getBundledRgPath } from '../native/ripgrep'
++import { applyPatchTool } from '../tools/apply-patch'
++import { changeFile } from '../tools/change-file'
++import { codeSearch } from '../tools/code-search'
++import { glob } from '../tools/glob'
++import { listDirectory } from '../tools/list-directory'
++import { getFiles, getImageFile } from '../tools/read-files'
++import {
++  getActiveTerminalCommandProcesses,
++  killProcessGroup,
++  runTerminalCommand,
++} from '../tools/run-terminal-command'
++import { findWindowsBash } from '../tools/windows-bash'
++
++/** How long a result answers a reconnect that lost it; its `.started` marker stays. */
++const RECEIPT_MS = 10 * 60_000
++/** How long a `.started` marker refuses its operation id (Desktop's TOMBSTONE_MS). */
++const TOMBSTONE_MS = 35 * 24 * 60 * 60_000
++const PRUNE_MS = 60 * 60_000
++
++/** Tools that change nothing: answered without a journal entry. */
++const READ_TOOLS = new Set(['read_image', 'read_files', 'list_directory', 'glob', 'code_search'])
++const PLAN_MODE_REFUSAL = 'Plan mode cannot change files. Present the plan instead.'
++
++export type DeviceExecutor = Awaited<ReturnType<typeof createDeviceExecutor>>
++
++export async function createDeviceExecutor(params: {
++  root: string
++  /** A private directory for this folder's receipts. */
++  journal: string
++}) {
++  const cwd = await realpath(params.root)
++  const folder = await stat(cwd)
++  if (!folder.isDirectory()) throw new Error('Device execution requires a directory')
++  await mkdir(params.journal, { recursive: true, mode: 0o700 })
++  /** By `session:binding:operation`; a scope-less `exec` has no workspace. */
++  const running = new Map<string, { digest: string; result: Promise<DeviceResult>; workspaceId?: string }>()
++  /** Each chat's BACKGROUND commands, by PID. */
++  const background = new Map<string, Set<number>>()
++  const lifetime = new AbortController()
++  let prunedAt = 0
++
++  /** Nothing of this chat can still change files: Cloud may move it off this computer (web transfer.ts). */
++  function settled(workspaceId: string, self: string) {
++    const live = new Set(getActiveTerminalCommandProcesses().map(process => process.pid))
++    const pids = background.get(workspaceId)
++    for (const pid of pids ?? []) if (!live.has(pid)) pids!.delete(pid)
++    return (
++      !pids?.size &&
++      ![...running].some(([key, work]) => key !== self && (!work.workspaceId || work.workspaceId === workspaceId))
++    )
++  }
++
++  /** Old receipts and markers go; bounded by age, not count, as Desktop's are. */
++  async function prune() {
++    if (Date.now() - prunedAt < PRUNE_MS) return
++    prunedAt = Date.now()
++    for await (const file of await opendir(params.journal)) {
++      if (!file.isFile() || !/^[a-f0-9]{64}\.(started|json|json\.tmp)$/.test(file.name)) continue
++      const path = join(params.journal, file.name)
++      const info = await stat(path).catch(() => null)
++      const maxAge = file.name.endsWith('.started') ? TOMBSTONE_MS : RECEIPT_MS
++      if (info && info.mtimeMs < Date.now() - maxAge) await rm(path, { force: true }).catch(() => {})
++    }
++  }
++
++  function guardDelete(command: string, commandCwd: string) {
++    let refusal: string | null = null
++    try {
++      const found = refusedUserFolderDelete(command, {
++        platform: process.platform,
++        cwd: commandCwd,
++        home: homedir(),
++        env: getSystemProcessEnv(),
++      })
++      refusal = found
++        ? userFolderDeleteRefusal(found, { platform: process.platform, projectRoot: cwd })
++        : null
++    } catch {
++      return // The guard failed; the command goes through, as on Desktop.
++    }
++    if (refusal) throw new Error(refusal)
++  }
++
++  async function tool(
++    name: string,
++    input: Record<string, any>,
++    scope: DeviceToolScope,
++    signal: AbortSignal,
++  ): Promise<unknown> {
++    const mode = scope.mode
++    switch (name) {
++      case 'end_turn':
++        return [{ type: 'json', value: { message: 'Turn ended.' } }]
++      case 'run_file_change_hooks':
++        return [{ type: 'json', value: { message: 'File change hooks are not supported in the CLI' } }]
++      case 'read_image':
++        return getImageFile({ filePath: String(input.filePath), cwd, fs })
++      case 'read_files':
++        return getFiles({
++          ...input,
++          filePaths: input.filePaths,
++          cwd,
++          fs,
++          limitContent: !input.fullContent,
++          enforceEnvPolicy: true,
++        })
++      case 'list_directory':
++        return listDirectory({ directoryPath: input.path, projectPath: cwd, fs })
++      case 'glob':
++        return glob({
++          pattern: input.pattern,
++          cwd: input.cwd,
++          projectPath: cwd,
++          maxResults: input.max_results,
++          fs,
++          useRipgrep: true,
++          signal,
++        })
++      case 'code_search':
++        return codeSearch({ ...input, projectPath: cwd, maxResults: input.max_results, signal } as Parameters<typeof codeSearch>[0])
++      case 'write_file':
++      case 'str_replace':
++        if (mode === 'plan') throw new Error(PLAN_MODE_REFUSAL)
++        return changeFile({ parameters: input, cwd, fs })
++      case 'apply_patch':
++        if (mode === 'plan') throw new Error(PLAN_MODE_REFUSAL)
++        return applyPatchTool({ parameters: input, cwd, fs })
++      case 'run_terminal_command': {
++        if (typeof input.command !== 'string') throw new Error('Command is required')
++        const commandCwd = resolve(cwd, input.cwd ?? '.')
++        guardDelete(input.command, commandCwd)
++        const backgrounded = input.process_type === 'BACKGROUND'
++        const output = await runTerminalCommand({
++          command: input.command,
++          cwd: commandCwd,
++          process_type: backgrounded ? 'BACKGROUND' : 'SYNC',
++          timeout_seconds: Math.min(300, Math.max(0, Number(input.timeout_seconds ?? 30))),
++          env: getSystemProcessEnv(),
++          // The operation's signal ends with its deadline; a background command outlives it.
++          signal: backgrounded ? lifetime.signal : signal,
++        })
++        const pid = (output[0]?.value as { processId?: unknown } | undefined)?.processId
++        if (backgrounded && typeof pid === 'number') {
++          const pids = background.get(scope.workspaceId) ?? new Set<number>()
++          background.set(scope.workspaceId, pids.add(pid))
++        }
++        return output
++      }
++      default:
++        throw new Error('Tool is unavailable for this device turn')
++    }
++  }
++
++  async function answer(op: DeviceOperation, signal: AbortSignal): Promise<DeviceResult> {
++    const request = deviceRequest.parse(op.request)
++    if (request.method === 'manifest') return { kind: 'value', value: [] }
++    if (request.method === 'receipt') {
++      const key = journalKey(op.sessionId, op.bindingId, request.operationId)
++      const started = await readFile(join(params.journal, key + '.started'), 'utf8').catch(() => null)
++      if (!started) return { kind: 'value', value: { state: 'missing' } }
++      if (started !== request.digest) throw new Error('Receipt digest mismatch')
++      const saved = await readFile(join(params.journal, key + '.json'), 'utf8').then(
++        text => deviceResult.parse(JSON.parse(text)),
++        () => null,
++      )
++      const done = settled(request.scope.workspaceId, `${op.sessionId}:${op.bindingId}:${op.id}`)
++      return {
++        kind: 'value',
++        value: saved
++          ? { state: 'completed', result: saved, settled: done }
++          : { settled: done, state: running.has(`${op.sessionId}:${op.bindingId}:${request.operationId}`) ? 'running' : 'unknown' },
++      }
++    }
++    if (request.method === 'tool' && READ_TOOLS.has(request.name)) {
++      try {
++        return { kind: 'value', value: await tool(request.name, inputOf(request.input), request.scope, signal) }
++      } catch (error) {
++        signal.throwIfAborted()
++        return toolError(error)
++      }
++    }
++    if (request.method !== 'tool' && request.method !== 'exec') return { kind: 'error', code: 'refused' }
++    await prune()
++    const current = await stat(cwd)
++    if (current.dev !== folder.dev || current.ino !== folder.ino) throw new Error('Device folder was replaced')
++    return journaled(op, request, signal)
++  }
++
++  async function journaled(
++    op: DeviceOperation,
++    request: Extract<ReturnType<typeof deviceRequest.parse>, { method: 'tool' | 'exec' }>,
++    signal: AbortSignal,
++  ): Promise<DeviceResult> {
++    const key = journalKey(op.sessionId, op.bindingId, op.id)
++    const digest = sha256(JSON.stringify(request))
++    const started = join(params.journal, key + '.started')
++    const receipt = join(params.journal, key + '.json')
++    try {
++      const file = await open(started, 'wx', 0o600)
++      try {
++        await file.writeFile(digest)
++        await file.sync()
++      } finally {
++        await file.close()
++      }
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
++      if ((await readFile(started, 'utf8')) !== digest) throw new Error('Operation ID reused')
++      // A missing receipt fails closed: the step may have run, so it is never run again.
++      return deviceResult.parse(JSON.parse(await readFile(receipt, 'utf8')))
++    }
++    signal.throwIfAborted()
++    let result: DeviceResult
++    try {
++      result =
++        request.method === 'exec'
++          ? await execCommand(cwd, request.command, request.outputLimit, signal)
++          : { kind: 'value', value: await tool(request.name, inputOf(request.input), request.scope, signal) }
++    } catch (error) {
++      // Cancellation can interrupt a side effect: leave only the started marker.
++      if (signal.aborted || request.method === 'exec') throw error
++      result = toolError(error)
++    }
++    signal.throwIfAborted()
++    const encoded = JSON.stringify(result)
++    if (Buffer.byteLength(encoded) > DEVICE_EXEC_FRAME_BYTES)
++      throw new Error('Device result exceeds transport limit; outcome must be reconciled')
++    const file = await open(receipt + '.tmp', 'wx', 0o600)
++    try {
++      await file.writeFile(encoded)
++      await file.sync()
++    } finally {
++      await file.close()
++    }
++    await rename(receipt + '.tmp', receipt)
++    return result
++  }
++
++  return {
++    context: {
++      platform: process.platform as 'darwin' | 'linux' | 'win32',
++      nativeTools: true as const,
++      cwd,
++      rg: getBundledRgPath(),
++    },
++    /** One operation; a redelivery of a running one shares its answer. */
++    execute(op: DeviceOperation, signal: AbortSignal): Promise<DeviceResult> {
++      const key = `${op.sessionId}:${op.bindingId}:${op.id}`
++      const digest = sha256(JSON.stringify(op.request))
++      const pending = running.get(key)
++      if (pending)
++        return pending.digest === digest ? pending.result : Promise.reject(new Error('Operation ID reused'))
++      if (op.expiresAt <= Date.now()) return Promise.reject(new Error('Device operation expired'))
++      const result = answer(op, signal).finally(() => running.delete(key))
++      running.set(key, { digest, result, workspaceId: 'scope' in op.request ? op.request.scope.workspaceId : undefined })
++      return result
++    },
++    /** Stops the BACKGROUND commands this executor started. */
++    close() {
++      lifetime.abort()
++    },
++  }
++}
++
++function journalKey(sessionId: string, bindingId: string, operationId: string) {
++  return sha256(`${sessionId}:${bindingId}:${operationId}`)
++}
++
++function sha256(text: string) {
++  return createHash('sha256').update(text).digest('hex')
++}
++
++function inputOf(input: unknown): Record<string, any> {
++  return input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, any>) : {}
++}
++
++function toolError(error: unknown): DeviceResult {
++  return {
++    kind: 'tool_error',
++    message: (error instanceof Error ? error.message : 'Device tool failed').slice(0, 4000),
++  }
++}
++
++/** Cloud's own commands (read-only git, attachment writes): bash, output capped, killed on abort. */
++function execCommand(cwd: string, command: string, limit: number, signal: AbortSignal): Promise<DeviceResult> {
++  signal.throwIfAborted()
++  const shell = process.platform === 'win32' ? findWindowsBash(getSystemProcessEnv()) : '/bin/bash'
++  if (!shell)
++    return Promise.resolve({ kind: 'exec', stdout: '', stderr: 'Git Bash was not found on this computer', statusCode: 127 })
++  return new Promise((resolvePromise, reject) => {
++    const child = spawn(shell, ['--noprofile', '--norc', '-c', '--', command], {
++      cwd,
++      env: getSystemProcessEnv(),
++      stdio: ['ignore', 'pipe', 'pipe'],
++      detached: process.platform !== 'win32',
++      // As the terminal tool spawns its shell: no console window flashes up on Windows.
++      windowsHide: true,
++    })
++    // The whole tree: on Windows, killing Git Bash alone left what it started running.
++    const kill = () => killProcessGroup(child, 'SIGKILL')
++    let size = 0
++    let exceeded = false
++    const stdout: Buffer[] = []
++    const stderr: Buffer[] = []
++    const collect = (target: Buffer[], data: Buffer) => {
++      size += data.length
++      if (size > limit) {
++        exceeded = true
++        kill()
++        return
++      }
++      target.push(data)
++    }
++    signal.addEventListener('abort', kill, { once: true })
++    child.stdout!.on('data', data => collect(stdout, data))
++    child.stderr!.on('data', data => collect(stderr, data))
++    child.on('error', error => {
++      signal.removeEventListener('abort', kill)
++      // A failed spawn changed nothing; anything later is uncertain.
++      if (!signal.aborted && !child.pid)
++        resolvePromise({ kind: 'exec', stdout: '', stderr: error.message.slice(0, 4000), statusCode: 127 })
++      else reject(error)
++    })
++    child.on('close', code => {
++      signal.removeEventListener('abort', kill)
++      if (signal.aborted || exceeded) {
++        reject(new Error('Device command interrupted; changes may already have occurred'))
++        return
++      }
++      resolvePromise({
++        kind: 'exec',
++        stdout: Buffer.concat(stdout).toString('utf8'),
++        stderr: Buffer.concat(stderr).toString('utf8'),
++        statusCode: code ?? 1,
++      })
++    })
++  })
++}
+diff --git a/sdk/src/device/index.ts b/sdk/src/device/index.ts
+new file mode 100644
+index 000000000..60afa2d08
+--- /dev/null
++++ b/sdk/src/device/index.ts
+@@ -0,0 +1,8 @@
++export { createDeviceExecutor, type DeviceExecutor } from './executor'
++export {
++  connectDevice,
++  DeviceConnectionError,
++  type DeviceConnection,
++  type DeviceConnectionState,
++  type DeviceProject,
++} from './connection'
+diff --git a/sdk/src/index.ts b/sdk/src/index.ts
+index 6bf82467c..603744a20 100644
+--- a/sdk/src/index.ts
++++ b/sdk/src/index.ts
+@@ -42,50 +42,51 @@ export * from './custom-tool'
+ export * from './native/ripgrep'
+ export * from './run-state'
+ export {
+   compactRunState,
+   truncateRunStateAtUserTurn,
+   withCompactionSummary,
+ } from './compact-run-state'
+ export type { CompactedRunState } from './compact-run-state'
+ export type { ConversationSummary } from '@codebuff/common/types/session-state'
+ export { ToolHelpers } from './tools'
+ export * from './constants'
+ export { isAllowedRuntimeAppUrl } from './env'
+ 
+ export { getUserInfoFromApiKey } from './impl/database'
+ export {
+   ALWAYS_TRUSTED_AGENT_PUBLISHERS,
+   TRUSTED_AGENT_PUBLISHERS_ENV_VAR,
+   UntrustedAgentPublisherError,
+   isUntrustedAgentPublisherError,
+ } from './agent-publisher-trust'
+ export * from './credentials'
+ export * from './byok'
+ export * from './chatgpt'
+ export * from './project-understanding'
+ export { resolveProjectKey } from './project-profile'
++export * from './device'
+ export {
+   getDefaultAgentDirs,
+   listLocalAgentFiles,
+   loadLocalAgents,
+ } from './agents/load-agents'
+ export {
+   MCP_CONFIG_FILE_NAME,
+   loadMCPConfig,
+   loadMCPConfigSync,
+   mcpFileSchema,
+ } from './agents/load-mcp-config'
+ export {
+   loadSkills,
+   loadSkillsSync,
+   parseSkillFileContent,
+ } from './skills/load-skills'
+ export { formatAvailableSkillsXml } from '@codebuff/common/util/skills'
+ export type { LoadSkillsOptions } from './skills/load-skills'
+ export type { SkillDefinition, SkillsMap } from '@codebuff/common/types/skill'
+ export type {
+   LoadedAgents,
+   LoadedAgentDefinition,
+   LoadLocalAgentsResult,
+   AgentValidationError,
+ } from './agents/load-agents'
+diff --git a/sdk/src/tools/run-terminal-command.ts b/sdk/src/tools/run-terminal-command.ts
+index 5bfbdfb98..dbae9c77e 100644
+--- a/sdk/src/tools/run-terminal-command.ts
++++ b/sdk/src/tools/run-terminal-command.ts
+@@ -190,51 +190,52 @@ export class BoundedOutputBuffer {
+ 
+       this.truncated = true
+       this.head = combined.slice(0, this.headLimit)
+       this.tail = this.tailLimit === 0 ? '' : combined.slice(-this.tailLimit)
+       return
+     }
+ 
+     this.tail =
+       this.tailLimit === 0
+         ? ''
+         : (this.tail + normalized).slice(-this.tailLimit)
+   }
+ 
+   get retainedLength(): number {
+     return this.head.length + this.tail.length
+   }
+ 
+   format(): string {
+     if (!this.truncated) {
+       return this.head
+     }
+     return this.head + TRUNCATION_MARKER + this.tail
+   }
+ }
+ 
+-function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals) {
++/** Ends a shell and everything it started: its process group, or on Windows its tree (taskkill /T). */
++export function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals) {
+   if (os.platform() === 'win32' && child.pid) {
+     // Node's child.kill() only terminates the direct process on Windows. Since
+     // the direct process is Git Bash, killing it first can orphan Bun/Node
+     // grandchildren before the later SIGKILL escalation has a tree to find.
+     // taskkill snapshots and force-terminates the complete descendant tree.
+     const result = spawnSync(
+       'taskkill.exe',
+       ['/pid', String(child.pid), '/t', '/f'],
+       {
+         stdio: 'ignore',
+         windowsHide: true,
+         timeout: 5_000,
+       },
+     )
+     if (!result.error && result.status === 0) return
+   }
+ 
+   if (os.platform() !== 'win32' && child.pid) {
+     try {
+       // Negative pid signals the whole process group.
+       process.kill(-child.pid, signal)
+       return
+     } catch {
+       // Process group may already be gone; fall back to a direct kill.
+     }
