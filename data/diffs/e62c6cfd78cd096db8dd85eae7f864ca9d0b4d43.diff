@@ -1,0 +1,271 @@
+diff --git a/common/src/sites/__tests__/publish.test.ts b/common/src/sites/__tests__/publish.test.ts
+index 6bf3f407e..bb54ada1c 100644
+--- a/common/src/sites/__tests__/publish.test.ts
++++ b/common/src/sites/__tests__/publish.test.ts
+@@ -401,50 +401,95 @@ test('a failed deployment names Cloudflare’s stage and code, or the startup ca
+   expect(operationFailureReason({ id: 'a', state: 'failed', result: { error: 'operation_deadline' } })).toBe('op_operation_deadline')
+   expect(operationFailureReason({ id: 'a', state: 'unknown' })).toBe('op_unknown')
+   expect(operationFailureReason({ id: 'a', state: 'failed', result: {} })).toBeUndefined()
+ })
+ 
+ test('a failure Freebuff decided on its own is not reported as a Cloudflare rejection', () => {
+   const code = (result: Parameters<typeof operationFailureCode>[0]['result']) =>
+     operationFailureCode({ id: 'a', state: 'failed', result })
+   // Ours: no Cloudflare answer at all, so the vendor is not the one refusing.
+   for (const error of ['site_content_refused', 'sites_data_unavailable', 'opennext_manifest_required'])
+     expect(code({ error })).toBe('deploy_rejected')
+   // Cloudflare's, and still reported as such: its own error, or its diagnostics.
+   expect(code({ error: 'cloudflare_rejected' })).toBe('cloudflare_rejected')
+   expect(code({ error: 'cloudflare_upload_refused', provider: { status: 400 } })).toBe('cloudflare_rejected')
+   expect(code({ error: 'site_content_refused', provider: { status: 400, stage: 'worker_upload' } })).toBe('cloudflare_rejected')
+   expect(code({})).toBe('cloudflare_rejected')
+   // The earlier branches still win over the new one.
+   expect(code({ error: 'request_interrupted' })).toBe('cloudflare_unconfirmed')
+   expect(code({ error: 'operation_deadline' })).toBe('timeout')
+   expect(code({ error: 'cloudflare_rejected', provider: { status: 429 } })).toBe('cloudflare_rate_limited')
+   expect(
+     code({ error: 'cloudflare_rejected', provider: { stage: 'worker_upload', codes: [10021], status: 400 } }),
+   ).toBe('cloudflare_startup_failed')
+ })
+ 
++test('a Cloudflare 5xx is its own failure, not a verdict on the site', () => {
++  const failed = (
++    provider: NonNullable<
++      NonNullable<Parameters<typeof operationFailureCode>[0]['result']>['provider']
++    >,
++  ) => ({ id: 'a', state: 'failed' as const, result: { error: 'cloudflare_rejected', provider } })
++  // The stages a deploy actually fails at with a 5xx (2026-12-14, 7 days of
++  // `freebuff_site_operation`): R2 bucket reads, the assets session and upload,
++  // the cache upload, and the Worker upload itself.
++  for (const provider of [
++    { stage: 'resource', status: 500, codes: [10013] },
++    { stage: 'assets_session', status: 500, codes: [10013] },
++    { stage: 'assets_upload', status: 500, codes: [] },
++    { stage: 'cache_upload', status: 503, codes: [10043] },
++    { stage: 'worker_upload', status: 500, codes: [10013] },
++  ]) {
++    expect(operationFailureCode(failed(provider))).toBe('cloudflare_unavailable')
++    const message = operationFailureMessage(failed(provider))
++    expect(message).toContain('Publish again')
++    expect(message).not.toContain('rejected the deployment')
++  }
++  // A 4xx is still Cloudflare refusing, and the named causes keep their own
++  // message: a 5xx must not swallow them.
++  expect(operationFailureCode(failed({ stage: 'worker_upload', status: 400, codes: [10021] }))).toBe(
++    'cloudflare_startup_failed',
++  )
++  expect(operationFailureCode(failed({ stage: 'worker_upload', status: 429, codes: [] }))).toBe(
++    'cloudflare_rate_limited',
++  )
++  expect(operationFailureCode(failed({ stage: 'worker_upload', status: 400, codes: [100324] }))).toBe(
++    'cloudflare_rejected',
++  )
++  expect(operationFailureMessage(failed({ stage: 'worker_upload', status: 400, codes: [100324] }))).toContain(
++    '`_redirects`',
++  )
++  // An outcome Cloudflare never confirmed is still unconfirmed, not a 5xx.
++  expect(
++    operationFailureCode({
++      id: 'a',
++      state: 'failed',
++      result: { error: 'cloudflare_outcome_unknown', provider: { stage: 'worker_upload', status: 500 } },
++    }),
++  ).toBe('cloudflare_unconfirmed')
++})
++
+ test('a content refusal says Freebuff refused it, naming no reason, not Cloudflare', () => {
+   const message = operationFailureMessage({
+     id: 'a',
+     state: 'failed',
+     result: { error: 'site_content_refused' },
+   })
+   expect(message).toContain('Freebuff hosting rules')
+   expect(message).toContain('support@freebuff.com')
+   expect(message).not.toContain('Cloudflare')
+ })
+ 
+ test('a successful publication receipt cannot announce done if the environment is now unpublished', async () => {
+   const sites = fakeSites({ published: false, unpublished_at: '2026-10-20T00:00:00Z' })
+   const events: SitePublishEvent[] = []
+   const result = await publishSite({
+     environment: 'preview',
+     siteId: SITE,
+     tool: async (name, args) => {
+       if (name === 'sites_set_published')
+         return { operation: { id: 'publication', state: 'succeeded' } }
+       return sites.tool(name, args)
+     },
+     prepare: async () => prepared(),
+     onEvent: (event) => events.push(event),
+   })
+diff --git a/common/src/sites/publish-events.ts b/common/src/sites/publish-events.ts
+index 68b59cfc4..489e5b956 100644
+--- a/common/src/sites/publish-events.ts
++++ b/common/src/sites/publish-events.ts
+@@ -1,49 +1,51 @@
+ /**
+  * The Publish button's progress stream, shared by Desktop, Cloud and Web. Kept
+  * apart from `publish.ts` (Node only) so renderers can import it.
+  */
+ export type SitePublishStage = 'building' | 'deploying' | 'publishing'
+ /**
+  * Why a publish failed, for analytics only (`failure_code` on `publish:failed`):
+  * stable and closed, never the message. Older servers send none (`unknown`).
+  */
+ export const SITE_PUBLISH_FAILURE_CODES = [
+   /** The project is not one Publish supports, or its configuration is refused before deploying. */
+   'precheck_failed',
+   /** Installing dependencies or the build script failed, or produced no deployment. */
+   'build_failed',
+   /** The build hit its 15-minute limit, or the deployment did not settle in time. */
+   'timeout',
+   /** A Sites request was refused (create, inspect, storage, publication). */
+   'deploy_rejected',
+   /** Cloudflare rejected the uploaded deployment. */
+   'cloudflare_rejected',
+   /** Cloudflare could not start the built Worker (startup validation, 10021). */
+   'cloudflare_startup_failed',
+   /** Cloudflare rate limited the deployment (429). */
+   'cloudflare_rate_limited',
++  /** Cloudflare itself failed while taking the deployment (5xx); nothing was judged. */
++  'cloudflare_unavailable',
+   /** Cloudflare's outcome was not confirmed, or the request was interrupted. */
+   'cloudflare_unconfirmed',
+   /** Another chat of the project deployed there: the user is asked to replace it. */
+   'other_chat_deploy',
+   /** The Cloud chat's workspace could not be opened or used. */
+   'workspace_unavailable',
+   /** The browser could not reach Freebuff. */
+   'network',
+   /** The publish request was refused before it started (already publishing, invalid). */
+   'refused',
+   /** The stream ended without a result. */
+   'stopped',
+   /** The chat has no workspace yet (no first message). */
+   'not_started',
+   /** A Desktop too old to publish chats running on this computer. */
+   'desktop_outdated',
+   'unknown',
+ ] as const
+ export type SitePublishFailureCode = (typeof SITE_PUBLISH_FAILURE_CODES)[number]
+ const FAILURE_CODES = new Set<string>(SITE_PUBLISH_FAILURE_CODES)
+ const REASON_TOKEN = /^[a-z0-9_]{1,64}$/
+ 
+ /** `prefix_part`, lower-cased to [a-z0-9_] and cut to 64: a `reason` token. */
+ export function sitePublishReasonToken(
+   prefix: string,
+diff --git a/common/src/sites/publish.ts b/common/src/sites/publish.ts
+index 82c11c878..d1085a957 100644
+--- a/common/src/sites/publish.ts
++++ b/common/src/sites/publish.ts
+@@ -298,50 +298,54 @@ type SiteEnvironment = {
+ 
+ // Older backends have the timestamps but no explicit publication field.
+ function isPublished(environment: SiteEnvironment): boolean {
+   return (
+     environment.published ??
+     Boolean(environment.deployed_at && !environment.unpublished_at)
+   )
+ }
+ 
+ /** `operationFailureMessage`'s branches as a stable analytics code. */
+ export function operationFailureCode(
+   operation: Operation,
+ ): SitePublishFailureCode {
+   const result = operation.result
+   if (
+     operation.state === 'unknown' ||
+     result?.error === 'cloudflare_outcome_unknown' ||
+     result?.error === 'request_interrupted'
+   )
+     return 'cloudflare_unconfirmed'
+   if (result?.error === 'operation_deadline') return 'timeout'
+   const provider = result?.provider
+   if (provider?.stage === 'worker_upload' && provider.codes?.includes(10021))
+     return 'cloudflare_startup_failed'
+   if (provider?.status === 429) return 'cloudflare_rate_limited'
++  // Cloudflare's own failure, not a verdict on the deployment: nothing about
++  // the site was judged, and the next publish usually lands.
++  if (typeof provider?.status === 'number' && provider.status >= 500)
++    return 'cloudflare_unavailable'
+   // Cloudflare only when Cloudflare answered: a provider block, or one of its
+   // own `cloudflare_*` errors. A failure Freebuff decided on its own — the
+   // content check, a missing OpenNext manifest, usage data we could not read —
+   // carries neither, and reporting it as `cloudflare_rejected` puts our own
+   // refusals in the vendor's column.
+   if (!provider && result?.error && !result.error.startsWith('cloudflare_'))
+     return 'deploy_rejected'
+   return 'cloudflare_rejected'
+ }
+ 
+ /**
+  * What refused a failed deployment, as a `reason` token for analytics: a
+  * refused startup's fixed cause, else Cloudflare's stage and first error code,
+  * else the operation's own error code. Never Cloudflare's text.
+  */
+ export function operationFailureReason(
+   operation: Operation,
+ ): string | undefined {
+   const result = operation.result
+   const provider = result?.provider
+   if (provider?.startup?.cause)
+     return sitePublishReasonToken('startup', provider.startup.cause)
+   const code = provider?.codes?.[0]
+   if (typeof code === 'number')
+     return sitePublishReasonToken(`cf_${provider?.stage ?? 'unknown'}`, code)
+@@ -431,50 +435,55 @@ function workerStartupMessage(startup?: {
+ }
+ 
+ /** Receipts keep only codes; say what each means without vendor prose. */
+ export function operationFailureMessage(operation: Operation): string {
+   const result = operation.result
+   if (operation.state === 'unknown')
+     return 'Cloudflare did not confirm the deployment. Publish again in 10 minutes: Freebuff first checks with Cloudflare whether this one landed.'
+   // Settled later from Cloudflare's state (web reconcile.ts) without landing.
+   if (result?.error === 'cloudflare_outcome_unknown')
+     return 'Cloudflare did not confirm the deployment. Publish again.'
+   // The server stopped before recording a result, then settled it the same way.
+   if (result?.error === 'request_interrupted')
+     return 'Freebuff was interrupted before it recorded the deployment. Publish again.'
+   // No upload starts 15 minutes into a deployment (web reconcile.ts).
+   if (result?.error === 'operation_deadline')
+     return 'The deployment ran out of time and was stopped before it went live. Publish again.'
+   const provider = result?.provider
+   if (provider?.stage === 'worker_upload' && provider.codes?.includes(10021))
+     return workerStartupMessage(provider.startup)
+   if (provider?.stage === 'worker_upload' && provider.codes?.includes(100324))
+     return 'Cloudflare rejected the site\'s `_redirects` file (infinite redirect loop, cross-host target, or more than 100 dynamic rules). Fix or remove `_redirects` — for SPA fallback, Freebuff Sites handles it automatically for built apps (or set `assets.not_found_handling` to `"single-page-application"` in Wrangler) instead of `/* /index.html 200` — then publish again.'
+   if (provider?.stage === 'worker_upload' && provider.codes?.includes(10068))
+     return 'Cloudflare rejected the built Worker: its entry module exports no `fetch` handler. Export `default { fetch(request, env, ctx) { ... } }` from the Worker entry, then publish again.'
+   if (provider?.status === 429)
+     return 'Cloudflare is rate limiting deployments. Try again in a minute.'
++  // A 5xx is Cloudflare failing, not Cloudflare refusing: nothing about the
++  // site was judged, so "rejected" sends the owner looking for a fault in a
++  // build that is fine (2026-12-14: 31 deployments from 28 people in 7 days).
++  if (typeof provider?.status === 'number' && provider.status >= 500)
++    return 'Cloudflare failed while taking the deployment, so nothing about this site was rejected. Publish again in a minute.'
+   if (result?.error === 'sites_data_unavailable')
+     return 'Cloudflare usage data was temporarily unavailable while preparing the deployment. Publish again in a minute.'
+   if (result?.error === 'opennext_manifest_required')
+     return 'This environment hosts a Next.js app. Publish the Next.js project to it.'
+   // Freebuff's own check refused the content, and it names no reason: the same
+   // sentence the Sites client already shows for `site_content_refused`.
+   if (result?.error === 'site_content_refused')
+     return 'This site was not published because it appears to break the Freebuff hosting rules. If you think this is a mistake, contact support@freebuff.com.'
+   return 'Cloudflare rejected the deployment.'
+ }
+ 
+ export async function publishSite(options: {
+   environment: 'preview' | 'production'
+   /** The site to update; absent creates one for this project. */
+   siteId?: string
+   siteName?: string
+   /** Runs one Sites tool with the caller's credentials and workspace. */
+   tool: (name: string, args: Record<string, unknown>) => Promise<unknown>
+   prepare: () => Promise<SitePreparationResult>
+   onEvent: (event: SitePublishEvent) => void
+   id?: () => string
+   /** Waits between polls of a deployment still running. */
+   sleep?: (ms: number) => Promise<void>
+   /** A caller's own user-facing errors (Cloud workspace states); others stay generic. */
+   errorMessage?: (error: unknown) => string | undefined
