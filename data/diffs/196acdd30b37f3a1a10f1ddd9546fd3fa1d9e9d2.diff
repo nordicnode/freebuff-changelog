@@ -1,0 +1,265 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 8c0c027d1..11ee71fb7 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -488,50 +488,91 @@ describe('a rejected argument says which one', () => {
+             { once: true },
+           )
+         })
+       },
+     })
+     const pendingRead = abortClient.read([], undefined, controller.signal)
+     controller.abort(new DOMException('caller timed out', 'AbortError'))
+     await expect(pendingRead).rejects.toMatchObject({ name: 'AbortError' })
+     expect(abortCalls).toBe(1)
+ 
+     const abortedToolController = new AbortController()
+     abortedToolController.abort(new DOMException('cancelled', 'AbortError'))
+     const toolResult = await abortClient.runToolWithContext(
+       'sites_list',
+       {},
+       '/workspace',
+       'build',
+       abortedToolController.signal,
+     )
+     expect(toolResult).toEqual({
+       error: 'sites_cancelled',
+       message: 'The Sites operation was cancelled.',
+     })
+   })
+ 
++  test('a request id reused for a different change runs under a new one, once; a reused site id is refused', async () => {
++    const used = 'deploy-preview-001'
++    const keys: (string | null)[] = []
++    let conflictsLeft = 1
++    const client = new SitesClient({
++      getToken: () => 'token',
++      host: 'https://example.invalid',
++      originApp: 'web',
++      fetcher: async (_url, init) => {
++        keys.push(new Headers(init.headers).get('Idempotency-Key'))
++        if (conflictsLeft-- > 0)
++          return Response.json({ error: 'idempotency_conflict' }, { status: 409 })
++        return Response.json({ operation: { id: 'op-2', state: 'succeeded' } })
++      },
++    })
++    const publish = () =>
++      client.runToolWithContext(
++        'sites_set_published',
++        { siteId: '11111111-1111-4111-8111-111111111111', environment: 'preview', published: true, requestId: used },
++        '/workspace',
++        'build',
++      )
++    expect(await publish()).toEqual({ operation: { id: 'op-2', state: 'succeeded' } })
++    expect(keys).toHaveLength(2)
++    expect(keys[0]).toBe(used)
++    expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/)
++
++    // Never a loop: a second conflict is reported.
++    keys.length = 0
++    conflictsLeft = 5
++    expect(await publish()).toMatchObject({ serverCode: 'idempotency_conflict' })
++    expect(keys).toHaveLength(2)
++
++    // Creating a site sends no key: its conflict is the site id, which a retry cannot change.
++    keys.length = 0
++    await expect(client.request('', 'POST', { id: 's', name: 'A' })).rejects.toMatchObject({
++      serverCode: 'idempotency_conflict',
++    })
++    expect(keys).toEqual([null])
++  })
++
+   test('mutations retry explicit pre-mutation 503s (sites_usage_unavailable, sites_busy) while never retrying bare 503s or other errors', async () => {
+     const idempotencyKey = 'request-pre-mutation-1'
+     const seenKeys: (string | null)[] = []
+     let usageCalls = 0
+     const usageClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       preMutationRetryDelayMs: 0,
+       fetcher: async (_url, init) => {
+         usageCalls++
+         seenKeys.push(new Headers(init.headers).get('Idempotency-Key'))
+         if (usageCalls === 1)
+           return Response.json(
+             {
+               error: 'sites_usage_unavailable',
+               message: 'Hosting usage is being checked. Try again shortly.',
+             },
+             { status: 503 },
+           )
+         return Response.json({ operation: { id: 'op-1', state: 'succeeded' } })
+       },
+     })
+     expect(
+       await usageClient.request(
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index d6ebd049f..615ad35b3 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -1,26 +1,27 @@
+ import { AsyncLocalStorage } from 'node:async_hooks'
++import { randomUUID } from 'node:crypto'
+ import { z } from 'zod/v4'
+ import {
+   isSiteAssetConfig,
+   sha256Hex,
+   SITE_FILE_CHANGED_MESSAGE,
+   siteUploadChunks,
+   type SiteAssetEntry,
+ } from './assets'
+ import {
+   bundleSiteFiles,
+   readSiteFiles,
+   readSiteSecret,
+   type SiteBundle,
+ } from './local-files'
+ import { prepareNextSite } from './next-prepare'
+ import { prepareRealtimeSite } from './realtime-prepare'
+ import { SITE_ARGS } from './tools'
+ 
+ import { SitesClientError } from './errors'
+ export { SitesClientError } from './errors'
+ // The SAME objects the tools publish as their input schemas, so a constraint
+ // cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+ const uuid = SITE_ARGS.siteId
+ const environment = SITE_ARGS.environment
+ const key = SITE_ARGS.requestId
+@@ -177,71 +178,72 @@ export class SitesClient {
+       host: string
+       fetcher?: (url: string, init: RequestInit) => Promise<Response>
+       getRetryDelayMs?: number
+       preMutationRetryDelayMs?: number
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+     idempotencyKey?: string,
+     signal?: AbortSignal,
+     timeoutMs = 120_000,
+   ): Promise<unknown> {
+     const token = this.options.getToken()
+     if (!token)
+       throw new SitesClientError(
+         401,
+         'sites_sign_in_required',
+         'Sign in to Freebuff to view and deploy sites.',
+       )
+     if (signal?.aborted) throw callerAbortError(signal)
+     const canRetryGet = method === 'GET'
+     const retryDelayMs =
+       this.options.getRetryDelayMs ?? DEFAULT_GET_RETRY_DELAY_MS
++    let requestKey = idempotencyKey
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     for (let attempt = 0; ; attempt++) {
+       let response: Response
+       try {
+         response = await (this.options.fetcher ?? fetch)(
+           `${this.options.host}/api/v1/sites${path}`,
+           {
+             method,
+             redirect: 'error',
+             signal: AbortSignal.any([
+               AbortSignal.timeout(timeoutMs),
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+               'Content-Type': 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+                 ...this.context.getStore(),
+               }),
+-              ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
++              ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+             },
+             body: body === undefined ? undefined : JSON.stringify(body),
+           },
+         )
+       } catch (error) {
+         if (signal?.aborted) throw callerAbortError(signal)
+         const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+         if (canRetryGet && attempt === 0 && !isTimeout) {
+           try {
+             await waitForRetry(retryDelayMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+           }
+         }
+         throw new SitesClientError(
+           502,
+           'sites_connection_failed',
+           'Couldn’t reach Sites. Check your connection and try again.',
+         )
+       }
+       if (
+         !response.ok &&
+         canRetryGet &&
+         attempt === 0 &&
+@@ -275,50 +277,62 @@ export class SitesClient {
+       } catch {
+         if (signal?.aborted) throw callerAbortError(signal)
+         if (response.ok) {
+           if (canRetryGet && attempt === 0) {
+             try {
+               await waitForRetry(retryDelayMs, signal)
+               continue
+             } catch {
+               if (signal?.aborted) throw callerAbortError(signal)
+             }
+           }
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+         data = {}
+       }
+       if (!response.ok && !data.operation) {
+         const retryAfter = Number(response.headers.get('retry-after'))
+         const retryAfterMs =
+           Number.isFinite(retryAfter) && retryAfter > 0
+             ? retryAfter * 1000
+             : undefined
++        // The key names an earlier, different request, so Sites refused this one
++        // before starting it. Agents choose their own request ids and reuse them
++        // for the next change; a new key runs the change that was asked for.
++        if (
++          data.error === 'idempotency_conflict' &&
++          idempotencyKey !== undefined &&
++          requestKey === idempotencyKey &&
++          !signal?.aborted
++        ) {
++          requestKey = randomUUID()
++          continue
++        }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
+             ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+             : undefined
+         if (
+           preMutationDelays &&
+           attempt < preMutationDelays.length &&
+           !signal?.aborted &&
+           (retryAfterMs === undefined || retryAfterMs <= MAX_UPLOAD_WAIT_MS)
+         ) {
+           const waitMs =
+             this.options.preMutationRetryDelayMs ??
+             retryAfterMs ??
+             preMutationDelays[attempt]!
+           try {
+             await waitForRetry(waitMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+             throw new SitesClientError(
+               502,
