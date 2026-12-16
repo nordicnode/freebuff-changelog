@@ -1,0 +1,318 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 11ee71fb7..390778c63 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -529,50 +529,89 @@ describe('a rejected argument says which one', () => {
+       client.runToolWithContext(
+         'sites_set_published',
+         { siteId: '11111111-1111-4111-8111-111111111111', environment: 'preview', published: true, requestId: used },
+         '/workspace',
+         'build',
+       )
+     expect(await publish()).toEqual({ operation: { id: 'op-2', state: 'succeeded' } })
+     expect(keys).toHaveLength(2)
+     expect(keys[0]).toBe(used)
+     expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/)
+ 
+     // Never a loop: a second conflict is reported.
+     keys.length = 0
+     conflictsLeft = 5
+     expect(await publish()).toMatchObject({ serverCode: 'idempotency_conflict' })
+     expect(keys).toHaveLength(2)
+ 
+     // Creating a site sends no key: its conflict is the site id, which a retry cannot change.
+     keys.length = 0
+     await expect(client.request('', 'POST', { id: 's', name: 'A' })).rejects.toMatchObject({
+       serverCode: 'idempotency_conflict',
+     })
+     expect(keys).toEqual([null])
+   })
+ 
++  test('only deploys and publication retry a reused request id; writes that create or replace something stay refused', async () => {
++    const site = '11111111-1111-4111-8111-111111111111'
++    const env = `/${site}/environments/preview`
++    const calls: { path: string; key: string | null }[] = []
++    const client = new SitesClient({
++      getToken: () => 'token',
++      host: 'https://example.invalid',
++      originApp: 'web',
++      fetcher: async (url, init) => {
++        const key = new Headers(init.headers).get('Idempotency-Key')
++        calls.push({ path: new URL(url).pathname, key })
++        if (key === 'reused-request-1')
++          return Response.json({ error: 'idempotency_conflict' }, { status: 409 })
++        return Response.json({ operation: { id: 'op-2', state: 'succeeded' } })
++      },
++    })
++    const attempts = async (path: string, method: string, body?: unknown) => {
++      calls.length = 0
++      await client.request(path, method, body, 'reused-request-1').catch((error) => {
++        expect(error).toMatchObject({ serverCode: 'idempotency_conflict' })
++      })
++      return calls.length
++    }
++    expect(await attempts(env + '/deployments', 'POST', {})).toBe(2)
++    expect(await attempts(env + '/publication', 'PUT')).toBe(2)
++    expect(await attempts(env + '/publication', 'DELETE')).toBe(2)
++    for (const [path, method, body] of [
++      [env + '/d1', 'POST', { name: 'DB' }],
++      [env + '/r2', 'POST', { name: 'FILES' }],
++      [env + '/kv', 'POST', { name: 'CACHE' }],
++      [env + '/secrets/API_KEY', 'PUT', { value: 'v' }],
++      [env + '/secrets/API_KEY', 'DELETE', undefined],
++      [env + '/subdomain', 'POST', { subdomain: 'a' }],
++      [env + '/domains', 'POST', { action: 'connect', hostname: 'a.example' }],
++      [env + '/auth', 'POST', {}],
++    ] as const)
++      expect({ path, method, attempts: await attempts(path, method, body) }).toEqual({ path, method, attempts: 1 })
++  })
++
+   test('mutations retry explicit pre-mutation 503s (sites_usage_unavailable, sites_busy) while never retrying bare 503s or other errors', async () => {
+     const idempotencyKey = 'request-pre-mutation-1'
+     const seenKeys: (string | null)[] = []
+     let usageCalls = 0
+     const usageClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       preMutationRetryDelayMs: 0,
+       fetcher: async (_url, init) => {
+         usageCalls++
+         seenKeys.push(new Headers(init.headers).get('Idempotency-Key'))
+         if (usageCalls === 1)
+           return Response.json(
+             {
+               error: 'sites_usage_unavailable',
+               message: 'Hosting usage is being checked. Try again shortly.',
+             },
+             { status: 503 },
+           )
+         return Response.json({ operation: { id: 'op-1', state: 'succeeded' } })
+       },
+     })
+     expect(
+       await usageClient.request(
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 39e80efe8..71ed154c3 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -122,50 +122,53 @@ function callerAbortError(signal: AbortSignal): Error {
+     ? signal.reason
+     : new DOMException('The operation was aborted.', 'AbortError')
+ }
+ 
+ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+   if (ms <= 0) {
+     if (signal?.aborted) return Promise.reject(signal.reason)
+     return Promise.resolve()
+   }
+   return new Promise((resolve, reject) => {
+     if (signal?.aborted) {
+       reject(signal.reason)
+       return
+     }
+     const onAbort = () => {
+       clearTimeout(timer)
+       reject(signal?.reason)
+     }
+     const timer = setTimeout(() => {
+       signal?.removeEventListener('abort', onAbort)
+       resolve()
+     }, ms)
+     signal?.addEventListener('abort', onAbort, { once: true })
+   })
+ }
++// Only these writes converge on the state asked for, so running one again under
++// a new key cannot add a second resource. Every other keyed write keeps its refusal.
++const CONVERGING_WRITE_PATH = /\/environments\/[^/]+\/(deployments|publication)$/
+ const planSchema = z.object({
+   missing: z.array(z.string()),
+   inline: z.array(z.string()),
+ })
+ const IDEMPOTENT_TOOLS = new Set([
+   'sites_deploy',
+   'sites_add_storage',
+   'sites_set_secret',
+   'sites_set_published',
+ ])
+ 
+ /** Attribution sent with every request; a Cloud chat also names itself. */
+ export type SiteRequestContext = {
+   originProjectId: string
+   originProjectType: 'local' | 'cloud'
+   originChatId?: string
+ }
+ 
+ export class SitesClient {
+   private context = new AsyncLocalStorage<SiteRequestContext>()
+   constructor(
+     private options: {
+       getToken: () => string | null | undefined
+       originApp: 'desktop' | 'web'
+       files?: {
+@@ -279,55 +282,57 @@ export class SitesClient {
+         if (response.ok) {
+           if (canRetryGet && attempt === 0) {
+             try {
+               await waitForRetry(retryDelayMs, signal)
+               continue
+             } catch {
+               if (signal?.aborted) throw callerAbortError(signal)
+             }
+           }
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+         data = {}
+       }
+       if (!response.ok && !data.operation) {
+         const retryAfter = Number(response.headers.get('retry-after'))
+         const retryAfterMs =
+           Number.isFinite(retryAfter) && retryAfter > 0
+             ? retryAfter * 1000
+             : undefined
+         // The key names an earlier, different request, so Sites refused this one
+         // before starting it. Agents choose their own request ids and reuse them
+-        // for the next change; a new key runs the change that was asked for.
++        // for the next change; for a deploy or publication change a new key runs
++        // the change that was asked for.
+         if (
+           data.error === 'idempotency_conflict' &&
+           idempotencyKey !== undefined &&
+           requestKey === idempotencyKey &&
++          CONVERGING_WRITE_PATH.test(path) &&
+           !signal?.aborted
+         ) {
+           requestKey = randomUUID()
+           continue
+         }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
+             ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+             : undefined
+         if (
+           preMutationDelays &&
+           attempt < preMutationDelays.length &&
+           !signal?.aborted &&
+           (retryAfterMs === undefined || retryAfterMs <= MAX_UPLOAD_WAIT_MS)
+         ) {
+           const waitMs =
+             this.options.preMutationRetryDelayMs ??
+             retryAfterMs ??
+             preMutationDelays[attempt]!
+           try {
+             await waitForRetry(waitMs, signal)
+@@ -356,50 +361,53 @@ export class SitesClient {
+             data.message ??
+             'Your free hosting allowance includes 20 published sites. Unpublish every published environment of one site to publish another. Your saved sites and data are preserved.',
+           binding_limit:
+             'Each site environment includes one database and one storage bucket. Reuse the existing binding.',
+           variable_limit:
+             'This project has reached its limit of 25 environment variables across Preview and Production. Replace or delete an existing variable.',
+           deploy_required: 'Deploy this environment first.',
+           site_content_refused:
+             data.message ??
+             'This site was not published because it appears to break the Freebuff hosting rules. If you think this is a mistake, contact support@freebuff.com.',
+           site_taken_down:
+             data.message ??
+             'This site was taken down because it breaks the Freebuff hosting rules, so it can no longer be published or deployed. If you think this is a mistake, contact support@freebuff.com.',
+           binding_exists:
+             'That name is already used by a database or storage binding.',
+           secret_not_found: 'This variable no longer exists. Refresh the list.',
+           // The server's refusal says which operation holds the environment and
+           // what to do: wait for it, retry in so many minutes, or ask support.
+           environment_busy:
+             data.message ??
+             'An operation is still running, or an earlier one ended without Cloudflare confirming it. Try again in 10 minutes. If this keeps happening, contact support@freebuff.com.',
+           site_deletion_needs_reconciliation:
+             data.message ??
+             'An earlier operation on this site never reported its result, so deletion is held until it is reconciled. Contact support@freebuff.com to have the site removed.',
+           site_deleting: 'This site is being deleted.',
++          site_deletion_delayed:
++            data.message ??
++            'An unfinished upload is still clearing from this site’s storage. Delete it again in a day.',
+           subdomain_taken: 'This subdomain is already taken. Try another name.',
+           subdomain_unavailable: "That name isn't available. Choose a different domain.",
+           invalid_subdomain: data.message ?? 'Use 1–63 letters, numbers or hyphens. Start and end with a letter or number. Some names are reserved.',
+           production_subdomain_only: 'Switch to Production to customize your Freebuff address.',
+           invalid_domain: 'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
+           // The server names the site when it is one of the owner's own.
+           domain_claimed:
+             data.message ??
+             'This domain is already connected or being verified. Remove it from the other site, or contact support to recover access.',
+           domain_limit: 'Remove the existing domain before connecting another.',
+           domain_not_ready: 'Wait for DNS and HTTPS verification before making this domain primary.',
+           domain_dns_unavailable: 'DNS could not be checked. Try again shortly.',
+           domain_dns_changed: data.message ?? 'Restore the active domain’s DNS or remove it to return to the Freebuff URL.',
+           domain_dns_proxied:
+             data.message ??
+             'This domain is proxied by Cloudflare, which hides its CNAME. Set the record to DNS only (grey cloud), or use the TXT fallback. The site keeps serving on it.',
+           domain_registration_not_ready:
+             'The DNS is right; this domain’s HTTPS registration is still settling. The site keeps serving on it — check again in a few minutes.',
+           domain_registration_replacing:
+             data.message ??
+             'Cloudflare has not released this address from its previous HTTPS registration yet. That can take days; your DNS is not the problem, and the check runs again on its own.',
+           domain_reconciliation_required: 'A provider registration needs reconciliation. Contact support before retrying.',
+           domains_not_configured: 'Custom-domain hosting is not configured for this deployment.',
+           // Names the field that failed, so the deploy can be corrected.
+           invalid_request: data.message ?? 'Sites rejected this request as invalid.',
+@@ -415,51 +423,51 @@ export class SitesClient {
+           opennext_binding_conflict:
+             'An existing resource uses a reserved Next.js binding name. Rename it before deploying Next.js.',
+           opennext_cache_missing:
+             'The Next.js cache bucket must be provisioned before deployment.',
+           opennext_serving_not_configured:
+             'Next.js hosting is not configured for this Sites domain.',
+           realtime_binding_conflict:
+             'An existing resource uses the reserved realtime binding. Rename it before deployment.',
+           realtime_serving_not_configured:
+             'Realtime hosting is not configured for this Sites domain.',
+           realtime_dispatcher_not_ready:
+             'Realtime routing is being set up. Try again shortly.',
+           auth_binding_conflict:
+             'A reserved auth variable is already used by a storage or secret binding.',
+           auth_client_disabled:
+             'The auth client is disabled. Re-enable it through auth management before deploying.',
+           auth_issuer_changed:
+             'The saved auth issuer differs from this backend. Restore the original issuer before deploying.',
+           auth_registration_changed:
+             'Auth registration was removed, disabled, or its callback changed. Enable auth again before deploying.',
+           site_auth_disabled: 'This environment does not use Freebuff Auth.',
+           sites_auth_not_configured: 'Sites auth is not configured on this backend.',
+           operation_limit:
+             'This environment reached the daily Sites mutation limit (100 per day). Try again tomorrow.',
+           idempotency_conflict:
+-            'This project id or request id was already used with different parameters.',
++            'This project id or request id was already used with different parameters. Check whether the earlier request went through. If this change is still needed, send it with a new id.',
+           project_id_unavailable: 'Choose a different site id.',
+           production_domain_only:
+             'Custom domains connect to Production. Preview keeps its Freebuff URL.',
+           domain_removing:
+             'Domain removal is already in progress. Retry removal instead.',
+           domain_switching:
+             'Domain configuration is changing. Try again shortly.',
+           domain_provider_changed:
+             'The domain provider registration changed. Contact support@freebuff.com.',
+           asset_config_not_inline:
+             'Send asset headers and redirects inline with the deployment.',
+           asset_config_too_large:
+             'Asset headers and redirects must each be at most 128 KiB.',
+           invalid_asset_config:
+             'Asset headers and redirects must be valid UTF-8 text.',
+           body_too_large: 'Request body exceeds the Sites limit.',
+           // Keep the server's sentence: the generic 502 text ("temporarily
+           // unavailable, try again shortly") asks for a retry that can never
+           // work, because the page is simply larger than Sites reads at once.
+           sites_data_too_large:
+             data.message ??
+             'This page of data is larger than the 2 MB Sites reads at once, so it cannot be shown here. Read the table from your own site, or keep its large values in a storage bucket instead.',
+           account_suspended: 'Your account is suspended.',
+           account_deleting: 'Account deletion is in progress.',
+         }
