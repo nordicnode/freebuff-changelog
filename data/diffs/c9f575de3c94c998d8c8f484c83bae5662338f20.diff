@@ -1,0 +1,399 @@
+diff --git a/cli/src/hooks/use-freebuff-session.ts b/cli/src/hooks/use-freebuff-session.ts
+index 607981f15..7fbd10c6b 100644
+--- a/cli/src/hooks/use-freebuff-session.ts
++++ b/cli/src/hooks/use-freebuff-session.ts
+@@ -1,33 +1,34 @@
+ import { nextFreebucksPriceChange } from '@codebuff/common/util/freebuff-price-changes'
+ import {
+   getLimitedModelOffers,
+   getRateLimitsByModel,
+   getReferralInfo,
+   getFreebucksInfo,
+   getSubscriptionInfo,
+ } from '@codebuff/common/types/freebuff-session'
++import { randomUUID } from 'node:crypto'
+ import { useEffect } from 'react'
+ 
+ import { startNewChat } from '../project-files'
+ import {
+   getFreebuffModelDirectory,
+   useFreebuffCatalogStore,
+ } from '../state/freebuff-catalog-store'
+ import {
+   freebuffDefaultModelForSession,
+   getSelectedFreebuffModel,
+   persistFreebuffModelPick,
+   useFreebuffModelStore,
+ } from '../state/freebuff-model-store'
+ import { useChatStore } from '../state/chat-store'
+ import { useFreebuffSessionStore } from '../state/freebuff-session-store'
+ import { getAuthTokenDetails } from '../utils/auth'
+ import { stopActiveRun } from '../utils/active-run'
+ import {
+   deadLegacyFreebuffOwner,
+   forgetFreebuffInstanceOwner,
+   isFreebuffInstanceOwnedByDeadLocalProcess,
+   recordFreebuffInstanceOwner,
+ } from '../utils/freebuff-instance-owner'
+ import { logger } from '../utils/logger'
+ import {
+@@ -50,50 +51,53 @@ import {
+ import {
+   callFreebuffSession,
+   classifyFreebuffSessionRequestFailure,
+   FreebuffSessionRequestError,
+   holdsLiveFreebuffSlot,
+   isFreebuffSessionTimeoutError,
+   mergeCompactActiveSession,
+ } from '../utils/freebuff-session-api'
+ import {
+   freebuffModelCatalogInitialLoad,
+   noteFreebuffCatalogViewer,
+ } from '../utils/freebuff-model-catalog'
+ import {
+   failedPollDelayMs,
+   jitterPollIntervalMs,
+ } from '../utils/polling-backoff'
+ 
+ import type { FreebuffSessionResponse } from '../types/freebuff-session'
+ import type {
+   FreebuffCountryBlockReason,
+   FreebuffIpPrivacySignal,
+ } from '@codebuff/common/types/freebuff-session'
+ 
+ const POLL_INTERVAL_ACTIVE_MS = 30_000
+ 
++/** How long before a running turn's hour ends the CLI renews it in place. */
++const RUNNING_TURN_RENEWAL_LEAD_MS = 60_000
++
+ /** Play the terminal bell so users get an audible notification on admission. */
+ const playAdmissionSound = () => {
+   try {
+     process.stdout.write('\x07')
+   } catch {
+     // Silent fallback — some terminals/pipes disallow writing to stdout.
+   }
+ }
+ 
+ /** Picks the poll delay after a successful tick. Returns null when the state
+  *  is terminal (no further polling). */
+ function nextDelayMs(next: FreebuffSessionResponse): number | null {
+   const activeCadenceMs = jitterPollIntervalMs({
+     intervalMs: POLL_INTERVAL_ACTIVE_MS,
+   })
+   switch (next.status) {
+     case 'active':
+       // Poll at the normal cadence, but ensure we land just after
+       // `expires_at` so the transition shows up promptly instead of leaving
+       // the countdown stuck at 0 for up to a full interval.
+       return Math.max(
+         1_000,
+         Math.min(activeCadenceMs, next.remainingMs + 1_000),
+       )
+     case 'ended':
+@@ -428,68 +432,157 @@ export function markFreebuffSessionCountryBlocked(params: {
+  *  Preserves any `rateLimitsByModel` snapshot from the prior session so the
+  *  banner can show today's session count without an extra fetch. */
+ export function markFreebuffSessionEnded(): void {
+   controller?.abort()
+   const current = useFreebuffSessionStore.getState().session
+   const rateLimitsByModel = getRateLimitsByModel(current)
+   controller?.apply({
+     status: 'ended',
+     accessTier:
+       current && 'accessTier' in current ? current.accessTier : undefined,
+     rateLimitsByModel,
+     subscription: getSubscriptionInfo(current),
+     // The post-session banner and the picker behind it both read the meter.
+     freebucks: getFreebucksInfo(current),
+   })
+ }
+ 
+ interface UseFreebuffSessionResult {
+   session: FreebuffSessionResponse | null
+   failure: ReturnType<typeof useFreebuffSessionStore.getState>['failure']
+   /** The last ended hour's refund: a settled amount, or null when unknown. */
+   lastRefund: number | null
+   refundPending: boolean
+ }
+ 
++/** One renewal id per hour, kept after it succeeds: a retry, or a poll that
++ *  lands after the renewal and puts the old `expiresAt` back, repeats the same
++ *  id, which the server replays instead of renewing the hour again. */
++const renewalIds = new Map<string, string>()
++
++/**
++ * Renew a running turn's hour in place on the cost ladder
++ * (`cost_ladder_2026_12`), where an hour costs nothing and is never shown:
++ * the server renews these hours by itself for Cloud, Missions and Buffy
++ * (`costLadderAlwaysRenews`), and the CLI's turn must not stop on "Your free
++ * session ended" either. Same claim, so the running turn keeps going. Only
++ * while the hour is live (the server renews nothing else for a client), and
++ * only a live renewal is applied: any refusal leaves the hour to end as it
++ * would have, with the turn's usual message.
++ */
++async function renewRunningTurnHour(
++  instanceId: string,
++  expiresAt: string,
++): Promise<void> {
++  const current = useFreebuffSessionStore.getState().session
++  if (
++    current?.status !== 'active' ||
++    current.instanceId !== instanceId ||
++    current.expiresAt !== expiresAt ||
++    !useChatStore.getState().isChainInProgress
++  )
++    return
++  const { token } = getAuthTokenDetails()
++  if (!token) return
++  const key = `${instanceId}:${expiresAt}`
++  const renewalId = renewalIds.get(key) ?? randomUUID()
++  renewalIds.set(key, renewalId)
++  try {
++    const next = await callFreebuffSession('POST', token, {
++      instanceId,
++      multiSession: true,
++      model: getSelectedFreebuffModel(),
++      renewalId,
++    })
++    const latest = useFreebuffSessionStore.getState().session
++    if (
++      next.status === 'active' &&
++      next.instanceId === instanceId &&
++      latest?.status === 'active' &&
++      latest.instanceId === instanceId
++    ) {
++      controller?.apply(next)
++      logger.info({}, "[freebuff-session] renewed a running turn's hour")
++    } else {
++      logger.info(
++        { status: next.status },
++        "[freebuff-session] running turn's hour not renewed",
++      )
++    }
++  } catch (error) {
++    logger.warn(
++      { error: error instanceof Error ? error.message : String(error) },
++      "[freebuff-session] renewing a running turn's hour failed",
++    )
++  }
++}
++
+ /**
+  * Manages the freebuff session lifecycle:
+  *   - GET on mount to probe state; chat admits only when the user sends
+  *   - ordinary sessions use a private multi-session claim, sharing Desktop's
+  *     account capacity; limited-offer campaigns retain their single-session path
+  *   - polls GET while active to keep state fresh
+  *   - re-POSTs on explicit refresh (chat gate rejected us, user switched
+  *     models, user rejoined after ending)
+  *   - DELETE on unmount so the slot frees up for the next user
+  *   - plays a bell on admission to an active session
+  */
+ export function useFreebuffSession({
+   enabled = true,
+ }: { enabled?: boolean } = {}): UseFreebuffSessionResult {
+   const session = useFreebuffSessionStore((s) => s.session)
+   const failure = useFreebuffSessionStore((s) => s.failure)
+   const lastRefund = useFreebuffSessionStore((s) => s.lastRefund)
+   const pendingRefund = useFreebuffSessionStore((s) => s.pendingRefund)
++  const onCostLadder = useFreebuffCatalogStore((s) =>
++    Boolean(s.catalog?.costLadder),
++  )
++  const turnRunning = useChatStore((s) => s.isChainInProgress)
++  const liveClaim =
++    session?.status === 'active' && freebuffCliAttemptId(session.instanceId)
++      ? { instanceId: session.instanceId, expiresAt: session.expiresAt }
++      : null
++  useEffect(() => {
++    if (!enabled || !onCostLadder || !turnRunning || !liveClaim) return
++    const { instanceId, expiresAt } = liveClaim
++    const due =
++      Date.parse(expiresAt) - RUNNING_TURN_RENEWAL_LEAD_MS - Date.now()
++    if (!Number.isFinite(due)) return
++    const timer = setTimeout(
++      () => void renewRunningTurnHour(instanceId, expiresAt),
++      Math.max(0, due),
++    )
++    return () => clearTimeout(timer)
++  }, [
++    enabled,
++    onCostLadder,
++    turnRunning,
++    liveClaim?.instanceId,
++    liveClaim?.expiresAt,
++  ])
++
+   useEffect(() => {
+     if (!enabled || !pendingRefund) return
+     let cancelled = false
+     let timer: ReturnType<typeof setTimeout>
+     const poll = async () => {
+       try {
+         await useFreebuffSessionStore.getState().refreshRefund()
+       } catch {
+         /* Keep the pending receipt for a later retry. */
+       }
+       if (!cancelled) timer = setTimeout(poll, 3000)
+     }
+     timer = setTimeout(poll, 3000)
+     return () => {
+       cancelled = true
+       clearTimeout(timer)
+     }
+   }, [enabled, pendingRefund])
+ 
+   useEffect(() => {
+     const { setSession, setFailure } = useFreebuffSessionStore.getState()
+ 
+     if (!enabled) {
+       // BYOK never gates on a free session; leave the store empty.
+       setSession(null)
+diff --git a/cli/src/utils/freebuff-session-api.ts b/cli/src/utils/freebuff-session-api.ts
+index ae62085e3..f908dfea9 100644
+--- a/cli/src/utils/freebuff-session-api.ts
++++ b/cli/src/utils/freebuff-session-api.ts
+@@ -1,35 +1,36 @@
+ import { freebucksTimeZoneHeaders } from '@codebuff/common/util/freebucks-timezone'
+ import {
+   sanitizeTerminalStrings,
+   sanitizeTerminalText,
+ } from '@codebuff/common/util/terminal-safe-text'
+ import { env } from '@codebuff/common/env'
+ import {
+   FREEBUFF_CLIENT_VERSION_HEADER,
+   FREEBUFF_DESKTOP_ATTEMPT_HEADER,
+   FREEBUFF_PURCHASE_CONTINUITY_HEADER,
++  FREEBUFF_SESSION_RENEWAL_HEADER,
+ } from '@codebuff/common/constants/freebuff-desktop-sessions'
+ import { clientEnvironmentHeaders } from './client-environment'
+ import { getCliEnv } from './env'
+ import { timedApiCall } from '../ads/ad-signals'
+ import { freebuffCliAttemptId } from './freebuff-session-identity'
+ import {
+   FREEBUFF_COMPACT_SESSION_HEADER,
+   FREEBUFF_HEARTBEAT_HEADER,
+   FREEBUFF_INCLUDE_UNUSED_RATE_LIMITS_HEADER,
+   FREEBUFF_INSTANCE_HEADER,
+   FREEBUFF_MODEL_HEADER,
+   FREEBUFF_MULTI_SESSION_HEADER,
+   FREEBUFF_TAKEOVER_INSTANCE_HEADER,
+   FREEBUFF_WALLET_SPEND_LIMIT_HEADER,
+   FREEBUFF_SESSION_ADMISSION_PATH,
+   FREEBUFF_SESSION_UNSUPPORTED_MESSAGE,
+ } from '@codebuff/common/constants/freebuff-models'
+ 
+ import {
+   FREEBUFF_CATALOG_FETCH_HEADER,
+   FREEBUFF_CATALOG_PROTOCOL_HEADER,
+   FREEBUFF_CATALOG_PROTOCOL_VERSION,
+   FREEBUFF_CATALOG_STALE_ERROR,
+ } from '@codebuff/common/types/freebuff-model-catalog'
+ 
+@@ -168,50 +169,53 @@ export function isFreebuffSessionNetworkError(error: unknown): boolean {
+  * answer.
+  *
+  * Until 2026-09-19 it printed the runtime's error verbatim, so a user whose
+  * ISP could not route to this host — while every browser on the machine
+  * reached freebuff.com, which sits on a different address — read
+  * `The operation timed out.` and reinstalled. Four PLDT (Philippines) users
+  * reported exactly that in two days; switching ISP fixed each one. Name the
+  * host we could not reach and the two things that actually help, and never
+  * blame the machine: the server was serving everyone else at the time.
+  */
+ export function freebuffSessionUnreachableMessage(host: string): string {
+   return (
+     `Couldn't get a response from ${host}. If your browser can open ` +
+     `freebuff.com, this network isn't routing to that host: try mobile data ` +
+     `or another ISP, or use freebuff.com/web meanwhile.`
+   )
+ }
+ 
+ type FreebuffSessionCallOptions = {
+   instanceId?: string
+   multiSession?: boolean
+   takeoverInstanceId?: string
+   model?: string
+   signal?: AbortSignal
+   compact?: boolean
++  /** POST on a live CLI claim: renew its hour in place (the same claim, so
++   *  a running turn keeps going). A UUID; a retry reuses it to charge once. */
++  renewalId?: string
+ }
+ 
+ /**
+  * One session request, in whichever protocol this process is speaking.
+  *
+  * In catalog mode (docs/freebuff-model-catalog.md) every call carries the
+  * catalog protocol header, so the server answers with catalog keys, and an
+  * admission's `model` is a KEY that goes out as the row's HANDLE. Every call
+  * also carries the held catalog's fetch id and this install's device
+  * signature (freebuff-device-key.ts), when there is one. A handle the
+  * server no longer accepts comes back as 409 `freebuff_catalog_stale`: the
+  * catalog is refetched once and the request retried once with the new handle
+  * for the same key. A second refusal is surfaced like any other failure.
+  *
+  * In fallback mode the catalog headers are omitted.
+  */
+ export async function callFreebuffSession(
+   method: FreebuffSessionMethod,
+   token: string,
+   opts: FreebuffSessionCallOptions = {},
+ ): Promise<FreebuffSessionServerResponse> {
+   const catalog = useFreebuffCatalogStore.getState().catalog
+   try {
+     return await requestFreebuffSession(method, token, opts, catalog)
+   } catch (error) {
+@@ -257,50 +261,52 @@ async function requestFreebuffSession(
+     headers[FREEBUFF_PURCHASE_CONTINUITY_HEADER] = '1'
+     if (attemptId && method !== 'GET') {
+       headers[FREEBUFF_DESKTOP_ATTEMPT_HEADER] = attemptId
+     }
+     if (method === 'GET' && opts.instanceId) {
+       headers[FREEBUFF_HEARTBEAT_HEADER] = '1'
+       // A bare heartbeat omits balances and quotas. Rich refreshes (including
+       // expiry and identity changes) must explicitly ask for that snapshot.
+       if (!opts.compact)
+         headers[FREEBUFF_INCLUDE_UNUSED_RATE_LIMITS_HEADER] = '1'
+     }
+   }
+   if (catalog) {
+     headers[FREEBUFF_CATALOG_PROTOCOL_HEADER] = FREEBUFF_CATALOG_PROTOCOL_VERSION
+     if (catalog.fetchId) headers[FREEBUFF_CATALOG_FETCH_HEADER] = catalog.fetchId
+   }
+   if ((multiSession || method !== 'POST') && opts.instanceId) {
+     headers[FREEBUFF_INSTANCE_HEADER] = opts.instanceId
+   }
+   if (method === 'GET' && opts.compact) {
+     headers[FREEBUFF_COMPACT_SESSION_HEADER] = '1'
+   }
+   if (method === 'POST') {
+     if (opts.takeoverInstanceId)
+       headers[FREEBUFF_TAKEOVER_INSTANCE_HEADER] = opts.takeoverInstanceId
++    if (opts.renewalId && multiSession)
++      headers[FREEBUFF_SESSION_RENEWAL_HEADER] = opts.renewalId
+     if (opts.model) {
+       // A key the catalog has no row for goes out as-is: the server answers
+       // it stale, which refetches the catalog.
+       headers[FREEBUFF_MODEL_HEADER] = catalog
+         ? (freebuffCatalogHandleFor(catalog, opts.model) ?? opts.model)
+         : opts.model
+     }
+     // The admission route refuses a POST without this header; its value no
+     // longer limits anything (wallet consent is the picker's own prompt).
+     headers[FREEBUFF_WALLET_SPEND_LIMIT_HEADER] = 'session'
+   }
+ 
+   const endpoint =
+     method === 'DELETE' && attemptId
+       ? `${sessionEndpoint(method)}/attempt`
+       : sessionEndpoint(method)
+   if (catalog) {
+     // Session calls send no body; the signature covers the empty one.
+     Object.assign(
+       headers,
+       await freebuffDeviceHeaders(token, {
+         method,
+         url: endpoint,
+         fetchId: catalog.fetchId,
+       }),
