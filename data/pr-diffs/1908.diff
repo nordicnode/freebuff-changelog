@@ -1,0 +1,482 @@
+diff --git a/cli/release-core/launcher.js b/cli/release-core/launcher.js
+index d830cf074e..1cd26838f2 100644
+--- a/cli/release-core/launcher.js
++++ b/cli/release-core/launcher.js
+@@ -31,8 +31,53 @@ const PLATFORM_TARGET_KEYS = [
+   'darwin-arm64',
+   'win32-x64',
+   'win32-x64-baseline',
++  // Termux on Android: a musl build plus its loader/libraries (see
++  // ANDROID_BUNDLE_FILES). Node reports platform 'android', arch 'arm64',
++  // so the platform key lands here with no special-casing.
++  'android-arm64',
+ ]
+ 
++/**
++ * Sibling files the android-arm64 archive carries next to the binary.
++ * Android/Termux has no glibc loader, so the binary is a
++ * bun-linux-arm64-musl build and ships with the musl loader and the
++ * libraries it needs: libstdc++/libgcc for Bun itself, libucontext
++ * preloaded because OpenTUI's native library calls getcontext, which
++ * musl does not provide. Plain files at the archive root only — in
++ * particular libstdc++.so.6 is packed as a real file copy, never a
++ * symlink, so the archive allowlist can keep refusing symlink entries.
++ */
++const ANDROID_BUNDLE_FILES = [
++  'ld-musl-aarch64.so.1',
++  'libstdc++.so.6',
++  'libstdc++.so.6.0.33',
++  'libgcc_s.so.1',
++  'libucontext.so.1',
++]
++
++const ANDROID_TARGET_KEY = 'android-arm64'
++
++/**
++ * The command that actually runs the installed binary. Everywhere except
++ * Android that is the binary itself, untouched. On Android the musl
++ * binary cannot exec directly (its ELF interpreter /lib/ld-musl-aarch64.so.1
++ * does not exist in Termux), so the bundled loader runs it with the cache
++ * dir as its library path, and libucontext is preloaded for OpenTUI's
++ * getcontext. LD_PRELOAD is replaced, not appended to: Termux's own
++ * libtermux-exec preload is built against bionic and fails to relocate
++ * under musl. Pure, so the construction is testable off-device.
++ */
++function buildSpawnCommand({ platform, binaryPath, cacheDir, args }) {
++  if (platform !== 'android') {
++    return { command: binaryPath, args, env: {} }
++  }
++  return {
++    command: path.join(cacheDir, 'ld-musl-aarch64.so.1'),
++    args: ['--library-path', cacheDir, binaryPath, ...args],
++    env: { LD_PRELOAD: path.join(cacheDir, 'libucontext.so.1') },
++  }
++}
++
+ const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+ 
+ /**
+@@ -1069,16 +1114,23 @@ function createLauncher(productConfig) {
+   /**
+    * Admit only the files a release archive is known to contain, as plain
+    * files at the archive root. The workflow packs exactly the binary and
+-   * tree-sitter.wasm; anything else in an archive — a path with `..`, a
+-   * symlink, a stray directory — is a sign of tampering, not a newer layout,
+-   * and is dropped. preservePaths:false is tar's own guard against absolute
+-   * and parent-traversing entries; this filter is the allowlist on top.
++   * tree-sitter.wasm — plus, for android-arm64 only, the musl bundle
++   * siblings; anything else in an archive — a path with `..`, a symlink, a
++   * stray directory — is a sign of tampering, not a newer layout, and is
++   * dropped. preservePaths:false is tar's own guard against absolute and
++   * parent-traversing entries; this filter is the allowlist on top.
+    */
+-  function isAllowedArchiveEntry(entryPath, entry) {
++  function isAllowedArchiveEntry(entryPath, entry, targetKey = null) {
+     if (entry && entry.type !== 'File') return false
+     const normalized = String(entryPath).replace(/^(\.\/)+/, '')
+     if (normalized === CONFIG.binaryName) return true
+-    return includeTreeSitterWasm && normalized === 'tree-sitter.wasm'
++    if (includeTreeSitterWasm && normalized === 'tree-sitter.wasm') {
++      return true
++    }
++    return (
++      targetKey === ANDROID_TARGET_KEY &&
++      ANDROID_BUNDLE_FILES.includes(normalized)
++    )
+   }
+ 
+   async function downloadAndExtract(
+@@ -1149,7 +1201,8 @@ function createLauncher(productConfig) {
+               tar.x({
+                 cwd: CONFIG.tempDownloadDir,
+                 preservePaths: false,
+-                filter: isAllowedArchiveEntry,
++                filter: (entryPath, entry) =>
++                  isAllowedArchiveEntry(entryPath, entry, targetKey),
+               }),
+             )
+           } catch (error) {
+@@ -1373,6 +1426,24 @@ function createLauncher(productConfig) {
+         }
+       }
+ 
++      // Android: the musl loader and libraries move next to the binary the
++      // same way, executable so the loader can run and dlopen them. Only
++      // for the android target — the allowlist already kept them out of
++      // every other archive, and a staged dir adopted from elsewhere must
++      // not plant them beside a non-android binary.
++      if (targetKey === ANDROID_TARGET_KEY) {
++        for (const fileName of ANDROID_BUNDLE_FILES) {
++          const tempPath = path.join(stagingDir, fileName)
++          if (!fs.existsSync(tempPath)) continue
++          fs.chmodSync(tempPath, 0o755)
++          replaceFileWithRollback(
++            tempPath,
++            path.join(path.dirname(CONFIG.binaryPath), fileName),
++            replacements,
++          )
++        }
++      }
++
+       replaceFileWithRollback(
+         metadataTempPath,
+         CONFIG.metadataPath,
+@@ -1677,6 +1748,14 @@ function createLauncher(productConfig) {
+       if (includeTreeSitterWasm && fs.existsSync(wasmPath)) {
+         files['tree-sitter.wasm'] = await computeFileSha256(wasmPath)
+       }
++      if (targetKey === ANDROID_TARGET_KEY) {
++        for (const fileName of ANDROID_BUNDLE_FILES) {
++          const bundlePath = path.join(stagingDir, fileName)
++          if (fs.existsSync(bundlePath)) {
++            files[fileName] = await computeFileSha256(bundlePath)
++          }
++        }
++      }
+       fs.writeFileSync(
+         tempManifestPath,
+         JSON.stringify({ version, target: targetKey, files }),
+@@ -1705,7 +1784,8 @@ function createLauncher(productConfig) {
+         !isSha256Hex(files[CONFIG.binaryName]) ||
+         Object.entries(files).some(
+           ([name, digest]) =>
+-            !isAllowedArchiveEntry(name, null) || !isSha256Hex(digest),
++            !isAllowedArchiveEntry(name, null, manifest.target) ||
++            !isSha256Hex(digest),
+         )
+       ) {
+         return null
+@@ -2041,7 +2121,15 @@ function createLauncher(productConfig) {
+     let child
+     try {
+       const { env: optionEnv, ...spawnOptions } = options
+-      child = spawn(CONFIG.binaryPath, process.argv.slice(2), {
++      // Android runs the binary through the bundled musl loader; every
++      // other platform spawns the binary itself (buildSpawnCommand).
++      const spawnCommand = buildSpawnCommand({
++        platform: process.platform,
++        binaryPath: CONFIG.binaryPath,
++        cacheDir: path.dirname(CONFIG.binaryPath),
++        args: process.argv.slice(2),
++      })
++      child = spawn(spawnCommand.command, spawnCommand.args, {
+         // stdin/stdout stay inherited — the TUI owns the terminal and must see
+         // a real tty. stderr is teed on Windows only; see watchLaunch.
+         stdio:
+@@ -2052,6 +2140,9 @@ function createLauncher(productConfig) {
+         env: {
+           ...process.env,
+           ...optionEnv,
++          // After optionEnv: on Android LD_PRELOAD must name the bundled
++          // libucontext, not Termux's bionic preload (see buildSpawnCommand).
++          ...spawnCommand.env,
+           CODEBUFF_LAUNCHER_PID: String(process.pid),
+           // Which npm wrapper started this binary. The wrapper never updates
+           // itself, so this is how launch telemetry tells an install that
+@@ -2329,6 +2420,7 @@ function createLauncher(productConfig) {
+       resolveBinaryChecksums,
+       getExpectedChecksum,
+       stageBinary,
++      installStagedBinary,
+       isAllowedArchiveEntry,
+       PLATFORM_TARGETS,
+       CONFIG,
+@@ -2340,6 +2432,8 @@ module.exports = {
+   createLauncher,
+   DEFAULT_DOWNLOAD_ORIGIN,
+   PLATFORM_TARGET_KEYS,
++  ANDROID_BUNDLE_FILES,
++  buildSpawnCommand,
+   resolveDownloadOrigin,
+   computeFileSha256,
+   verifyFileSha256,
+diff --git a/cli/release-core/write-binary-checksums.js b/cli/release-core/write-binary-checksums.js
+index 71bdd05949..a0f9762b2b 100644
+--- a/cli/release-core/write-binary-checksums.js
++++ b/cli/release-core/write-binary-checksums.js
+@@ -37,6 +37,7 @@ const TARGET_KEYS = [
+   'darwin-arm64',
+   'win32-x64',
+   'win32-x64-baseline',
++  'android-arm64',
+ ]
+ 
+ const SHA256_HEX = /^[0-9a-f]{64}$/
+diff --git a/cli/scripts/package-android-arm64.sh b/cli/scripts/package-android-arm64.sh
+new file mode 100755
+index 0000000000..b04ea00719
+--- /dev/null
++++ b/cli/scripts/package-android-arm64.sh
+@@ -0,0 +1,67 @@
++#!/usr/bin/env bash
++# Package the android-arm64 (Termux) release archive.
++#
++# The public snapshot does not contain the release workflow
++# (freebuff-release.yml lives in the private repo), so this script is the
++# piece that workflow needs to call for the android-arm64 target:
++#
++#   1. Build the musl binary (NEXT_PUBLIC_* baked as for other targets):
++#        OVERRIDE_TARGET=bun-linux-arm64-musl \
++#        OVERRIDE_PLATFORM=linux OVERRIDE_ARCH=arm64 \
++#        bun cli/scripts/build-binary.ts freebuff <version>
++#   2. Pack it with the musl loader/libraries it needs on Termux:
++#        cli/scripts/package-android-arm64.sh cli/bin/freebuff \
++#          cli/bin/tree-sitter.wasm freebuff-android-arm64.tar.gz
++#   3. Stamp its sha256 into binaryChecksums like every other target
++#      (write-binary-checksums.js already lists android-arm64).
++#
++# Why bundled libraries: Termux is bionic, so the glibc linux-arm64 binary
++# cannot exec there at all, and the musl binary needs its loader plus
++# libstdc++/libgcc. OpenTUI's native library also needs getcontext, which
++# musl does not provide, hence libucontext (the launcher preloads it).
++# Libraries come from Alpine aarch64 packages, pinned and sha256-verified:
++# musl (MIT), libstdc++/libgcc (GPL-3.0 with GCC Runtime Library Exception),
++# libucontext (MIT).
++set -euo pipefail
++
++BINARY=${1:?usage: package-android-arm64.sh <freebuff-binary> <tree-sitter.wasm> <output.tar.gz>}
++WASM=${2:?usage: package-android-arm64.sh <freebuff-binary> <tree-sitter.wasm> <output.tar.gz>}
++OUTPUT=${3:?usage: package-android-arm64.sh <freebuff-binary> <tree-sitter.wasm> <output.tar.gz>}
++
++ALPINE_BASE=https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64
++# name sha256
++APKS=(
++  "musl-1.2.5-r12.apk f37e73d41880bbc653b771c7d8962c8739bff773503f5155c14fab1bd7c4d52f"
++  "libstdc++-14.2.0-r4.apk 93dded5af4e42ca59a2e981ffc5acc59c5d7110cec4adaeb15b84dc224526b63"
++  "libgcc-14.2.0-r4.apk 7cfdc00f102d3b98fe563b31e7a59a7b7ab61850c1751915f34e419e83ef2653"
++  "libucontext-1.3.2-r0.apk 55e63604cb0d3819e94b122bdec6277e8ad1900554ee1f84a69eaa0b0733f94c"
++)
++
++WORK=$(mktemp -d)
++trap 'rm -rf "$WORK"' EXIT
++mkdir -p "$WORK/bundle" "$WORK/apks"
++
++for entry in "${APKS[@]}"; do
++  read -r name sha <<<"$entry"
++  curl -fsSL -o "$WORK/apks/$name" "$ALPINE_BASE/$name"
++  echo "$sha  $WORK/apks/$name" | sha256sum -c - >/dev/null
++  # .apk is a gzipped tar; signature/control entries are ignored on extract.
++  tar xzf "$WORK/apks/$name" -C "$WORK/apks" 2>/dev/null || true
++done
++
++cp "$BINARY" "$WORK/bundle/freebuff"
++cp "$WASM" "$WORK/bundle/tree-sitter.wasm"
++cp "$WORK/apks/lib/ld-musl-aarch64.so.1" "$WORK/bundle/"
++cp "$WORK/apks/usr/lib/libstdc++.so.6.0.33" "$WORK/bundle/"
++# Real file copy, never a symlink: the launcher's archive allowlist admits
++# plain root files only.
++cp "$WORK/apks/usr/lib/libstdc++.so.6.0.33" "$WORK/bundle/libstdc++.so.6"
++cp "$WORK/apks/usr/lib/libgcc_s.so.1" "$WORK/bundle/"
++cp "$WORK/apks/usr/lib/libucontext.so.1" "$WORK/bundle/"
++chmod 755 "$WORK/bundle"/*
++
++tar czf "$OUTPUT" -C "$WORK/bundle" \
++  freebuff tree-sitter.wasm ld-musl-aarch64.so.1 \
++  libstdc++.so.6 libstdc++.so.6.0.33 libgcc_s.so.1 libucontext.so.1
++echo "Wrote $OUTPUT"
++tar tzf "$OUTPUT"
+diff --git a/cli/src/__tests__/release/download-integrity.test.ts b/cli/src/__tests__/release/download-integrity.test.ts
+index 69f12de568..c316d2818c 100644
+--- a/cli/src/__tests__/release/download-integrity.test.ts
++++ b/cli/src/__tests__/release/download-integrity.test.ts
+@@ -20,12 +20,13 @@ import {
+   readdirSync,
+   readFileSync,
+   rmSync,
++  statSync,
+   writeFileSync,
+ } from 'node:fs'
+ import { createRequire } from 'node:module'
+ import type { AddressInfo } from 'node:net'
+ import { tmpdir } from 'node:os'
+-import { join } from 'node:path'
++import { dirname, join } from 'node:path'
+ import { Readable } from 'node:stream'
+ import { fileURLToPath } from 'node:url'
+ 
+@@ -860,3 +861,153 @@ describe('the launcher end to end', () => {
+     )
+   })
+ })
++
++describe('android-arm64 (Termux) target', () => {
++  const { ANDROID_BUNDLE_FILES, buildSpawnCommand } = launcherModule
++
++  test('is a downloadable target with its own archive name', () => {
++    expect(launcherModule.PLATFORM_TARGET_KEYS).toContain('android-arm64')
++    const launcher = launcherModule.createLauncher({
++      packageName: 'freebuff',
++      displayName: 'Freebuff',
++    })
++    expect(launcher.__testing.PLATFORM_TARGETS['android-arm64']).toBe(
++      'freebuff-android-arm64.tar.gz',
++    )
++  })
++
++  test('spawn command runs the binary through the bundled musl loader', () => {
++    const cacheDir = join(tmpdir(), 'freebuff-cache')
++    const binaryPath = join(cacheDir, 'freebuff')
++    expect(
++      buildSpawnCommand({
++        platform: 'android',
++        binaryPath,
++        cacheDir,
++        args: ['--continue', 'chat-1'],
++      }),
++    ).toEqual({
++      command: join(cacheDir, 'ld-musl-aarch64.so.1'),
++      args: ['--library-path', cacheDir, binaryPath, '--continue', 'chat-1'],
++      // Replaced, not appended: Termux's bionic preload breaks under musl.
++      env: { LD_PRELOAD: join(cacheDir, 'libucontext.so.1') },
++    })
++  })
++
++  test('spawn command is the binary itself on every other platform', () => {
++    for (const platform of ['linux', 'darwin', 'win32']) {
++      expect(
++        buildSpawnCommand({
++          platform,
++          binaryPath: '/cache/freebuff',
++          cacheDir: '/cache',
++          args: ['--version'],
++        }),
++      ).toEqual({ command: '/cache/freebuff', args: ['--version'], env: {} })
++    }
++  })
++
++  test('archive allowlist admits the musl bundle only for android-arm64', () => {
++    const launcher = launcherModule.createLauncher({
++      packageName: 'freebuff',
++      displayName: 'Freebuff',
++    })
++    const { isAllowedArchiveEntry } = launcher.__testing
++    const file = { type: 'File' }
++    for (const name of ANDROID_BUNDLE_FILES) {
++      expect(isAllowedArchiveEntry(name, file, 'android-arm64')).toBe(true)
++      expect(isAllowedArchiveEntry(`./${name}`, file, 'android-arm64')).toBe(
++        true,
++      )
++      // Not for other targets, and never as a symlink or nested path.
++      expect(isAllowedArchiveEntry(name, file, 'linux-arm64')).toBe(false)
++      expect(isAllowedArchiveEntry(name, file)).toBe(false)
++      expect(
++        isAllowedArchiveEntry(name, { type: 'SymbolicLink' }, 'android-arm64'),
++      ).toBe(false)
++      expect(isAllowedArchiveEntry(`lib/${name}`, file, 'android-arm64')).toBe(
++        false,
++      )
++      expect(isAllowedArchiveEntry(`../${name}`, file, 'android-arm64')).toBe(
++        false,
++      )
++    }
++    expect(isAllowedArchiveEntry('evil.sh', file, 'android-arm64')).toBe(false)
++  })
++
++  test('install moves the bundle siblings next to the binary, executable', () => {
++    const root = mkdtempSync(join(tmpdir(), 'launcher-android-'))
++    try {
++      const configDir = join(root, 'config')
++      const stagingDir = join(root, 'staging')
++      mkdirSync(configDir)
++      mkdirSync(stagingDir)
++      const launcher = launcherModule.createLauncher({
++        packageName: 'freebuff',
++        displayName: 'Freebuff',
++        wrapperVersion: '2.0.0',
++        configDir,
++      })
++      const { CONFIG } = launcher.__testing
++      writeFileSync(join(stagingDir, CONFIG.binaryName), 'musl binary')
++      for (const name of ANDROID_BUNDLE_FILES) {
++        writeFileSync(join(stagingDir, name), `contents of ${name}`)
++      }
++      launcher.__testing.installStagedBinary(
++        {
++          tempBinaryPath: join(stagingDir, CONFIG.binaryName),
++          version: '2.0.0',
++          targetKey: 'android-arm64',
++        },
++        { quiet: true },
++      )
++      expect(readFileSync(CONFIG.binaryPath, 'utf8')).toBe('musl binary')
++      for (const name of ANDROID_BUNDLE_FILES) {
++        const installed = join(dirname(CONFIG.binaryPath), name)
++        expect(readFileSync(installed, 'utf8')).toBe(`contents of ${name}`)
++        if (process.platform !== 'win32') {
++          expect(statSync(installed).mode & 0o777).toBe(0o755)
++        }
++      }
++      expect(
++        JSON.parse(readFileSync(CONFIG.metadataPath, 'utf8')),
++      ).toMatchObject({ version: '2.0.0', target: 'android-arm64' })
++    } finally {
++      rmSync(root, { recursive: true, force: true })
++    }
++  })
++
++  test('install does not plant bundle siblings for a non-android target', () => {
++    const root = mkdtempSync(join(tmpdir(), 'launcher-android-'))
++    try {
++      const configDir = join(root, 'config')
++      const stagingDir = join(root, 'staging')
++      mkdirSync(configDir)
++      mkdirSync(stagingDir)
++      const launcher = launcherModule.createLauncher({
++        packageName: 'freebuff',
++        displayName: 'Freebuff',
++        wrapperVersion: '2.0.0',
++        configDir,
++      })
++      const { CONFIG } = launcher.__testing
++      writeFileSync(join(stagingDir, CONFIG.binaryName), 'glibc binary')
++      for (const name of ANDROID_BUNDLE_FILES) {
++        writeFileSync(join(stagingDir, name), 'planted')
++      }
++      launcher.__testing.installStagedBinary(
++        {
++          tempBinaryPath: join(stagingDir, CONFIG.binaryName),
++          version: '2.0.0',
++          targetKey: 'linux-arm64',
++        },
++        { quiet: true },
++      )
++      for (const name of ANDROID_BUNDLE_FILES) {
++        expect(existsSync(join(dirname(CONFIG.binaryPath), name))).toBe(false)
++      }
++    } finally {
++      rmSync(root, { recursive: true, force: true })
++    }
++  })
++})
+diff --git a/freebuff/cli/release/README.md b/freebuff/cli/release/README.md
+index 8e2492c7b8..2fc67dc1a6 100644
+--- a/freebuff/cli/release/README.md
++++ b/freebuff/cli/release/README.md
+@@ -31,6 +31,13 @@ For manual installation, download `freebuff-darwin-x64-baseline.tar.gz` from the
+ [Freebuff CLI releases](https://github.com/CodebuffAI/codebuff-community/releases?q=freebuff-v)
+ and keep the extracted `freebuff` binary and `tree-sitter.wasm` together.
+ 
++### Termux (Android, arm64)
++
++`npm install -g freebuff` works in [Termux](https://termux.dev) on arm64
++phones: the launcher downloads the `android-arm64` build, a musl binary
++bundled with its loader and libraries (Termux's bionic libc cannot run the
++glibc Linux build).
++
+ ## Why Freebuff?
+ 
+ **Free unlimited usage of frontier-level models** — Freebuff's default free model, DeepSeek V4.1 Flash, performs at Claude Opus 5 level on benchmarks (74.2 vs 74.0 on DeepSWE v1.1). The regular CLI picker includes DeepSeek V4.1 Flash Fast, DeepSeek V4.1 Flash, DeepSeek V4.1 Flash Efficient, Solar Pro 4, Solar Mini 4.5, Beam 1.0, Nemotron 3.5 Lightning, and Glyph Cluster for free unlimited use.
+diff --git a/freebuff/cli/release/package.json b/freebuff/cli/release/package.json
+index 34863de38e..ef05469448 100644
+--- a/freebuff/cli/release/package.json
++++ b/freebuff/cli/release/package.json
+@@ -41,7 +41,8 @@
+   "os": [
+     "darwin",
+     "linux",
+-    "win32"
++    "win32",
++    "android"
+   ],
+   "cpu": [
+     "x64",
