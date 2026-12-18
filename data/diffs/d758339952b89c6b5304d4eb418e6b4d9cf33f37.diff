@@ -1,0 +1,326 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 390778c63..7024ad385 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -586,61 +586,63 @@ describe('a rejected argument says which one', () => {
+       [env + '/subdomain', 'POST', { subdomain: 'a' }],
+       [env + '/domains', 'POST', { action: 'connect', hostname: 'a.example' }],
+       [env + '/auth', 'POST', {}],
+     ] as const)
+       expect({ path, method, attempts: await attempts(path, method, body) }).toEqual({ path, method, attempts: 1 })
+   })
+ 
+   test('mutations retry explicit pre-mutation 503s (sites_usage_unavailable, sites_busy) while never retrying bare 503s or other errors', async () => {
+     const idempotencyKey = 'request-pre-mutation-1'
+     const seenKeys: (string | null)[] = []
+     let usageCalls = 0
+     const usageClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       preMutationRetryDelayMs: 0,
+       fetcher: async (_url, init) => {
+         usageCalls++
+         seenKeys.push(new Headers(init.headers).get('Idempotency-Key'))
+         if (usageCalls === 1)
+           return Response.json(
+             {
+               error: 'sites_usage_unavailable',
+               message: 'Hosting usage is being checked. Try again shortly.',
+             },
+-            { status: 503 },
++            // The shared minute of backoff plus the owner's restart spread.
++            { status: 503, headers: { 'Retry-After': '120' } },
+           )
+         return Response.json({ operation: { id: 'op-1', state: 'succeeded' } })
+       },
+     })
+     expect(
+       await usageClient.request(
+         '/11111111-1111-4111-8111-111111111111/environments/preview/deployments',
+         'POST',
+         {},
+         idempotencyKey,
++        new AbortController().signal,
+       ),
+     ).toEqual({ operation: { id: 'op-1', state: 'succeeded' } })
+     expect(usageCalls).toBe(2)
+     expect(seenKeys).toEqual([idempotencyKey, idempotencyKey])
+ 
+     // sites_busy retries up to twice (3 total attempts).
+     let busyCalls = 0
+     const busyClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'desktop',
+       preMutationRetryDelayMs: 0,
+       fetcher: async () => {
+         busyCalls++
+         if (busyCalls < 3)
+           return Response.json(
+             { error: 'sites_busy', message: 'Sites is busy. Retry shortly.' },
+             { status: 503 },
+           )
+         return Response.json({ id: 'site-1' }, { status: 201 })
+       },
+     })
+     expect(await busyClient.request('', 'POST', { id: 's', name: 'A' })).toEqual(
+       { id: 'site-1' },
+     )
+@@ -658,72 +660,82 @@ describe('a rejected argument says which one', () => {
+         return Response.json(
+           { error: 'sites_usage_unavailable' },
+           { status: 503 },
+         )
+       },
+     })
+     await expect(
+       exhaustedClient.request('', 'POST', { id: 's', name: 'A' }),
+     ).rejects.toMatchObject({
+       status: 503,
+       code: 'sites_request_failed',
+       serverCode: 'sites_usage_unavailable',
+     })
+     expect(exhaustedUsageCalls).toBe(2)
+ 
+     // Bare gateway 503, non-retryable 503 codes, and long Retry-After never retry mutations.
+     for (const makeResponse of [
+       () => new Response('<html>503 Service Unavailable</html>', { status: 503 }),
+       () =>
+         Response.json({ error: 'sites_not_configured' }, { status: 503 }),
+       () =>
+         Response.json(
+           { error: 'sites_busy' },
+           { status: 503, headers: { 'Retry-After': '120' } },
+         ),
++      () =>
++        Response.json(
++          { error: 'sites_usage_unavailable' },
++          { status: 503, headers: { 'Retry-After': '121' } },
++        ),
+     ]) {
+       let calls = 0
+       const noRetryClient = new SitesClient({
+         getToken: () => 'token',
+         host: 'https://example.invalid',
+         originApp: 'web',
+         preMutationRetryDelayMs: 0,
+         fetcher: async () => {
+           calls++
+           return makeResponse()
+         },
+       })
+       await expect(
+-        noRetryClient.request('', 'POST', { id: 's', name: 'A' }),
++        noRetryClient.request(
++          '',
++          'POST',
++          { id: 's', name: 'A' },
++          undefined,
++          new AbortController().signal,
++        ),
+       ).rejects.toMatchObject({ status: 503, code: 'sites_request_failed' })
+       expect(calls).toBe(1)
+     }
+ 
+     // Caller abort during retry backoff cancels immediately.
+     const abortController = new AbortController()
+     let abortRetryCalls = 0
+     const abortRetryClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+-      preMutationRetryDelayMs: 60_000,
+       fetcher: async () => {
+         abortRetryCalls++
+         setTimeout(() => abortController.abort(new DOMException('stop', 'AbortError')), 5)
+         return Response.json(
+           { error: 'sites_usage_unavailable' },
+-          { status: 503 },
++          { status: 503, headers: { 'Retry-After': '90' } },
+         )
+       },
+     })
+     await expect(
+       abortRetryClient.request(
+         '',
+         'POST',
+         { id: 's', name: 'A' },
+         undefined,
+         abortController.signal,
+       ),
+     ).rejects.toMatchObject({ name: 'AbortError' })
+     expect(abortRetryCalls).toBe(1)
+   })
+ })
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 71ed154c3..38274347a 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -82,50 +82,58 @@ function rejectedArguments(error: z.ZodError): string {
+  * root-level issue read as "Sites rejected these arguments: invalid_type", so
+  * models and people kept retrying an argument-perfect call (2026-11).
+  */
+ async function preparing<T>(
+   work: () => Promise<T>,
+   message = 'Could not read the site files in this workspace. Rebuild the site, then check the deploy manifest and the files it lists.',
+ ): Promise<T> {
+   try {
+     return await work()
+   } catch (error) {
+     if (error instanceof z.ZodError) throw invalid(message)
+     throw error
+   }
+ }
+ /**
+  * A deploy whose static files total at most this is sent whole, in one body,
+  * as before uploads existed: one Cloudflare upload session, none extra.
+  * Larger sites check which files hosting lacks and upload only those.
+  */
+ export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
+ /** Upload attempts per request, for a busy, rate-limited or dropped one. */
+ const UPLOAD_ATTEMPTS = 4
+ const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+ /** A rate-limit wait longer than this fails the deploy instead. */
+ const MAX_UPLOAD_WAIT_MS = 60_000
++// A usage check can defer a publish for a minute plus up to a minute of
++// per-owner jitter. Only extend the wait for that explicit pre-write refusal
++// when the caller can still cancel. Never retry an ambiguous write.
++function maxRetryWaitMs(status: number, code?: string, signal?: AbortSignal) {
++  return signal && status === 503 && code === 'sites_usage_unavailable'
++    ? 120_000
++    : MAX_UPLOAD_WAIT_MS
++}
+ /** Transient upstream statuses safe to retry once on idempotent GET reads. */
+ const TRANSIENT_GET_STATUSES = new Set([502, 503, 504])
+ const DEFAULT_GET_RETRY_DELAY_MS = 300
+ /**
+  * Server 503 error codes rejected before any route or provider write starts.
+  * Retrying them preserves the caller's Idempotency-Key without risking double
+  * mutations.
+  */
+ const PRE_MUTATION_RETRY_DELAYS_MS: Record<string, readonly number[]> = {
+   sites_usage_unavailable: [2_000],
+   sites_busy: [1_000, 3_000],
+ }
+ 
+ function callerAbortError(signal: AbortSignal): Error {
+   return signal.reason instanceof Error
+     ? signal.reason
+     : new DOMException('The operation was aborted.', 'AbortError')
+ }
+ 
+ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+   if (ms <= 0) {
+     if (signal?.aborted) return Promise.reject(signal.reason)
+     return Promise.resolve()
+   }
+   return new Promise((resolve, reject) => {
+@@ -306,51 +314,52 @@ export class SitesClient {
+         // before starting it. Agents choose their own request ids and reuse them
+         // for the next change; for a deploy or publication change a new key runs
+         // the change that was asked for.
+         if (
+           data.error === 'idempotency_conflict' &&
+           idempotencyKey !== undefined &&
+           requestKey === idempotencyKey &&
+           CONVERGING_WRITE_PATH.test(path) &&
+           !signal?.aborted
+         ) {
+           requestKey = randomUUID()
+           continue
+         }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
+             ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+             : undefined
+         if (
+           preMutationDelays &&
+           attempt < preMutationDelays.length &&
+           !signal?.aborted &&
+-          (retryAfterMs === undefined || retryAfterMs <= MAX_UPLOAD_WAIT_MS)
++          (retryAfterMs === undefined ||
++            retryAfterMs <= maxRetryWaitMs(response.status, data.error, signal))
+         ) {
+           const waitMs =
+             this.options.preMutationRetryDelayMs ??
+             retryAfterMs ??
+             preMutationDelays[attempt]!
+           try {
+             await waitForRetry(waitMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+             throw new SitesClientError(
+               502,
+               'sites_connection_failed',
+               'Couldn’t reach Sites. Check your connection and try again.',
+             )
+           }
+         }
+         const knownErrors: Record<string, string> = {
+           // The server's text for a limit names the plan and, on the free
+           // plan, the upgrade link; these are for an older server.
+           sites_usage_limit:
+             data.message ??
+             'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+           sites_usage_unavailable:
+             'Hosting usage is being checked. Try again shortly.',
+@@ -647,51 +656,52 @@ export class SitesClient {
+   }
+   /** One upload request, retried while Sites is busy or briefly rate-limited. */
+   private async uploadChunk(
+     path: string,
+     files: { path: string; contentBase64: string }[],
+     signal?: AbortSignal,
+   ) {
+     for (let attempt = 1; ; attempt++) {
+       try {
+         // A 16 MiB request on a slow uplink takes minutes.
+         return await this.request(
+           path + '/assets/upload',
+           'POST',
+           { files },
+           undefined,
+           signal,
+           5 * 60_000,
+         )
+       } catch (error) {
+         signal?.throwIfAborted()
+         if (
+           !(error instanceof SitesClientError) ||
+           attempt >= UPLOAD_ATTEMPTS ||
+           !(
+             [429, 502, 503].includes(error.status) &&
+-            (error.retryAfterMs ?? 0) <= MAX_UPLOAD_WAIT_MS
++            (error.retryAfterMs ?? 0) <=
++              maxRetryWaitMs(error.status, error.serverCode, signal)
+           )
+         )
+           throw error
+         const wait = error.retryAfterMs ?? UPLOAD_RETRY_MS[attempt - 1]
+         await new Promise<void>((resolve, reject) => {
+           const abort = () => {
+             clearTimeout(timer)
+             reject(signal!.reason)
+           }
+           const timer = setTimeout(() => {
+             signal?.removeEventListener('abort', abort)
+             resolve()
+           }, wait)
+           signal?.addEventListener('abort', abort, { once: true })
+         })
+       }
+     }
+   }
+   /**
+    * The deployment body for a bundle. A small site is sent whole. A larger one
+    * asks which files hosting lacks, uploads only those, and is deployed by
+    * hash, carrying inline only the files the server asks for (asset rules,
+    * and the pages and scripts its content check reads).
+    */
+   private async stageAssets(
