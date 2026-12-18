@@ -77,10 +77,10 @@ index 002aa6d721..4518847d3c 100644
          onLoginSuccess={handleLoginSuccess}
 diff --git a/cli/src/hooks/use-herdr-state-reporting.ts b/cli/src/hooks/use-herdr-state-reporting.ts
 new file mode 100644
-index 0000000000..c38414f51d
+index 0000000000..7cbdde1e47
 --- /dev/null
 +++ b/cli/src/hooks/use-herdr-state-reporting.ts
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,71 @@
 +import { useEffect, useMemo } from 'react'
 +
 +import {
@@ -93,6 +93,7 @@ index 0000000000..c38414f51d
 +import { getHerdrClient } from '../utils/herdr'
 +import { getProgramStatusReporter } from '../utils/program-status'
 +import {
++  createHerdrReportGate,
 +  createHerdrSessionTracker,
 +  startHerdrStateReporting,
 +} from '../utils/herdr-state'
@@ -130,11 +131,17 @@ index 0000000000..c38414f51d
 +    [],
 +  )
 +
++  // One debounce gate per app mount, surviving surface changes: a
++  // restarted reporting instance must not reset the idle debounce and
++  // report idle mid-turn (see HerdrReportGate).
++  const reportGate = useMemo(() => createHerdrReportGate(), [])
++
 +  useEffect(
 +    () =>
 +      startHerdrStateReporting({
 +        surface,
 +        client,
++        gate: reportGate,
 +        chatStore: useChatStore,
 +        loginStore: useLoginStore,
 +        session: sessionTracker,
@@ -142,7 +149,7 @@ index 0000000000..c38414f51d
 +        onState: ({ state, kind }) =>
 +          getProgramStatusReporter().report(state, kind),
 +      }),
-+    [surface, client, sessionTracker],
++    [surface, client, sessionTracker, reportGate],
 +  )
 +}
 diff --git a/cli/src/index.tsx b/cli/src/index.tsx
@@ -420,14 +427,15 @@ index 6ae4d8ff27..566cea5a8d 100644
  })
 diff --git a/cli/src/utils/__tests__/herdr-state.test.ts b/cli/src/utils/__tests__/herdr-state.test.ts
 new file mode 100644
-index 0000000000..3f1289c82c
+index 0000000000..5e58454cd0
 --- /dev/null
 +++ b/cli/src/utils/__tests__/herdr-state.test.ts
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,471 @@
 +import { describe, expect, test } from 'bun:test'
 +
 +import {
 +  buildHerdrResumeArgv,
++  createHerdrReportGate,
 +  createHerdrSessionTracker,
 +  deriveHerdrState,
 +  herdrSessionReportOptions,
@@ -645,6 +653,64 @@ index 0000000000..3f1289c82c
 +      'idle',
 +    ])
 +    stop()
++  })
++
++  test('shared gate: surface-change restart mid-turn does not report idle', () => {
++    const { client, reports } = recordingClient()
++    const chatStore = fakeStore(idleChat)
++    const loginStore = fakeStore<HerdrLoginSnapshot>({ error: null })
++    const gate = createHerdrReportGate()
++    let scheduled: (() => void) | null = null
++    const schedule = (fn: () => void) => {
++      scheduled = fn
++      return fn
++    }
++    const cancelScheduled = () => {
++      scheduled = null
++    }
++    // Turn starts on the chat surface: idle -> working.
++    const stopFirst = startHerdrStateReporting({
++      surface: 'chat',
++      client,
++      chatStore,
++      loginStore,
++      gate,
++      schedule,
++      cancelScheduled,
++    })
++    chatStore.set({ ...idleChat, isChainInProgress: true })
++    expect(reports.map((r) => r.state)).toEqual(['idle', 'working'])
++    // Surface flaps (effect restart) while the store briefly reads idle
++    // between submit and chain start. With a per-instance gate the new
++    // instance's initial idle would bypass the debounce and herdr's
++    // prompt --wait would match it as completion; the shared gate holds
++    // it.
++    chatStore.set(idleChat)
++    stopFirst()
++    const stopSecond = startHerdrStateReporting({
++      surface: 'chat',
++      client,
++      chatStore,
++      loginStore,
++      gate,
++      schedule,
++      cancelScheduled,
++    })
++    expect(reports.map((r) => r.state)).toEqual(['idle', 'working'])
++    // Chain resumes: pending idle is cancelled, still no idle report.
++    chatStore.set({ ...idleChat, isChainInProgress: true })
++    expect(scheduled).toBeNull()
++    expect(reports.map((r) => r.state)).toEqual(['idle', 'working', 'working'])
++    // Genuine turn end: idle once the debounce elapses.
++    chatStore.set(idleChat)
++    scheduled?.()
++    expect(reports.map((r) => r.state)).toEqual([
++      'idle',
++      'working',
++      'working',
++      'idle',
++    ])
++    stopSecond()
 +  })
 +
 +  test('login surface follows login-store error', () => {
@@ -1361,10 +1427,10 @@ index f7546ec1d3..fa7dafd8df 100644
    // `process.stdout.write`, not the logger and not the renderer: the renderer is
 diff --git a/cli/src/utils/herdr-state.ts b/cli/src/utils/herdr-state.ts
 new file mode 100644
-index 0000000000..4c4b183ee0
+index 0000000000..f66bbda924
 --- /dev/null
 +++ b/cli/src/utils/herdr-state.ts
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,298 @@
 +/**
 + * Deriving the herdr state (idle / working / blocked) from what the TUI
 + * already knows. Pure and unit-testable; the wiring lives in
@@ -1536,6 +1602,26 @@ index 0000000000..4c4b183ee0
 +}
 +
 +/**
++ * Debounce state shared across reporting instances. The hook restarts
++ * reporting whenever the top-level surface changes (starting -> chat,
++ * login -> chat, ...); if each instance kept its own lastReported, the
++ * fresh instance's initial report would bypass the idle debounce
++ * (lastReported === null reads as "initial idle, never delay") and a
++ * surface flap mid-turn could report idle between turn start and turn
++ * end — which herdr's `agent prompt --wait` then matches as completion.
++ * One gate per app mount keeps the debounce honest across restarts.
++ */
++export type HerdrReportGate = {
++  lastReported: HerdrState | null
++  pendingIdle: unknown
++}
++
++export const createHerdrReportGate = (): HerdrReportGate => ({
++  lastReported: null,
++  pendingIdle: null,
++})
++
++/**
 + * Wire a surface + the chat/login stores to a herdr client: report the
 + * derived state immediately, then on every store change. The client
 + * dedupes identical reports and coalesces bursts, so subscribing to every
@@ -1564,6 +1650,9 @@ index 0000000000..4c4b183ee0
 +   * non-idle reports are never delayed.
 +   */
 +  idleDelayMs?: number
++  /** Shared debounce gate surviving surface-change restarts (see
++   * HerdrReportGate). Defaults to a fresh gate per instance. */
++  gate?: HerdrReportGate
 +  /** Also receive every derived state (OSC 7501 emission); runs even
 +   * when the herdr client is disabled. */
 +  onState?: (derived: DerivedHerdrState) => void
@@ -1578,8 +1667,7 @@ index 0000000000..4c4b183ee0
 +  const cancelScheduled =
 +    deps.cancelScheduled ??
 +    ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>))
-+  let lastReported: HerdrState | null = null
-+  let pendingIdle: unknown = null
++  const gate = deps.gate ?? createHerdrReportGate()
 +
 +  const report = (allowIdle = false) => {
 +    const chat = chatStore.getState()
@@ -1598,22 +1686,22 @@ index 0000000000..4c4b183ee0
 +      derived.state === 'idle' &&
 +      !allowIdle &&
 +      idleDelayMs > 0 &&
-+      lastReported !== null &&
-+      lastReported !== 'idle'
++      gate.lastReported !== null &&
++      gate.lastReported !== 'idle'
 +    ) {
-+      if (pendingIdle === null) {
-+        pendingIdle = schedule(() => {
-+          pendingIdle = null
++      if (gate.pendingIdle === null) {
++        gate.pendingIdle = schedule(() => {
++          gate.pendingIdle = null
 +          report(true)
 +        }, idleDelayMs)
 +      }
 +      return
 +    }
-+    if (pendingIdle !== null) {
-+      cancelScheduled(pendingIdle)
-+      pendingIdle = null
++    if (gate.pendingIdle !== null) {
++      cancelScheduled(gate.pendingIdle)
++      gate.pendingIdle = null
 +    }
-+    lastReported = derived.state
++    gate.lastReported = derived.state
 +    onState?.(derived)
 +    if (!client.enabled) return
 +    client.reportState(derived.state, {
@@ -1632,9 +1720,9 @@ index 0000000000..4c4b183ee0
 +    client.reportSession(chatId, buildHerdrResumeArgv(chatId, getCwd?.()))
 +  })
 +  return () => {
-+    if (pendingIdle !== null) {
-+      cancelScheduled(pendingIdle)
-+      pendingIdle = null
++    if (gate.pendingIdle !== null) {
++      cancelScheduled(gate.pendingIdle)
++      gate.pendingIdle = null
 +    }
 +    unsubscribeChat()
 +    unsubscribeLogin()
