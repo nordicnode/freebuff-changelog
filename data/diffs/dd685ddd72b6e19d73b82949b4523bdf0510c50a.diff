@@ -1,0 +1,221 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 7024ad385..4170bd404 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -568,50 +568,90 @@ describe('a rejected argument says which one', () => {
+       },
+     })
+     const attempts = async (path: string, method: string, body?: unknown) => {
+       calls.length = 0
+       await client.request(path, method, body, 'reused-request-1').catch((error) => {
+         expect(error).toMatchObject({ serverCode: 'idempotency_conflict' })
+       })
+       return calls.length
+     }
+     expect(await attempts(env + '/deployments', 'POST', {})).toBe(2)
+     expect(await attempts(env + '/publication', 'PUT')).toBe(2)
+     expect(await attempts(env + '/publication', 'DELETE')).toBe(2)
+     for (const [path, method, body] of [
+       [env + '/d1', 'POST', { name: 'DB' }],
+       [env + '/r2', 'POST', { name: 'FILES' }],
+       [env + '/kv', 'POST', { name: 'CACHE' }],
+       [env + '/secrets/API_KEY', 'PUT', { value: 'v' }],
+       [env + '/secrets/API_KEY', 'DELETE', undefined],
+       [env + '/subdomain', 'POST', { subdomain: 'a' }],
+       [env + '/domains', 'POST', { action: 'connect', hostname: 'a.example' }],
+       [env + '/auth', 'POST', {}],
+     ] as const)
+       expect({ path, method, attempts: await attempts(path, method, body) }).toEqual({ path, method, attempts: 1 })
+   })
+ 
++  test('a renewed usage cooldown can use only the time left from the first wait', async () => {
++    const publish = (seconds: number[], signal?: AbortSignal) => {
++      const key = crypto.randomUUID()
++      const client = new SitesClient({
++        getToken: () => crypto.randomUUID(),
++        host: 'https://example.invalid',
++        originApp: 'web',
++        preMutationRetryDelayMs: 0,
++        fetcher: async (_url, init) => {
++          if (new Headers(init.headers).get('Idempotency-Key') !== key)
++            return Response.json({ error: 'unexpected_key' }, { status: 409 })
++          const delay = seconds.shift()
++          return delay === undefined
++            ? Response.json({ operation: { state: 'succeeded' } })
++            : Response.json(
++                { error: 'sites_usage_unavailable' },
++                { status: 503, headers: { 'Retry-After': String(delay) } },
++              )
++        },
++      })
++      return client.request(
++        '/site/environments/production/deployments',
++        'POST',
++        {},
++        key,
++        signal,
++      )
++    }
++    const { signal } = new AbortController()
++    const refused = { status: 503, serverCode: 'sites_usage_unavailable' }
++    expect(await publish([43, 77], signal)).toEqual({
++      operation: { state: 'succeeded' },
++    })
++    await expect(publish([43, 78], signal)).rejects.toMatchObject(refused)
++    await expect(publish([0, 10], signal)).rejects.toMatchObject(refused)
++    await expect(publish([10, 0], signal)).rejects.toMatchObject(refused)
++    await expect(publish([10, 10, 10], signal)).rejects.toMatchObject(refused)
++    await expect(publish([10, 10])).rejects.toMatchObject(refused)
++  })
++
+   test('mutations retry explicit pre-mutation 503s (sites_usage_unavailable, sites_busy) while never retrying bare 503s or other errors', async () => {
+     const idempotencyKey = 'request-pre-mutation-1'
+     const seenKeys: (string | null)[] = []
+     let usageCalls = 0
+     const usageClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       preMutationRetryDelayMs: 0,
+       fetcher: async (_url, init) => {
+         usageCalls++
+         seenKeys.push(new Headers(init.headers).get('Idempotency-Key'))
+         if (usageCalls === 1)
+           return Response.json(
+             {
+               error: 'sites_usage_unavailable',
+               message: 'Hosting usage is being checked. Try again shortly.',
+             },
+             // The shared minute of backoff plus the owner's restart spread.
+             { status: 503, headers: { 'Retry-After': '120' } },
+           )
+         return Response.json({ operation: { id: 'op-1', state: 'succeeded' } })
+       },
+     })
+     expect(
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 38274347a..dd711d6d9 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -190,50 +190,51 @@ export class SitesClient {
+       fetcher?: (url: string, init: RequestInit) => Promise<Response>
+       getRetryDelayMs?: number
+       preMutationRetryDelayMs?: number
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+     idempotencyKey?: string,
+     signal?: AbortSignal,
+     timeoutMs = 120_000,
+   ): Promise<unknown> {
+     const token = this.options.getToken()
+     if (!token)
+       throw new SitesClientError(
+         401,
+         'sites_sign_in_required',
+         'Sign in to Freebuff to view and deploy sites.',
+       )
+     if (signal?.aborted) throw callerAbortError(signal)
+     const canRetryGet = method === 'GET'
+     const retryDelayMs =
+       this.options.getRetryDelayMs ?? DEFAULT_GET_RETRY_DELAY_MS
+     let requestKey = idempotencyKey
++    let remainingUsageWaitMs = 0
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     for (let attempt = 0; ; attempt++) {
+       let response: Response
+       try {
+         response = await (this.options.fetcher ?? fetch)(
+           `${this.options.host}/api/v1/sites${path}`,
+           {
+             method,
+             redirect: 'error',
+             signal: AbortSignal.any([
+               AbortSignal.timeout(timeoutMs),
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+               'Content-Type': 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+                 ...this.context.getStore(),
+               }),
+               ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+             },
+             body: body === undefined ? undefined : JSON.stringify(body),
+           },
+         )
+@@ -310,57 +311,66 @@ export class SitesClient {
+           Number.isFinite(retryAfter) && retryAfter > 0
+             ? retryAfter * 1000
+             : undefined
+         // The key names an earlier, different request, so Sites refused this one
+         // before starting it. Agents choose their own request ids and reuse them
+         // for the next change; for a deploy or publication change a new key runs
+         // the change that was asked for.
+         if (
+           data.error === 'idempotency_conflict' &&
+           idempotencyKey !== undefined &&
+           requestKey === idempotencyKey &&
+           CONVERGING_WRITE_PATH.test(path) &&
+           !signal?.aborted
+         ) {
+           requestKey = randomUUID()
+           continue
+         }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
+             ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+             : undefined
++        // Another owner can trigger a new shared cooldown while we wait.
++        // Honor one renewal only if both refusals specified a delay and
++        // the two waits together fit the original cancellable wait budget.
++        const maxWaitMs = maxRetryWaitMs(response.status, data.error, signal)
++        const usageCooldown =
++          data.error === 'sites_usage_unavailable' && retryAfterMs !== undefined
++        const renewedCooldown =
++          attempt === 1 && usageCooldown && retryAfterMs <= remainingUsageWaitMs
+         if (
+           preMutationDelays &&
+-          attempt < preMutationDelays.length &&
++          (attempt < preMutationDelays.length || renewedCooldown) &&
+           !signal?.aborted &&
+-          (retryAfterMs === undefined ||
+-            retryAfterMs <= maxRetryWaitMs(response.status, data.error, signal))
++          (retryAfterMs === undefined || retryAfterMs <= maxWaitMs)
+         ) {
++          if (attempt === 0 && signal && usageCooldown)
++            remainingUsageWaitMs = maxWaitMs - retryAfterMs
+           const waitMs =
+             this.options.preMutationRetryDelayMs ??
+             retryAfterMs ??
+             preMutationDelays[attempt]!
+           try {
+             await waitForRetry(waitMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+             throw new SitesClientError(
+               502,
+               'sites_connection_failed',
+               'Couldn’t reach Sites. Check your connection and try again.',
+             )
+           }
+         }
+         const knownErrors: Record<string, string> = {
+           // The server's text for a limit names the plan and, on the free
+           // plan, the upgrade link; these are for an older server.
+           sites_usage_limit:
+             data.message ??
+             'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+           sites_usage_unavailable:
+             'Hosting usage is being checked. Try again shortly.',
+           project_limit:
