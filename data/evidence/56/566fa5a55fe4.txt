@@ -1,0 +1,2189 @@
+Date: 2026-12-19T04:09:41Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +46 / -10
+Analysis notes: Shared/Core changes across 2 file(s) (+46/−10).
+Modified files: common/src/sites/client.ts, common/src/sites/next-prepare.ts
+Key facts (ground the WHY and DETAIL sentences in these): - The local Publish button selects this mode. Tool arguments cannot opt out of preparing the cache for an explicit local preview. - Publish already has the private cache in the manifest. Only wrangler dev reads this second copy. On Bun, Miniflare's local R2 writes time out. - This program comes from stdin, not a file to bundle. Keep the native import at runtime so Turbopack does not trace Node's flags as file paths.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "a broken local preview cache does not block Publish or drop its private cache records"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/sites/client.ts`:
+```
+// The SAME objects the tools publish as their input schemas, so a constraint
+// cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+```
+- File `common/src/sites/next-prepare.ts`:
+```
+/** Keep this adapter/Wrangler pair together: the generated cache format is versioned. */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/sites/client.ts` (998 lines):
+```
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod/v4'
+import {
+  isSiteAssetConfig,
+  sha256Hex,
+  SITE_FILE_CHANGED_MESSAGE,
+  siteUploadChunks,
+  type SiteAssetEntry,
+} from './assets'
+import {
+  bundleSiteFiles,
+  readSiteFiles,
+  readSiteSecret,
+  type SiteBundle,
+} from './local-files'
+import { prepareNextSite } from './next-prepare'
+import { prepareRealtimeSite } from './realtime-prepare'
+import { SITE_ARGS } from './tools'
+
+import { SitesClientError } from './errors'
+export { SitesClientError } from './errors'
+// The SAME objects the tools publish as their input schemas, so a constraint
+// cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+const uuid = SITE_ARGS.siteId
+const environment = SITE_ARGS.environment
+const key = SITE_ARGS.requestId
+const name = SITE_ARGS.bindingName
+const target = z.object({ siteId: uuid, environment })
+const invalid = (message: string) =>
+  new SitesClientError(400, 'invalid_site_request', message)
+
+/**
+ * Parse ONE argument, keeping its name on the issue.
+ *
+ * `schema.parse(args.name)` produces an issue with an empty path, so a refusal
+ * could only ever name the failing CHECK and not the argument — the half of
+ * this that a model cannot work around.
+ */
+function field<T>(schema: z.ZodType<T>, argName: string, value: unknown): T {
+  return z.object({ [argName]: schema }).parse({ [argName]: value })[
+    argName
+  ] as T
+}
+
+/**
+ * Name the arguments a Zod check rejected, and nothing else.
+ *
+ * The opaque fallback below exists because a filesystem or validator error may
+ * carry file contents or a secret value. A Zod issue cannot: this reports only
+ * the argument's path and the kind of check that failed, never the value that
+ * failed it and never the issue's own message (`invalid_value` carries the
+ * received literal). Without this an argument the model can fix reads as
+ * "check arguments and workspace files", so it retries the same call.
+ */
+function rejectedArguments(error: z.ZodError): string {
+  const named = [
+    ...new Set(
+      error.issues.flatMap((issue) => {
+        const path = issue.path.map(String).join('.')
+        // An extra argument's issue sits on the object itself; its NAME (a key
+        // the model chose, never a value) is what it has to drop.
+        if (issue.code === 'unrecognized_keys')
+          return issue.keys.map(
+            (key) =>
+              `${path ? `${path}.` : ''}${key.slice(0, 64)} (unrecognized_keys)`,
+          )
+        return [`${path || 'the arguments object'} (${issue.code})`]
+      }),
+    ),
+  ]
+  return named.length > 0
+    ? `Sites rejected these arguments: ${named.join(', ')}. Read the tool's input schema and send values that match it.`
+    : 'Could not prepare the Sites request. Check arguments and workspace files.'
+}
+
+/**
+ * Run workspace preparation (bundling, reading a secret file, a framework
+ * build) so that a Zod failure INSIDE it is never reported as a bad argument.
+ *
+ * Cloud's bundler parsed its VM script's refusal as `undefined`, and the
+ * root-level issue read as "Sites rejected these arguments: invalid_type", so
+ * models and people kept retrying an argument-perfect call (2026-11).
+ */
+async function preparing<T>(
+  work: () => Promise<T>,
+  message = 'Could not read the site files in this workspace. Rebuild the site, then check the deploy manifest and the files it lists.',
+): Promise<T> {
+  try {
+    return await work()
+  } catch (error) {
+    if (error instanceof z.ZodError) throw invalid(message)
+    throw error
+  }
+}
+/**
+ * A deploy whose static files total at most this is sent whole, in one body,
+ * as before uploads existed: one Cloudflare upload session, none extra.
+ * Larger sites check which files hosting lacks and upload only those.
+ */
+export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
+/** Upload attempts per request, for a busy, rate-limited or dropped one. */
+const UPLOAD_ATTEMPTS = 4
+const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+/** A rate-limit wait longer than this fails the deploy instead. */
+const MAX_UPLOAD_WAIT_MS = 60_000
+// A usage check can defer a publish for a minute plus up to a minute of
+// per-owner jitter. Only extend the wait for that explicit pre-write refusal
+// when the caller can still cancel. Never retry an ambiguous write.
+function maxRetryWaitMs(status: number, code?: string, signal?: AbortSignal) {
+  return signal && status === 503 && code === 'sites_usage_unavailable'
+    ? 120_000
+    : MAX_UPLOAD_WAIT_MS
+}
+/** Transient upstream statuses safe to retry once on idempotent GET reads. */
+const TRANSIENT_GET_STATUSES = new Set([502, 503, 504])
+const DEFAULT_GET_RETRY_DELAY_MS = 300
+/**
+ * Server 503 error codes rejected before any route or provider write starts.
+ * Retrying them preserves the caller's Idempotency-Key without risking double
+ * mutations.
+ */
+const PRE_MUTATION_RETRY_DELAYS_MS: Record<string, readonly number[]> = {
+  sites_usage_unavailable: [2_000],
+  sites_busy: [1_000, 3_000],
+}
+
+function callerAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException('The operation was aborted.', 'AbortError')
+}
+
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) return Promise.reject(signal.reason)
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+// Only these writes converge on the state asked for, so running one again under
+// a new key cannot add a second resource. Every other keyed write keeps its refusal.
+const CONVERGING_WRITE_PATH = /\/environments\/[^/]+\/(deployments|publication)$/
+const planSchema = z.object({
+  missing: z.array(z.string()),
+  inline: z.array(z.string()),
+})
+const IDEMPOTENT_TOOLS = new Set([
+  'sites_deploy',
+  'sites_add_storage',
+  'sites_set_secret',
+  'sites_set_published',
+])
+
+/** Attribution sent with every request; a Cloud chat also names itself. */
+export type SiteRequestContext = {
+  originProjectId: string
+  originProjectType: 'local' | 'cloud'
+  originChatId?: string
+}
+
+export class SitesClient {
+  private context = new AsyncLocalStorage<SiteRequestContext>()
+  // A Desktop Publish may wait across a change of account or checkout.
+  // Keep its live grant out of the serialized product context and isolate
+  // it from concurrent operations on the same client.
+  protected readonly requestGuard = new AsyncLocalStorage<() => void>()
+  constructor(
+    private options: {
+      getToken: () => string | null | undefined
+      originApp: 'desktop' | 'web'
+      files?: {
+        bundle: typeof bundleSiteFiles
+        read: typeof readSiteFiles
+        secret: typeof readSiteSecret
+      }
+      prepareNext?: typeof prepareNextSite
+      prepareRealtime?: typeof prepareRealtimeSite
+      host: string
+      fetcher?: (url: string, init: RequestInit) => Promise<Response>
+      getRetryDelayMs?: number
+      preMutationRetryDelayMs?: number
+    },
+  ) {}
+  async request(
+    path: string,
+    method = 'GET',
+    body?: unknown,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+    timeoutMs = 120_000,
+  ): Promise<unknown> {
+    const token = this.options.getToken()
+    if (!token)
+      throw new SitesClientError(
+        401,
+        'sites_sign_in_required',
+        'Sign in to Freebuff to view and deploy sites.',
+      )
+    if (signal?.aborted) throw callerAbortError(signal)
+    const canRetryGet = method === 'GET'
+    const retryDelayMs =
+      this.options.getRetryDelayMs ?? DEFAULT_GET_RETRY_DELAY_MS
+    let requestKey = idempotencyKey
+    let remainingUsageWaitMs = 0
+    // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+    for (let attempt = 0; ; attempt++) {
+      this.requestGuard.getStore()?.()
+      let response: Response
+      try {
+        response = await (this.options.fetcher ?? fetch)(
+          `${this.options.host}/api/v1/sites${path}`,
+          {
+            method,
+            redirect: 'error',
+            signal: AbortSignal.any([
+              AbortSignal.timeout(timeoutMs),
+              ...(signal ? [signal] : []),
+            ]),
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              'X-Freebuff-Product-Context': JSON.stringify({
+                originApp: this.options.originApp,
+                ...this.context.getStore(),
+              }),
+              ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+            },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          },
+        )
+      } catch (error) {
+        if (signal?.aborted) throw callerAbortError(signal)
+        const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+        if (canRetryGet && attempt === 0 && !isTimeout) {
+          try {
+            await waitForRetry(retryDelayMs, signal)
+            continue
+          } catch {
+            if (signal?.aborted) throw callerAbortError(signal)
+          }
+        }
+        throw new SitesClientError(
+          502,
+          'sites_connection_failed',
+          'Couldn’t reach Sites. Check your connection and try again.',
+        )
+      }
+      if (
+        !response.ok &&
+        canRetryGet &&
+        attempt === 0 &&
+        !signal?.aborted &&
+        TRANSIENT_GET_STATUSES.has(response.status)
+      ) {
+        await response.body?.cancel().catch(() => {})
+        try {
+          await waitForRetry(retryDelayMs, signal)
+          continue
+        } catch {
+          if (signal?.aborted) throw callerAbortError(signal)
+          throw new SitesClientError(
+            502,
+            'sites_connection_failed',
+            'Couldn’t reach Sites. Check your connection and try again.',
+          )
+        }
+      }
+      let data: {
+        message?: string
+        error?: string
+        operation?: unknown
+      }
+      try {
+        data = (await response.json()) as {
+          message?: string
+          error?: string
+          operation?: unknown
+        }
+      } catch {
+        if (signal?.aborted) throw callerAbortError(signal)
+        if (response.ok) {
+          if (canRetryGet && attempt === 0) {
+            try {
+              await waitForRetry(retryDelayMs, signal)
+              continue
+            } catch {
+              if (signal?.aborted) throw callerAbortError(signal)
+            }
+          }
+          throw new SitesClientError(
+            502,
+            'sites_connection_failed',
+            'Couldn’t reach Sites. Check your connection and try again.',
+          )
+        }
+        data = {}
+      }
+      if (!response.ok && !data.operation) {
+        const retryAfter = Number(response.headers.get('retry-after'))
+        const retryAfterMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter * 1000
+            : undefined
+        // The key names an earlier, different request, so Sites refused this one
+        // before starting it. Agents choose their own request ids and reuse them
+        // for the next change; for a deploy or publication change a new key runs
+        // the change that was asked for.
+        if (
+          data.error === 'idempotency_conflict' &&
+          idempotencyKey !== undefined &&
+          requestKey === idempotencyKey &&
+          CONVERGING_WRITE_PATH.test(path) &&
+          !signal?.aborted
+        ) {
+          requestKey = randomUUID()
+          continue
+        }
+        // Pre-mutation 503s rejected before any route or provider write starts.
+        const preMutationDelays =
+          !canRetryGet &&
+          !path.endsWith('/assets/upload') &&
+          response.status === 503 &&
+          typeof data.error === 'string'
+            ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+            : undefined
+        // Another owner can trigger a new shared cooldown while we wait.
+        // Honor one renewal only if both refusals specified a delay and
+        // the two waits together fit the original cancellable wait budget.
+        const maxWaitMs = maxRetryWaitMs(response.status, data.error, signal)
+        const usageCooldown =
+          data.error === 'sites_usage_unavailable' && retryAfterMs !== undefined
+        const renewedCooldown =
+          attempt === 1 && usageCooldown && retryAfterMs <= remainingUsageWaitMs
+        if (
+          preMutationDelays &&
+          (attempt < preMutationDelays.length || renewedCooldown) &&
+          !signal?.aborted &&
+          (retryAfterMs === undefined || retryAfterMs <= maxWaitMs)
+        ) {
+          if (attempt === 0 && signal && usageCooldown)
+            remainingUsageWaitMs = maxWaitMs - retryAfterMs
+          const waitMs =
+            this.options.preMutationRetryDelayMs ??
+            retryAfterMs ??
+            preMutationDelays[attempt]!
+          try {
+            await waitForRetry(waitMs, signal)
+            continue
+          } catch {
+            if (signal?.aborted) throw callerAbortError(signal)
+            throw new SitesClientError(
+              502,
+              'sites_connection_failed',
+              'Couldn’t reach Sites. Check your connection and try again.',
+            )
+          }
+        }
+        const knownErrors: Record<string, string> = {
+          // The server's text for a limit names the plan and, on the free
+          // plan, the upgrade link; these are for an older server.
+          sites_usage_limit:
+            data.message ??
+            'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+          sites_usage_unavailable:
+            'Hosting usage is being checked. Try again shortly.',
+          project_limit:
+            data.message ??
+            'Your saved Sites limit has been reached. Delete an unused site to create another.',
+          published_site_limit:
+            data.message ??
+            'Your free hosting allowance includes 20 published sites. Unpublish every published environment of one site to publish another. Your saved sites and data are preserved.',
+          binding_limit:
+            'Each site environment includes one database and one storage bucket. Reuse the existing binding.',
+          variable_limit:
+            'This project has reached its limit of 25 environment variables across Preview and Production. Replace or delete an existing variable.',
+          deploy_required: 'Deploy this environment first.',
+          site_content_refused:
+            data.message ??
+            'This site was not published because it appears to break the Freebuff hosting rules. If you think this is a mistake, contact support@freebuff.com.',
+          site_taken_down:
+            data.message ??
+            'This site was taken down because it breaks the Freebuff hosting rules, so it can no longer be published or deployed. If you think this is a mistake, contact support@freebuff.com.',
+          binding_exists:
+            'That name is already used by a database or storage binding.',
+          secret_not_found: 'This variable no longer exists. Refresh the list.',
+          // The server's refusal says which operation holds the environment and
+          // what to do: wait for it, retry in so many minutes, or ask support.
+          environment_busy:
+            data.message ??
+            'An operation is still running, or an earlier one ended without Cloudflare confirming it. Try again in 10 minutes. If this keeps happening, contact support@freebuff.com.',
+          site_deletion_needs_reconciliation:
+            data.message ??
+            'An earlier operation on this site never reported its result, so deletion is held until it is reconciled. Contact support@freebuff.com to have the site removed.',
+          site_deleting: 'This site is being deleted.',
+          site_deletion_delayed:
+            data.message ??
+            'An unfinished upload is still clearing from this site’s storage. Delete it again in a day.',
+          subdomain_taken: 'This subdomain is already taken. Try another name.',
+          subdomain_unavailable: "That name isn't available. Choose a different domain.",
+          invalid_subdomain: data.message ?? 'Use 1–63 letters, numbers or hyphens. Start and end with a letter or number. Some names are reserved.',
+          production_subdomain_only: 'Switch to Production to customize your Freebuff address.',
+          invalid_domain: 'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
+          // The server names the site when it is one of the owner's own.
+          domain_claimed:
+            data.message ??
+            'This domain is already connected or being verified. Remove it from the other site, or contact support to recover access.',
+          domain_limit: 'Remove the existing domain before connecting another.',
+          domain_not_ready: 'Wait for DNS and HTTPS verification before making this domain primary.',
+          domain_dns_unavailable: 'DNS could not be checked. Try again shortly.',
+          domain_dns_changed: data.message ?? 'Restore the active domain’s DNS or remove it to return to the Freebuff URL.',
+          domain_dns_proxied:
+            data.message ??
+            'This domain is proxied by Cloudflare, which hides its CNAME. Set the record to DNS only (grey cloud), or use the TXT fallback. The site keeps serving on it.',
+          domain_registration_not_ready:
+            'The DNS is right; this domain’s HTTPS registration is still settling. The site keeps serving on it — check again in a few minutes.',
+          domain_registration_replacing:
+            data.message ??
+            'Cloudflare has not released this address from its previous HTTPS registration yet. That can take days; your DNS is not the problem, and the check runs again on its own.',
+          domain_reconciliation_required: 'A provider registration needs reconciliation. Contact support before retrying.',
+          domains_not_configured: 'Custom-domain hosting is not configured for this deployment.',
+          // Names the field that failed, so the deploy can be corrected.
+          invalid_request: data.message ?? 'Sites rejected this request as invalid.',
+          // Our own limit refusals name the limit; they carry no request value.
+          site_too_large: data.message ?? 'This site is over a hosting size limit.',
+          sites_upload_rate_limited:
+            data.message ?? 'Too many site file uploads. Try again shortly.',
+          site_files_not_inline:
+            data.message ?? 'Update Freebuff, then deploy again.',
+          sites_busy: 'Sites is busy. Try again shortly.',
+          opennext_manifest_required:
+            'This environment uses Next.js caching. Run sites_prepare_next and deploy the OpenNext manifest it writes.',
+          opennext_binding_conflict:
+            'An existing resource uses a reserved Next.js binding name. Rename it before deploying Next.js.',
+          opennext_cache_missing:
+            'The Next.js cache bucket must be provisioned before deployment.',
+          opennext_serving_not_configured:
+            'Next.js hosting is not configured for this Sites domain.',
+          realtime_binding_conflict:
+            'An existing resource uses the reserved realtime binding. Rename it before deployment.',
+          realtime_serving_not_configured:
+            'Realtime hosting is not configured for this Sites domain.',
+          realtime_dispatcher_not_ready:
+            'Realtime routing is being set up. Try again shortly.',
+          auth_binding_conflict:
+            'A reserved auth variable is already used by a storage or secret binding.',
+          auth_client_disabled:
+            'The auth client is disabled. Re-enable it through auth management before deploying.',
+          auth_issuer_changed:
+            'The saved auth issuer differs from this backend. Restore the original issuer before deploying.',
+          auth_registration_changed:
+            'Auth registration was removed, disabled, or its callback changed. Enable auth again before deploying.',
+          site_auth_disabled: 'This environment does not use Freebuff Auth.',
+          sites_auth_not_configured: 'Sites auth is not configured on this backend.',
+          operation_limit:
+            'This environment reached the daily Sites mutation limit (100 per day). Try again tomorrow.',
+          idempotency_conflict:
+            'This project id or request id was already used with different parameters. Check whether the earlier request went through. If this change is still needed, send it with a new id.',
+          project_id_unavailable: 'Choose a different site id.',
+          production_domain_only:
+            'Custom domains connect to Production. Preview keeps its Freebuff URL.',
+          domain_removing:
+            'Domain removal is already in progress. Retry removal instead.',
+          domain_switching:
+            'Domain configuration is changing. Try again shortly.',
+          domain_provider_changed:
+            'The domain provider registration changed. Contact support@freebuff.com.',
+          asset_config_not_inline:
+            'Send asset headers and redirects inline with the deployment.',
+          asset_config_too_large:
+            'Asset headers and redirects must each be at most 128 KiB.',
+          invalid_asset_config:
+            'Asset headers and redirects must be valid UTF-8 text.',
+          body_too_large: 'Request body exceeds the Sites limit.',
+          // Keep the server's sentence: the generic 502 text ("temporarily
+          // unavailable, try again shortly") asks for a retry that can never
+          // work, because the page is simply larger than Sites reads at once.
+          sites_data_too_large:
+            data.message ??
+            'This page of data is larger than the 2 MB Sites reads at once, so it cannot be shown here. Read the table from your own site, or keep its large values in a storage bucket instead.',
+          account_suspended: 'Your account is suspended.',
+          account_deleting: 'Account deletion is in progress.',
+        }
+        const messages: Record<number, string> = {
+          401: 'Sign in to Freebuff to use Sites.',
+          403: 'Your account cannot access Sites.',
+          404: 'Sites is not enabled on this backend, or this site was not found.',
+          409: 'The environment is busy or the request conflicts with an earlier operation.',
+          429: 'Sites usage limit reached. Try again later.',
+          502: 'Sites is temporarily unavailable. Try again shortly.',
+          503: 'Sites is not configured or is temporarily busy.',
+          504: 'Sites timed out. Try again shortly.',
+        }
+        throw new SitesClientError(
+          response.status,
+          'sites_request_failed',
+          knownErrors[data.error ?? ''] ??
+            messages[response.status] ??
+            'The Sites request failed. Check the deployment manifest and operation status.',
+          typeof data.error === 'string' ? data.error : undefined,
+          retryAfterMs,
+        )
+      }
+      return data
+    }
+  }
+  async setSubdomain(siteId: string, env: string, raw: unknown, requestId: string) {
+    const input = z.strictObject({ subdomain: z.string().min(1).max(100) }).safeParse(raw)
+    if (!uuid.safeParse(siteId).success || !environment.safeParse(env).success || !key.safeParse(requestId).success || !input.success) throw invalid('Invalid subdomain request.')
+    return this.request(`/${siteId}/environments/${env}/subdomain`, 'POST', input.data, requestId)
+  }
+  async domainAction(siteId: string, env: string, raw: unknown, requestId: string) {
+    const input = z.discriminatedUnion('action', [
+      z.strictObject({ action: z.literal('connect'), hostname: z.string().min(1).max(253) }),
+      z.strictObject({ action: z.enum(['verify', 'primary', 'remove']), domainId: uuid }),
+    ]).safeParse(raw)
+    if (!uuid.safeParse(siteId).success || !environment.safeParse(env).success || !key.safeParse(requestId).success || !input.success) throw invalid('Invalid domain request.')
+    return this.request(`/${siteId}/environments/${env}/domains`, 'POST', input.data, requestId)
+  }
+  async setPublished(
+    siteId: string,
+    env: string,
+    published: boolean,
+    requestId: string,
+    signal?: AbortSignal,
+  ) {
+    try {
+      uuid.parse(siteId)
+      environment.parse(env)
+      key.parse(requestId)
+      z.boolean().parse(published)
+    } catch {
+      throw invalid('Use a valid site, environment and request id.')
+    }
+    return this.request(
+      `/${siteId}/environments/${env}/publication`,
+      published ? 'PUT' : 'DELETE',
+      undefined,
+      requestId,
+      signal,
+    )
+  }
+  async deleteSite(siteId: string) {
+    if (!uuid.safeParse(siteId).success) throw invalid('Use a valid site id.')
+    return this.request(`/${siteId}`, 'DELETE')
+  }
+  async writeSecret(
+    siteId: string,
+    env: string,
+    binding: string,
+    method: 'PUT' | 'DELETE',
+    raw: unknown,
+    requestId: string,
+  ) {
+    try {
+      uuid.parse(siteId)
+      environment.parse(env)
+      name.parse(binding)
+      key.parse(requestId)
+      const input =
+        method === 'PUT'
+          ? z
+              .strictObject({
+                value: z
+                  .string()
+                  .min(1)
+                  .max(5120)
+                  .refine((value) => Buffer.byteLength(value, 'utf8') <= 5120),
+              })
+              .parse(raw)
+          : undefined
+      return await this.request(
+        `/${siteId}/environments/${env}/secrets/${binding}`,
+        method,
+        input,
+        requestId,
+      )
+    } catch (error) {
+      if (error instanceof SitesClientError) throw error
+      throw invalid(
+        'Use an uppercase variable name and a non-empty value of at most 5 KB. Platform binding names are reserved.',
+      )
+    }
+  }
+  publishReader(signal: AbortSignal, context?: SiteRequestContext) {
+    return (parts: string[]) => {
+      const read = () => this.read(parts, undefined, signal)
+      return context ? this.context.run(context, read) : read()
+    }
+  }
+  async read(
+    parts: string[],
+    query = new URLSearchParams(),
+    signal?: AbortSignal,
+  ) {
+    if (parts.length === 0)
+      return this.request('', 'GET', undefined, undefined, signal)
+    uuid.parse(parts[0])
+    if (parts.length === 1)
+      return this.request('/' + parts[0], 'GET', undefined, undefined, signal)
+    if (parts[1] !== 'environments') throw invalid('Unknown Sites path.')
+    environment.parse(parts[2])
+    const suffix = parts.slice(3)
+    if (
+      !(
+        suffix.length === 0 ||
+        (suffix.length === 1 &&
+          ['operations', 'analytics', 'domains', 'subdomain'].includes(suffix[0])) ||
+        (suffix.length === 2 &&
+          suffix[0] === 'auth' &&
+          ['analytics', 'users'].includes(suffix[1])) ||
+        (suffix.length === 2 &&
+          suffix[0] === 'operations' &&
+          uuid.safeParse(suffix[1]).success) ||
+        (suffix.length === 3 &&
+          suffix[0] === 'storage' &&
+          name.safeParse(suffix[1]).success &&
+          ['tables', 'rows', 'objects'].includes(suffix[2]))
+      )
+    )
+      throw invalid('Unknown Sites path.')
+    const search = new URLSearchParams()
+    for (const field of ['table', 'offset', 'cursor', 'q', 'days', 'name']) {
+      const value = query.get(field)
+      if (value !== null && value.length <= 2000) search.set(field, value)
+    }
+    return this.request(
+      '/' +
+        parts.map(encodeURIComponent).join('/') +
+        (search.size ? '?' + search : ''),
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    )
+  }
+  /** Reads static files by asset path and checks each against its hash. */
+  private async readAssets(
+    cwd: string,
+    bundle: SiteBundle,
+    assets: readonly SiteAssetEntry[],
+  ) {
+    const files = []
+    for (const chunk of siteUploadChunks(assets)) {
+      const read = await preparing(() =>
+        (this.options.files?.read ?? readSiteFiles)(
+          cwd,
+          bundle.assetsDirectory!,
+          chunk.map((asset) => asset.path),
+        ),
+      )
+      for (const [i, asset] of chunk.entries()) {
+        const file = read[i]
+        if (
+          file?.path !== asset.path ||
+          sha256Hex(Buffer.from(file.contentBase64, 'base64')) !== asset.hash
+        )
+          throw invalid(SITE_FILE_CHANGED_MESSAGE)
+      }
+      files.push(read)
+    }
+    return files
+  }
+  /** One upload request, retried while Sites is busy or briefly rate-limited. */
+  private async uploadChunk(
+    path: string,
+    files: { path: string; contentBase64: string }[],
+    signal?: AbortSignal,
+  ) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // A 16 MiB request on a slow uplink takes minutes.
+        return await this.request(
+          path + '/assets/upload',
+          'POST',
+          { files },
+          undefined,
+          signal,
+          5 * 60_000,
+        )
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (
+          !(error instanceof SitesClientError) ||
+          attempt >= UPLOAD_ATTEMPTS ||
+          !(
+            [429, 502, 503].includes(error.status) &&
+            (error.retryAfterMs ?? 0) <=
+              maxRetryWaitMs(error.status, error.serverCode, signal)
+          )
+        )
+          throw error
+        const wait = error.retryAfterMs ?? UPLOAD_RETRY_MS[attempt - 1]
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => {
+            clearTimeout(timer)
+            reject(signal!.reason)
+          }
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', abort)
+            resolve()
+          }, wait)
+          signal?.addEventListener('abort', abort, { once: true })
+        })
+      }
+    }
+  }
+  /**
+   * The deployment body for a bundle. A small site is sent whole. A larger one
+   * asks which files hosting lacks, uploads only those, and is deployed by
+   * hash, carrying inline only the files the server asks for (asset rules,
+   * and the pages and scripts its content check reads).
+   */
+  private async stageAssets(
+    path: string,
+    cwd: string,
+    bundle: SiteBundle,
+    signal?: AbortSignal,
+  ) {
+    const deployment = bundle.deployment
+    const hashed = (deployment.assets ?? []).flatMap((asset) =>
+      asset.hash !== undefined && asset.size !== undefined
+        ? [{ path: asset.path, hash: asset.hash, size: asset.size }]
+        : [],
+    )
+    if (!hashed.length || bundle.assetsDirectory === undefined)
+      return deployment
+    const inlineAll = async () => {
+      const read = new Map(
+        (await this.readAssets(cwd, bundle, hashed))
+          .flat()
+          .map((file) => [file.path, file.contentBase64]),
+      )
+      return {
+        ...deployment,
+        assets: deployment.assets!.map((asset) => {
+          const contentBase64 = read.get(asset.path)
+          return contentBase64 === undefined
+            ? asset
+            : { path: asset.path, contentBase64 }
+        }),
+      }
+    }
+    if (
+      hashed.reduce((sum, asset) => sum + asset.size, 0) <=
+      SITE_WHOLE_DEPLOY_BYTES
+    )
+      return inlineAll()
+    let plan: z.infer<typeof planSchema>
+    try {
+      plan = planSchema.parse(
+        await this.request(
+          path + '/assets',
+          'POST',
+          { assets: hashed },
+          undefined,
+          signal,
+        ),
+      )
+    } catch (error) {
+      // A backend from before uploads: send the site whole, as it expects.
+      if (
+        error instanceof SitesClientError &&
+        error.serverCode === 'route_not_found'
+      )
+        return inlineAll()
+      throw error
+    }
+    const byPath = new Map(hashed.map((asset) => [asset.path, asset]))
+    const listed = (paths: string[]) =>
+      paths.flatMap((assetPath) => {
+        const asset = byPath.get(assetPath)
+        if (!asset && !isSiteAssetConfig(assetPath))
+          throw invalid('Sites asked for a file this deployment does not have.')
+        return asset ? [asset] : []
+      })
+    for (const chunk of siteUploadChunks(listed(plan.missing))) {
+      const [files] = await this.readAssets(cwd, bundle, chunk)
+      await this.uploadChunk(path, files, signal)
+    }
+    const inline = new Map(
+      (await this.readAssets(cwd, bundle, listed(plan.inline)))
+        .flat()
+        .map((file) => [file.path, file.contentBase64]),
+    )
+    return {
+      ...deployment,
+      assets: deployment.assets!.map((asset) => {
+        const contentBase64 = inline.get(asset.path)
+        return contentBase64 === undefined ? asset : { ...asset, contentBase64 }
+      }),
+    }
+  }
+  async runToolWithContext(
+    tool: string,
+    raw: unknown,
+    cwd: string,
+    mode: string,
+    signal?: AbortSignal,
+    context?: SiteRequestContext,
+  ) {
+    const run = () => this.runTool(tool, raw, cwd, mode, signal)
+    return context ? this.context.run(context, run) : run()
+  }
+  private async runTool(
+    tool: string,
+    raw: unknown,
+    cwd: string,
+    mode: string,
+    signal?: AbortSignal,
+  ) {
+    try {
+      if (mode === 'plan' && !['sites_list', 'sites_inspect'].includes(tool))
+        throw invalid('Sites mutations are unavailable in plan mode.')
+      if (tool === 'sites_list')
+        return await this.request('', 'GET', undefined, undefined, signal)
+      if (tool === 'sites_prepare_realtime') {
+        const args = z
+          .object({ projectDirectory: SITE_ARGS.workspacePath.optional() })
+          .strict()
+          .parse(raw)
+        return await preparing(() =>
+          (this.options.prepareRealtime ?? prepareRealtimeSite)(
+            cwd,
+            args.projectDirectory ?? '.',
+            signal,
+          ),
+        )
+      }
+      if (tool === 'sites_prepare_next') {
+        const args = z
+          .object({
+            projectDirectory: SITE_ARGS.workspacePath.optional(),
+            realtime: z.literal(true).optional(),
+          })
+          .strict()
+          .parse(raw)
+        const prepare = this.options.prepareNext ?? prepareNextSite
+        // The local Publish button selects this mode. Tool arguments cannot
+        // opt out of preparing the cache for an explicit local preview.
+        const forPublish = mode === 'publish'
+        return await preparing(() =>
+          args.realtime || forPublish
+            ? prepare(cwd, args.projectDirectory ?? '.', signal, {
+                realtime: args.realtime,
+                ...(forPublish ? { forPublish: true } : {}),
+              })
+            : prepare(cwd, args.projectDirectory ?? '.', signal),
+        )
+      }
+      if (tool === 'sites_create') {
+        const args = z
+          .object({ siteId: uuid, name: z.string().min(1).max(80) })
+          .strict()
+          .parse(raw)
+        return await this.request(
+          '',
+          'POST',
+          { id: args.siteId, name: args.name },
+          undefined,
+          signal,
+        )
+      }
+      const args = target.passthrough().parse(raw)
+      const path = `/${args.siteId}/environments/${args.environment}`
+      if (tool === 'sites_set_published') {
+        const input = target
+          .extend({ published: z.boolean(), requestId: key })
+          .strict()
+          .parse(raw)
+        return await this.setPublished(
+          input.siteId,
+          input.environment,
+          input.published,
+          input.requestId,
+          signal,
+        )
+      }
+      if (tool === 'sites_inspect') {
+        const [environment, activity] = await Promise.all([
+          this.request(path, 'GET', undefined, undefined, signal),
+          this.request(
+            path + '/operations',
+            'GET',
+            undefined,
+            undefined,
+            signal,
+          ),
+        ])
+        return { environment, activity }
+      }
+      if (tool === 'sites_enable_auth') {
+        const input = target
+          .extend({ localOrigin: z.string().url().optional() })
+          .strict()
+          .parse(raw)
+        return await this.request(
+          path + '/auth',
+          'POST',
+          { localOrigin: input.localOrigin },
+          undefined,
+          signal,
+        )
+      }
+      const requestId = field(key, 'requestId', args.requestId)
+      if (tool === 'sites_deploy') {
+        const manifestPath = field(
+          SITE_ARGS.workspacePath,
+          'manifestPath',
+          args.manifestPath,
+        )
+        const bundle = await preparing(() =>
+          (this.options.files?.bundle ?? bundleSiteFiles)(cwd, manifestPath),
+        )
+        return await this.request(
+          path + '/deployments',
+          'POST',
+          await this.stageAssets(path, cwd, bundle, signal),
+          requestId,
+          signal,
+        )
+      }
+      if (tool === 'sites_add_storage') {
+        const kind = field(z.enum(['d1', 'r2']), 'kind', args.kind)
+        return await this.request(
+          path + '/' + kind,
+          'POST',
+          { name: field(name, 'name', args.name) },
+          requestId,
+          signal,
+        )
+      }
+      if (tool === 'sites_set_secret') {
+        const binding = field(name, 'name', args.name)
+        const valueFile = field(
+          SITE_ARGS.workspacePath,
+          'valueFile',
+          args.valueFile,
+        )
+        const value = await preparing(
+          () => (this.options.files?.secret ?? readSiteSecret)(cwd, valueFile),
+          'Could not read the secret file. Use a non-empty UTF-8 file of at most 5 KB inside this workspace.',
+        )
+        return await this.request(
+          path + '/secrets/' + binding,
+          'PUT',
+          { value },
+          requestId,
+          signal,
+        )
+      }
+      throw invalid('Unknown Sites tool.')
+    } catch (error) {
+      if (signal?.aborted) {
+        return {
+          error: 'sites_cancelled',
+          message: 'The Sites operation was cancelled.',
+        }
+      }
+      // People read the connection message; an agent also needs to know an
+      // unanswered mutation may have landed and is only safe to repeat by key.
+      if (error instanceof SitesClientError)
+        return {
+          error: error.code,
+          // What the Sites API refused it with (`sites_usage_limit`, …), when it said.
+          ...(error.serverCode ? { serverCode: error.serverCode } : {}),
+          message:
+            error.code === 'sites_connection_failed' &&
+            IDEMPOTENT_TOOLS.has(tool)
+              ? `${error.message} The operation may still be running: retry with the same requestId.`
+              : error.message,
+        }
+      // Filesystem and validator errors must never echo file contents / secret values.
+      return {
+        error: 'invalid_site_request',
+        message:
+          error instanceof z.ZodError
+            ? rejectedArguments(error)
+            : 'Could not prepare the Sites request. Check arguments and workspace files.',
+      }
+    }
+  }
+}
+```
+- File `common/src/sites/next-prepare.ts` (614 lines):
+```
+import { SITE_BUILD_DIRECTORY } from './build-directory'
+import { SitesClientError } from './errors'
+import {
+  REALTIME_LOCAL_BINDING,
+  realtimePreparationFiles,
+} from './realtime-prepare'
+import { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+
+/** Keep this adapter/Wrangler pair together: the generated cache format is versioned. */
+export { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+/** How long one preparation may run: install, Next.js build, OpenNext, Wrangler's dry run. */
+export const NEXT_PREPARE_MS = 15 * 60 * 1000
+export const NEXT_RESULT_PREFIX = 'FREEBUFF_NEXT_RESULT:'
+export const NEXT_ERROR_PREFIX = 'FREEBUFF_NEXT_ERROR:'
+export type NextPreparationResult = {
+  manifestPath: string
+  localWranglerConfigPath: string
+  logPath: string
+  runtime: 'opennext'
+  nextVersion: string
+  adapterVersion: string
+  realtimeWranglerConfigPath?: string
+}
+
+/** Only fixed package-manager commands enter cmd.exe; project paths never do. */
+export function nextInstallInvocation(manager: string, platform: string) {
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(manager))
+    throw new Error('Unsupported package manager')
+  const packages = [
+    `@opennextjs/cloudflare@${NEXT_ADAPTER_VERSION}`,
+    `wrangler@${NEXT_WRANGLER_VERSION}`,
+  ]
+  const args =
+    manager === 'npm'
+      ? ['install', '--save-dev', '--save-exact', ...packages]
+      : ['yarn', 'bun'].includes(manager)
+        ? ['add', '--dev', '--exact', ...packages]
+        : ['add', '--save-dev', '--save-exact', ...packages]
+  if (platform !== 'win32' || manager === 'bun')
+    return { command: manager, args, windowsVerbatimArguments: false }
+  // Node cannot launch npm/pnpm/yarn's .cmd shims directly. These allowlisted
+  // words contain no whitespace or shell metacharacters, so no customer data
+  // participates in the command line parsed by cmd.exe.
+  return {
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', `${manager}.cmd ${args.join(' ')}`],
+    windowsVerbatimArguments: true,
+  }
+}
+
+export function parseNextPreparationOutput(
+  stdout: string,
+): NextPreparationResult {
+  const line = stdout
+    .split('\n')
+    .findLast((line) => line.startsWith(NEXT_RESULT_PREFIX))
+  if (!line)
+    throw new Error('Next.js preparation did not return a build manifest.')
+  const value = JSON.parse(
+    line.slice(NEXT_RESULT_PREFIX.length),
+  ) as NextPreparationResult
+  if (
+    value.runtime !== 'opennext' ||
+    (value.realtimeWranglerConfigPath !== undefined &&
+      typeof value.realtimeWranglerConfigPath !== 'string') ||
+    ![
+      'manifestPath',
+      'localWranglerConfigPath',
+      'logPath',
+      'nextVersion',
+      'adapterVersion',
+    ].every(
+      (key) => typeof value[key as keyof NextPreparationResult] === 'string',
+    )
+  )
+    throw new Error('Invalid Next.js preparation result.')
+  return value
+}
+
+/** Only the bounded, program-generated message belongs in a tool response. */
+export function parseNextPreparationError(output: string): string | undefined {
+  return output
+    .split('\n')
+    .findLast((line) => line.startsWith(NEXT_ERROR_PREFIX))
+    ?.slice(NEXT_ERROR_PREFIX.length, NEXT_ERROR_PREFIX.length + 4096)
+    .trim()
+}
+
+/**
+ * Exactly the same credential-free preparation program runs in a local workspace
+ * and in a Cloud VM. Child build output goes to a private local log, never into
+ * the tool response. No Cloudflare API or account credentials are used here.
+ */
+export function nextPreparationScript(
+  options: { projectDirectory?: string; realtime?: true; forPublish?: true } = {},
+): string {
+  const installCommands = Object.fromEntries(
+    ['win32', 'posix'].map((platform) => [
+      platform,
+      Object.fromEntries(
+        ['npm', 'pnpm', 'yarn', 'bun'].map((manager) => [
+          manager,
+          nextInstallInvocation(manager, platform),
+        ]),
+      ),
+    ]),
+  )
+  return (
+    `const input = ${JSON.stringify({ projectDirectory: options.projectDirectory ?? '.', realtime: options.realtime, forPublish: options.forPublish, realtimeFiles: realtimePreparationFiles(), realtimeBinding: REALTIME_LOCAL_BINDING, adapterVersion: NEXT_ADAPTER_VERSION, wranglerVersion: NEXT_WRANGLER_VERSION, installCommands })};\n` +
+    NEXT_PREPARATION_PROGRAM
+  )
+}
+
+// Both local preparation programs use Node first and the running Desktop Bun
+// when Node is absent. Keep the child environment restricted in either case.
+export async function runLocalPreparation(
+  attempt: (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<string | null>,
+): Promise<string | null> {
+  const env = nextPreparationEnvironment(process.env)
+  const bun = process.versions.bun ? process.execPath : undefined
+  const run = async () => {
+    const result = await attempt('node', ['--input-type=module', '-'], env)
+    // Like Node, the preparation program must never auto-load the project's .env.
+    return result === null && bun ? attempt(bun, ['--no-env-file', 'run', '-'], env) : result
+  }
+  if (!bun) return run()
+  env.FREEBUFF_BUN = bun
+  const { basename, join } = await import('node:path')
+  const suffix = process.platform === 'win32' ? '.exe' : ''
+  const name = basename(bun).toLowerCase()
+  if (name === 'bun' + suffix || !/^bun(?:-baseline)?(?:\.exe)?$/.test(name)) return run()
+
+  // Desktop can select bun-baseline.exe because its sibling bun.exe crashes
+  // on older CPUs. bunx also names its binary bun.exe on Unix. Give nested
+  // "bun run build" a private copy with the platform's expected name.
+  const { copyFile, mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  let dir: string | undefined
+  try {
+    dir = await mkdtemp(join(tmpdir(), 'freebuff-site-bun-'))
+    const alias = join(dir, 'bun' + suffix)
+    await copyFile(bun, alias)
+    env.FREEBUFF_BUN = alias
+  } catch {
+    // Static sites and projects with an installed package manager can still build.
+  }
+  try {
+    return await run()
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
+
+export async function prepareNextSite(
+  cwd: string,
+  projectDirectory = '.',
+  signal?: AbortSignal,
+  options: { realtime?: true; forPublish?: true } = {},
+): Promise<NextPreparationResult> {
+  // This program comes from stdin, not a file to bundle. Keep the native
+  // import at runtime so Turbopack does not trace Node's flags as file paths.
+  const { spawn, execFile } = await import(
+    /* webpackIgnore: true */ /* turbopackIgnore: true */ 'node:child_process'
+  )
+  const buildSignal = AbortSignal.any([
+    AbortSignal.timeout(NEXT_PREPARE_MS),
+    ...(signal ? [signal] : []),
+  ])
+  const cancelled = () =>
+    new SitesClientError(
+      400,
+      'next_prepare_failed',
+      'Next.js preparation was cancelled or exceeded its 15-minute limit.',
+    )
+  const noRuntime = () =>
+    new SitesClientError(
+      400,
+      'next_prepare_failed',
+      'Next.js preparation needs Node.js 20.19 or newer in the workspace PATH.',
+    )
+  // Resolves null when `command` is not installed.
+  const attempt = (command: string, args: string[], env: NodeJS.ProcessEnv) =>
+    new Promise<string | null>((resolve, reject) => {
+      if (buildSignal.aborted) return reject(cancelled())
+      // No `signal` option: on abort Node would end only `node` itself, before
+      // stopPreparation could find the install and build it started (below).
+      const child = spawn(command, args, {
+        cwd,
+        detached: process.platform !== 'win32',
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const stop = () => {
+        if (child.pid)
+          stopPreparation(child.pid, process.platform, {
+            kill: process.kill.bind(process),
+            taskkill: (pid, done) =>
+              execFile(
+                'taskkill',
+                ['/PID', String(pid), '/T', '/F'],
+                { windowsHide: true, timeout: 5_000 },
+                () => done(),
+              ),
+            killRoot: () => child.kill(),
+          })
+        reject(cancelled())
+      }
+      buildSignal.addEventListener('abort', stop, { once: true })
+      let output = ''
+      let errorOutput = ''
+      child.stdout.on('data', (data: Buffer) => {
+        output = (output + data.toString()).slice(-64 * 1024)
+      })
+      child.stderr.on('data', (data: Buffer) => {
+        errorOutput = (errorOutput + data.toString()).slice(-4096)
+      })
+      child.once('error', (error: NodeJS.ErrnoException) => {
+        buildSignal.removeEventListener('abort', stop)
+        if (buildSignal.aborted) reject(cancelled())
+        else if (error.code === 'ENOENT') resolve(null)
+        else reject(noRuntime())
+      })
+      child.once('close', (code) => {
+        buildSignal.removeEventListener('abort', stop)
+        if (buildSignal.aborted) return reject(cancelled())
+        code === 0
+          ? resolve(output)
+          : reject(
+              new SitesClientError(
+                400,
+                'next_prepare_failed',
+                parseNextPreparationError(errorOutput) ??
+                  'Next.js preparation failed. Inspect freebuff-sites-build/build.log in the project.',
+              ),
+            )
+      })
+      // The generated program exceeds Windows' command-line limit. Stream it to
+      // the runtime instead; a child that exits/aborts before reading reports via close.
+      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+        // A runtime that never started is reported by 'error' above.
+        if (error.code === 'EPIPE' || !child.pid) return
+        child.kill()
+        reject(
+          new SitesClientError(
+            400,
+            'next_prepare_failed',
+            'Could not send the Next.js preparation program to Node.js.',
+          ),
+        )
+      })
+      child.stdin.end(nextPreparationScript({ projectDirectory, ...options }))
+    })
+  const stdout = await runLocalPreparation(attempt)
+  if (stdout === null) throw noRuntime()
+  return parseNextPreparationOutput(stdout)
+}
+
+/**
+ * Ends a preparation and everything it started. On Windows `child.kill()` ends
+ * only `node`; the package install and `next build` under it kept running,
+ * holding the project's files when the build was tried again, so the tree is
+ * killed while its root still exists (`taskkill /T`), and `node` itself only
+ * after. Elsewhere the preparation leads its own process group.
+ */
+export function stopPreparation(
+  pid: number,
+  platform: NodeJS.Platform,
+  deps: {
+    kill: (pid: number, signal: NodeJS.Signals) => void
+    taskkill: (pid: number, done: () => void) => void
+    killRoot: () => void
+  },
+) {
+  if (platform === 'win32') {
+    deps.taskkill(pid, deps.killRoot)
+    return
+  }
+  try {
+    deps.kill(-pid, 'SIGTERM')
+  } catch {
+    /* Already exited. */
+  }
+}
+
+/** Build children must not inherit the signed-in platform's credentials. */
+export function nextPreparationEnvironment(
+  environment: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const allowed = [
+    'PATH',
+    'HOME',
+    'USERPROFILE',
+    'USER',
+    'LOGNAME',
+    'SHELL',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SystemRoot',
+    'ComSpec',
+    'PATHEXT',
+    'PNPM_HOME',
+    'BUN_INSTALL',
+  ]
+  return {
+    ...Object.fromEntries(
+      allowed
+        .filter((key) => environment[key] !== undefined)
+        .map((key) => [key, environment[key]]),
+    ),
+    CI: '1',
+    NODE_ENV: 'production',
+    NEXT_TELEMETRY_DISABLED: '1',
+    WRANGLER_SEND_METRICS: 'false',
+  }
+}
+
+// Plain JavaScript deliberately: Cloud executes this program without the host's
+// TypeScript loader, dependencies, filesystem or credentials.
+const NEXT_PREPARATION_PROGRAM = String.raw`
+import { readFile, writeFile, mkdir, readdir, realpath, lstat, copyFile, open, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { resolve, relative, join, dirname, basename, extname, isAbsolute, sep, delimiter } from 'node:path';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+
+let stage = 'checking the project';
+let logPath = 'freebuff-sites-build/build.log';
+let log;
+const safeError = (message) => Object.assign(new Error(message), { safe: true });
+const within = (root, path) => { const rel = relative(root, path); return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel); };
+const exists = async (path) => { try { await lstat(path); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } };
+const json = async (path) => JSON.parse(await readFile(path, 'utf8'));
+const slash = (path) => path.split(sep).join('/');
+const marker = '// Generated by Freebuff Sites. Changes are regenerated when publishing.\n';
+try {
+  const root = await realpath(process.cwd());
+  const project = await realpath(resolve(root, input.projectDirectory));
+  if (!within(root, project)) throw safeError('Choose a Next.js project directory inside this workspace.');
+  const version = process.versions.node.split('.').map(Number);
+  if (version[0] < 20 || (version[0] === 20 && version[1] < 19)) throw safeError('OpenNext needs Node.js 20.19 or newer.');
+  const pkgPath = join(project, 'package.json');
+  const pkg = await json(pkgPath);
+  if (!pkg.dependencies?.next && !pkg.devDependencies?.next) throw safeError('The selected directory is not a Next.js project.');
+  const buildConflict = () => safeError('freebuff-sites-build already contains files not created by Freebuff. Rename that directory before preparing this project.');
+${SITE_BUILD_DIRECTORY}
+  logPath = slash(relative(root, join(out, 'build.log')));
+  log = await open(join(out, 'build.log'), 'w', 0o600);
+  const childEnv = Object.fromEntries(['PATH','HOME','USERPROFILE','USER','LOGNAME','SHELL','TMPDIR','TMP','TEMP','SystemRoot','ComSpec','PATHEXT','PNPM_HOME','BUN_INSTALL'].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
+  Object.assign(childEnv, { CI: '1', NEXT_TELEMETRY_DISABLED: '1', WRANGLER_SEND_METRICS: 'false' });
+  const run = (command, args, windowsVerbatimArguments=false) => new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: project, env: childEnv, windowsVerbatimArguments, stdio: ['ignore', log.fd, log.fd] });
+    child.once('error', reject);
+    child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error([command, ...args].join(' ') + (signal ? ' was stopped by ' + signal : ' exited with code ' + code))));
+  });
+  // The runtime this program runs on, for the programs it starts itself.
+  const runSelf = (args) => run(process.execPath, process.versions.bun ? ['--no-env-file', ...args] : args);
+  const projectRequire = createRequire(pkgPath);
+  // Read node_modules directly, the way Node walks it. Asking Node to resolve a
+  // package before it is installed makes Node 20, 24 and 26 remember that it has
+  // no package.json for the rest of this process, so the same lookup after the
+  // install still fails and a first build stops here. Nothing above the install
+  // may call projectRequire.resolve or import a package by name.
+  const packageRoot = (name) => {
+    for (let directory = project; ; directory = dirname(directory)) {
+      const candidate = join(directory, 'node_modules', name);
+      if (existsSync(join(candidate, 'package.json'))) return realpathSync(candidate);
+      if (dirname(directory) === directory) throw new Error('Package not found: ' + name);
+    }
+  };
+  const installed = (name) => { try { return JSON.parse(readFileSync(join(packageRoot(name),'package.json'),'utf8')).version; } catch { return null; } };
+  const assertSupportedNext = (version) => {
+    const parts=(version||'').split('.').map(Number);
+    if (!((parts[0] === 15 && (parts[1] > 5 || parts[1] === 5 && parts[2] >= 28)) || (parts[0] === 16 && (parts[1] > 4 || parts[1] === 4 && parts[2] >= 1)))) {
+      throw safeError('This OpenNext adapter supports Next.js 15.5.28+ (15.x) and 16.4.1+ (16.x). Update Next.js, test the app, then prepare it again. Freebuff did not change your Next.js version.');
+    }
+  };
+  if(installed('next')) assertSupportedNext(installed('next'));
+  let manager = typeof pkg.packageManager === 'string' ? pkg.packageManager.split('@')[0] : null;
+  if (!manager) {
+    for (let directory=project;within(root,directory);directory=dirname(directory)) {
+      const ancestorPackage=await exists(join(directory,'package.json'))?await json(join(directory,'package.json')):{};
+      if(typeof ancestorPackage.packageManager==='string')manager=ancestorPackage.packageManager.split('@')[0];
+      for (const [lock, name] of [['bun.lock','bun'], ['bun.lockb','bun'], ['pnpm-lock.yaml','pnpm'], ['yarn.lock','yarn'], ['package-lock.json','npm']]) {
+        if (!manager&&await exists(join(directory, lock))) { manager = name; break; }
+      }
+      if(manager||directory===root)break;
+    }
+  }
+  // This program runs on Bun only when the computer has no Node.js (prepareNextSite). npm, pnpm and Yarn
+  // need Node, and OpenNext builds with the project's manager, so only a Bun project can be prepared.
+  manager ||= process.versions.bun ? 'bun' : 'npm';
+  if (!['bun','npm','pnpm','yarn'].includes(manager)) throw safeError('Use npm, Bun, pnpm or Yarn to install this Next.js project.');
+  if (process.versions.bun && manager !== 'bun') throw safeError('Next.js preparation needs Node.js 20.19 or newer in the workspace PATH to build a project that installs with ' + manager + '. Install Node.js, then publish again.');
+  stage = 'installing the OpenNext adapter';
+  // A Bun installed after Desktop started, or whose installer only set BUN_INSTALL, is missing from
+  // the PATH this process inherited, and spawn('bun') was ENOENT with Bun installed. Look where Bun
+  // installs itself, then at the Bun the host runs on, and put its folder on PATH: OpenNext's build
+  // runs "bun run build" by name.
+  let bun = 'bun';
+  if (manager === 'bun') {
+    const name = process.platform === 'win32' ? 'bun.exe' : 'bun';
+    const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };
+    if (!(childEnv.PATH || '').split(delimiter).some((dir) => dir && isFile(join(dir, name)))) {
+      const homes = [process.env.USERPROFILE, process.env.HOME].filter(Boolean).map((home) => join(home, '.bun', 'bin', name));
+      const found = [process.env.BUN_INSTALL && join(process.env.BUN_INSTALL, 'bin', name), ...homes, process.env.FREEBUFF_BUN].find((path) => path && isAbsolute(path) && basename(path).toLowerCase() === name && isFile(path));
+      if (!found) throw safeError('This project installs with Bun, but Bun was not found on PATH or in ~/.bun/bin. Install Bun, then prepare the project again.');
+      bun = found;
+      childEnv.PATH = childEnv.PATH ? childEnv.PATH + delimiter + dirname(found) : dirname(found);
+    }
+  }
+  if (installed('@opennextjs/cloudflare') !== input.adapterVersion || installed('wrangler') !== input.wranglerVersion || !installed('next')) {
+    const invocation=input.installCommands[process.platform==='win32'?'win32':'posix'][manager];
+    const command=invocation.command==='cmd.exe'?(childEnv.ComSpec||'cmd.exe'):invocation.command==='bun'?bun:invocation.command;
+    await run(command, invocation.args, invocation.windowsVerbatimArguments);
+  }
+  const currentPackage = await json(pkgPath);
+  if (!currentPackage.scripts?.build) {
+    currentPackage.scripts = {...currentPackage.scripts, build:'next build'};
+    await writeFile(pkgPath,JSON.stringify(currentPackage,null,2)+'\n');
+  }
+  const nextVersion = installed('next');
+  assertSupportedNext(nextVersion);
+  const generated = async (name, content) => {
+    const path = join(project, name);
+    if (await exists(path)) {
+      if ((await lstat(path)).isSymbolicLink() || !(await readFile(path, 'utf8')).startsWith(marker)) throw safeError(name + ' already exists and is not generated by Freebuff. Rename it before preparing the project.');
+    }
+    await writeFile(path, marker + content);
+  };
+  let userConfig;
+  for (const name of ['open-next.config.ts','open-next.config.js','open-next.config.mjs']) if (await exists(join(project, name))) { userConfig = name; break; }
+  const config = [
+    'import { defineCloudflareConfig } from "@opennextjs/cloudflare";',
+    'import r2 from "@opennextjs/cloudflare/overrides/incremental-cache/r2-incremental-cache";',
+    'import queue from "@opennextjs/cloudflare/overrides/queue/do-queue";',
+    'import tags from "@opennextjs/cloudflare/overrides/tag-cache/do-sharded-tag-cache";',
+    userConfig ? 'import rawUserConfig from ' + JSON.stringify('./' + userConfig) + '; const user = rawUserConfig as Record<string, any>;' : 'const user: Record<string, any> = {};',
+    'const managed = defineCloudflareConfig({incrementalCache:r2,queue,tagCache:tags({baseShardSize:4})});',
+    'export default {...user,...managed,default:{...user.default,...managed.default},cloudflare:{...user.cloudflare,...managed.cloudflare}};',
+  ].join('\n');
+  await generated('freebuff.open-next.config.ts', config + '\n');
+  const flags = ['nodejs_compat','global_fetch_strictly_public','enable_ctx_exports'];
+  const hostedFlags = ['nodejs_compat','global_fetch_strictly_public','disable_ctx_exports'];
+  // Reuse the project's binding names and local public variables without ever
+  // inheriting remote provider IDs, remote=true, accounts, services or secrets.
+  // Prefer the prior generated preview config so local auth setup survives a build.
+  let previous = {};
+  for (const name of ['freebuff.wrangler.jsonc','wrangler.jsonc','wrangler.json','wrangler.toml']) {
+    if (await exists(join(project,name))) {
+      if (process.versions.bun) {
+        // Bun's resolver keeps node_modules as this run first saw it, so Wrangler installed above cannot be
+        // imported here: a fresh Bun reads the configuration.
+        const configPath = join(out, 'wrangler-config.json');
+        await runSelf(['-e', 'const { createRequire } = await import("node:module"); const { writeFileSync } = await import("node:fs"); const { pathToFileURL } = await import("node:url");'
+          + ' const { unstable_readConfig } = await import(pathToFileURL(createRequire(' + JSON.stringify(pkgPath) + ').resolve("wrangler")).href);'
+          + ' writeFileSync(' + JSON.stringify(configPath) + ', JSON.stringify(await unstable_readConfig(' + JSON.stringify({config:join(project,name)}) + ')));']);
+        previous = JSON.parse(await readFile(configPath, 'utf8'));
+        await rm(configPath, { force: true });
+      } else {
+        const {unstable_readConfig}=await import(pathToFileURL(projectRequire.resolve('wrangler')).href);
+        previous=await unstable_readConfig({config:join(project,name)});
+      }
+      break;
+    }
+  }
+  const bindingName = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value);
+  const realtime = input.realtime === true || (previous.durable_objects?.bindings || []).some((binding) => binding.name === 'REALTIME');
+  if (realtime) {
+    const directory = join(project, 'freebuff-realtime');
+    if (!await exists(directory)) await mkdir(directory);
+    const info = await lstat(directory);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw safeError('freebuff-realtime must be a regular directory, not a symlink.');
+    for (const [name, content] of Object.entries(input.realtimeFiles)) {
+      const path = join(directory, name);
+      if (await exists(path)) {
+        const existing = await lstat(path);
+        if (existing.isSymbolicLink() || !existing.isFile()) throw safeError('Existing realtime files must be regular files, not symlinks.');
+      } else await writeFile(path, content, { flag: 'wx' });
+    }
+  }
+  const databases = (previous.d1_databases || []).filter((binding) => bindingName(binding.binding));
+  const buckets = (previous.r2_buckets || []).filter((binding) => bindingName(binding.binding) && binding.binding !== 'NEXT_INC_CACHE_R2_BUCKET');
+  if (databases.length > 1 || buckets.length > 1) throw safeError('Freebuff Sites supports one application database and one file bucket per environment. Consolidate the Wrangler application bindings before publishing.');
+  const localConfig = {
+    name: 'freebuff-next-local', main: buildDirectory + '/entry.js', compatibility_date: '2026-10-01', compatibility_flags: flags,
+    assets: { directory: '.open-next/assets', binding: 'ASSETS', run_worker_first: true },
+    vars: previous.vars || {},
+    d1_databases: (databases.length ? databases : [{binding:'DB'}]).map((binding) => ({binding:binding.binding,database_name:'freebuff-next-db-local',database_id:'00000000-0000-0000-0000-000000000001',...(typeof binding.migrations_dir === 'string' ? {migrations_dir:binding.migrations_dir} : {})})),
+    r2_buckets: [{binding:'NEXT_INC_CACHE_R2_BUCKET',bucket_name:'freebuff-next-cache-local'},...(buckets.length ? buckets : [{binding:'FILES'}]).map((binding) => ({binding:binding.binding,bucket_name:'freebuff-next-files-local'}))],
+    durable_objects: {bindings: [{name:'NEXT_CACHE_DO_QUEUE',class_name:'DOQueueHandler'},{name:'NEXT_TAG_CACHE_DO_SHARDED',class_name:'DOShardedTagCache'},...(realtime?[input.realtimeBinding]:[])]},
+    migrations: [{tag:'freebuff-next-v1',new_sqlite_classes:['DOQueueHandler','DOShardedTagCache']}],
+  };
+  // JSONC keeps the ownership marker while remaining readable by Wrangler.
+  await generated('freebuff.wrangler.jsonc', JSON.stringify(localConfig, null, 2) + '\n');
+  const ignorePath = join(project, '.gitignore');
+  if (await exists(ignorePath) && (await lstat(ignorePath)).isSymbolicLink()) throw safeError('The project .gitignore must be a regular file.');
+  const ignore = await exists(ignorePath) ? await readFile(ignorePath, 'utf8') : '';
+  const missingIgnores = ['/' + buildDirectory + '/','/.open-next/','/.wrangler/'].filter((line) => !ignore.split(/\r?\n/).includes(line));
+  if (missingIgnores.length) await writeFile(ignorePath, ignore + (ignore.endsWith('\n') || !ignore ? '' : '\n') + missingIgnores.join('\n') + '\n');
+  stage = 'building Next.js for Workers';
+  const adapterCli = join(packageRoot('@opennextjs/cloudflare'), 'dist/cli/index.js');
+  await runSelf([adapterCli,'build','--config','freebuff.wrangler.jsonc','--openNextConfigPath','freebuff.open-next.config.ts']);
+  stage = 'preparing the Worker and public assets';
+  const walk = async (folder, fn, prefix = '', depth = 0) => {
+    if (depth > 20) throw safeError('The Next.js build output is nested too deeply.');
+    for (const entry of (await readdir(folder,{withFileTypes:true})).sort((a,b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink()) throw safeError('Next.js build output cannot contain symlinks.');
+      const path = join(folder,entry.name), name = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.isDirectory()) await walk(path,fn,name,depth+1); else if (entry.isFile()) await fn(path,name); else throw safeError('Next.js build output must contain regular files.');
+    }
+  };
+  const assets = [];
+  const publicDir = join(out,'assets');
+  await rm(publicDir,{recursive:true,force:true});
+  await mkdir(publicDir);
+  await walk(join(project,'.open-next/assets'), async (path,name) => {
+    if (name.endsWith('.map')) return;
+    const parts = name.split('/');
+    if (['.DS_Store', '.gitkeep', 'Thumbs.db', 'desktop.ini'].includes(parts[parts.length - 1]) && !parts.slice(0, -1).some((part) => part.startsWith('.') || part === 'node_modules')) return;
+    if (parts.some((part) => part.startsWith('.') || part === 'node_modules' || /\.(pem|key|p12|pfx)$/i.test(part))) throw safeError('Next.js static output contains a private or hidden file. Remove it from public/ before publishing.');
+    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files.');
+    await mkdir(dirname(join(publicDir,name)),{recursive:true});
+    await copyFile(path,join(publicDir,name));
+    assets.push('/' + name);
+  });
+  if (!assets.includes('/_headers')) {
+    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files, including its asset headers configuration.');
+    await writeFile(join(publicDir,'_headers'),'/_next/static/*\n  Cache-Control: public,max-age=31536000,immutable\n');
+    assets.push('/_headers');
+  }
+  const buildId=(await readFile(join(project,'.next/BUILD_ID'),'utf8')).trim();
+  const previewModeId=(await json(join(project,'.next/prerender-manifest.json'))).preview?.previewModeId;
+  if(!/^[A-Za-z0-9_-]{1,200}$/.test(buildId)||typeof previewModeId!=='string'||!/^[a-f0-9]{32}$/.test(previewModeId))throw safeError('Next.js did not produce valid revalidation metadata.');
+  // Worker-first routing must preserve OpenNext's ordinary asset-first semantics.
+  // Ask ASSETS first so native redirects, headers and HTML normalization work.
+  // Only an unmatched asset 404 falls through to Next; no SPA fallback is set.
+  const nextWorker = JSON.stringify(slash(relative(out, join(project, '.open-next', 'worker.js'))));
+  const entry = (local) => [
+    'import next from ' + nextWorker + ';',
+    'const assets = new Set(' + JSON.stringify(assets.filter((path) => !['/_headers','/_redirects'].includes(path))) + ');',
+    'const nextMetadata='+JSON.stringify({buildId,previewModeId})+';',
+    'const environments=new WeakMap();',
+    'function runtimeEnv(env,ctx){let target=environments.get(env);if(!target){const queue=env.NEXT_CACHE_DO_QUEUE;target={...env,NEXT_CACHE_DO_QUEUE:{idFromName(name){return queue.idFromName(name)},get(id,options){const stub=queue.get(id,options);return {revalidate(message){return stub.revalidate({...message,freebuffNext:nextMetadata})}}}}};environments.set(env,target)}'+(local?'target.WORKER_SELF_REFERENCE=ctx.exports.default;':'')+'return target}',
+    'export default {async fetch(request,env,ctx){',
+    'const url=new URL(request.url);',
+    'let pathname;try{pathname=decodeURI(url.pathname)}catch{return new Response("Bad request",{status:400})}',
+    'if(request.method==="GET"||request.method==="HEAD"){const asset=await env.ASSETS.fetch(request);if(asset.status!==404||assets.has(pathname))return asset;await asset.body?.cancel()}',
+    'return next.fetch(request,runtimeEnv(env,ctx),ctx);}};',
+  ].join('\n');
+  await writeFile(join(out,'entry.js'),entry(true)+'\nexport {DOQueueHandler,DOShardedTagCache} from ' + nextWorker + ';\n');
+  await writeFile(join(out,'deploy-entry.js'),entry(false));
+  // Point the final local preview at the exact staged assets sent to Sites.
+  localConfig.assets.directory = buildDirectory + '/assets';
+  await generated('freebuff.wrangler.jsonc',JSON.stringify(localConfig,null,2)+'\n');
+  const workerDir = join(out,'worker');
+  await rm(workerDir,{recursive:true,force:true});
+  stage = 'validating and bundling the Worker with Wrangler';
+  const wranglerCli = join(packageRoot('wrangler'),'bin/wrangler.js');
+  const deployConfig={...localConfig,main:join(out,'deploy-entry.js'),assets:{...localConfig.assets,directory:publicDir},compatibility_flags:hostedFlags};
+  delete deployConfig.durable_objects;delete deployConfig.migrations;
+  const deployConfigPath=join(out,'deploy.wrangler.json');
+  await writeFile(deployConfigPath,JSON.stringify(deployConfig,null,2));
+  await runSelf([wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir]);
+  const modules = [];
+  await walk(workerDir,async (path,name) => {
+    if (name.endsWith('.map') || name === 'README.md') return;
+    const type = ['.js','.mjs'].includes(extname(name)) ? 'esm' : extname(name) === '.wasm' ? 'wasm' : ['.txt','.json','.html'].includes(extname(name)) ? 'text' : null;
+    if (!type) throw safeError('Wrangler produced an unsupported Worker module. Inspect the local build log.');
+    modules.push({name,type,path:'worker/'+name});
+  });
+  if (!modules.some((module) => module.name === 'deploy-entry.js')) throw safeError('Wrangler did not produce the expected Worker entrypoint.');
+  const cacheDir = join(out,'cache');
+  await rm(cacheDir,{recursive:true,force:true});
+  await mkdir(cacheDir);
+  const cache = [];
+  const openNextCacheDir = join(project,'.open-next/cache');
+  if (await exists(openNextCacheDir)) {
+    await walk(openNextCacheDir,async (path,name) => {
+      const parts=name.split('/'), isFetch=parts[0]==='__fetch';
+      if(isFetch) parts.shift();
+      const buildId=parts.shift();
+      if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
+      const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
+      const hash=createHash('sha256').update(route).digest('hex');
+      const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
+      const file=cache.length+'.json';
+      await copyFile(path,join(cacheDir,file));
+      cache.push({key,path:'cache/'+file});
+    });
+  }
+  const manifest={runtime:'opennext',...(realtime?{realtime:true}:{}),entrypoint:'deploy-entry.js',compatibilityDate:localConfig.compatibility_date,compatibilityFlags:hostedFlags,modules,assetsDirectory:'assets',cache,spa:false};
+  await writeFile(join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
+  // Publish already has the private cache in the manifest. Only wrangler dev
+  // reads this second copy. On Bun, Miniflare's local R2 writes time out.
+  if (cache.length && !input.forPublish && !process.versions.bun) {
+    stage = 'seeding the local preview cache';
+    await runSelf([adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+  }
+  await log.close(); log=undefined;
+  process.stdout.write('FREEBUFF_NEXT_RESULT:'+JSON.stringify({runtime:'opennext',manifestPath:slash(relative(root,join(out,'manifest.json'))),localWranglerConfigPath:slash(relative(root,join(project,'freebuff.wrangler.jsonc'))),...(realtime?{realtimeWranglerConfigPath:slash(relative(root,join(project,'freebuff-realtime/wrangler.jsonc')))}:{}),logPath,nextVersion,adapterVersion:input.adapterVersion})+'\n');
+} catch(error) {
+  // The message below sends people to this log, so the reason must be in it.
+  if(log) { try { await log.write('\nPreparation failed at '+stage+'\n'+(error?.stack||String(error))+'\n'); await log.close(); } catch {} }
+  const message=(error?.safe?error.message:'Next.js preparation failed while '+stage+'. Inspect '+logPath+' for the build error.').slice(0,4096);
+  const errorLine='FREEBUFF_NEXT_ERROR:'+message+'\n';
+  process.stderr.write(errorLine);
+  process.stdout.write(errorLine);
+  process.exitCode=1;
+}
+`
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/sites/__tests__/next-prepare.test.ts` (27 matching lines):
+```
+rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { SitesClient } from '../client'
+import { bundleSite } from '../local-files'
+import { withNodeStdinProbe } from './node-transport-fixture'
+import {
+  NEXT_ADAPTER_VERSION,
+  NEXT_WRANGLER_VERSION,
+  nextInstallInvocation,
+  nextPreparationEnvironment,
+  prepareNextSite,
+  stopPreparation,
+} from '../next-prepare'
+
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+  )
+})
+…
+test('Windows package shims use only fixed install words while native builds remain direct', () => {
+  for (const manager of ['npm', 'pnpm', 'yarn']) {
+    const windows = nextInstallInvocation(manager, 'win32')
+    const posix = nextInstallInvocation(manager, 'linux')
+    expect(windows.command).toBe('cmd.exe')
+    expect(windows.args.slice(0, 3)).toEqual(['/d', '/s', '/c'])
+    expect(windows.args[3]).toBe(`${manager}.cmd ${posix.args.join(' ')}`)
+    expect(windows.args[3]).toMatch(/^[A-Za-z0-9@/_. -]+$/)
+    expect(windows.windowsVerbatimArguments).toBe(true)
+    expect(posix.command).toBe(manager)
+    expect(posix.windowsVerbatimArguments).toBe(false)
+    expect(posix.args.slice(-2)).toEqual([
+      `@opennextjs/cloudflare@${NEXT_ADAPTER_VERSION}`,
+      `wrangler@${NEXT_WRANGLER_VERSION}`,
+    ])
+  }
+  expect(nextInstallInvocation('bun', 'win32')).toEqual(
+    nextInstallInvocation('bun', 'linux'),
+  )
+  expect(() => nextInstallInvocation('npm & whoami', 'win32')).toThrow(
+    'Unsupported package manager',
+  )
+  expect(() => nextInstallInvocation('C:\\tools\\npm.cmd', 'win32')).toThrow(
+    'Unsupported package manager',
+  )
+```
+- File `common/src/sites/realtime-prepare.ts` (21 matching lines):
+```
+import { SitesClientError } from './errors'
+import { realtimeWorkerSource } from './realtime-worker'
+import { NEXT_WRANGLER_VERSION } from './versions'
+
+const RESULT_PREFIX = 'FREEBUFF_REALTIME_RESULT:'
+const ERROR_PREFIX = 'FREEBUFF_REALTIME_ERROR:'
+export const REALTIME_LOCAL_WORKER = 'freebuff-sites-realtime-local'
+export const REALTIME_LOCAL_BINDING = {
+  name: 'REALTIME',
+  class_name: 'FreebuffRealtime',
+  script_name: REALTIME_LOCAL_WORKER,
+} as const
+
+export type RealtimePreparationResult = {
+  directory: string
+  localWranglerConfigPath: string
+  serverModulePath: string
+  browserModulePath: string
+  readmePath: string
+```
+- File `common/src/sites/publish.ts` (15 matching lines):
+```
+import { randomUUID } from 'node:crypto'
+import { SITE_BUILD_DIRECTORY } from './build-directory'
+import { SitesClientError } from './errors'
+import {
+  NEXT_WRANGLER_VERSION,
+  runLocalPreparation,
+  stopPreparation,
+} from './next-prepare'
+import { SITE_DEPLOY_MANIFEST_FILES } from './project-context'
+import {
+  sitePublishFailureReason,
+  sitePublishName,
+  sitePublishReasonToken,
+  type SitePublishEvent,
+  type SitePublishFailureCode,
+  type SitePublishReplace,
+  type SitePublishResult,
+…
+manager: Manager,
+  action: 'install' | 'build' | 'wrangler',
+  platform: string,
+): Invocation {
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(manager))
+    throw new Error('Unsupported package manager')
+  const args =
+    action === 'install'
+      ? ['install']
+      : action === 'build'
+        ? ['run', 'build']
+        : manager === 'npm'
+          ? ['install', '--save-dev', '--save-exact', `wrangler@${NEXT_WRANGLER_VERSION}`]
+          : manager === 'pnpm'
+            ? ['add', '--save-dev', '--save-exact', `wrangler@${NEXT_WRANGLER_VERSION}`]
+            : ['add', '--dev', '--exact', `wrangler@${NEXT_WRANGLER_VERSION}`]
+  if (platform !== 'win32' || manager === 'bun')
+    return { command: manager, args, windowsVerbatimArguments: false }
+  return {
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', `${manager}.cmd ${args.join(' ')}`],
+    windowsVerbatimArguments: true,
+  }
+}
+
+/** The credential-free program that runs in a local workspace and a Cloud VM alike. */
+export function sitePreparationScript(): string {
+```
+- File `common/src/sites/__tests__/realtime-prepare.test.ts` (10 matching lines):
+```
+mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import {
+  parseRealtimePreparationOutput,
+  prepareRealtimeSite,
+} from '../realtime-prepare'
+import { NEXT_WRANGLER_VERSION } from '../versions'
+import { withNodeStdinProbe } from './node-transport-fixture'
+
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+  )
+})
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), 'realtime-prepare-'))
+  roots.push(root)
+  return root
+}
+
+test.skipIf(process.platform === 'win32')(
+  'realtime preparation streams the full generated worker and SDK through Node stdin',
+  async () => {
+    const root = await fixture()
+    const { result, records } = await withNodeStdinProbe(root, () =>
+      prepareRealtimeSite(root),
+    )
+    expect(records).toHaveLength(1)
+```
+- File `common/src/sites/__tests__/publish.test.ts` (7 matching lines):
+```
+})
+
+test('a static site is prepared from public files only and passes the upload checks', async () => {
+  const root = await project({
+    'index.html': '<h1>hi</h1>',
+    'css/site.css': 'body{}',
+    '.env': 'SECRET=1',
+    'app.js.map': '{}',
+    'freebuff-realtime/worker.js': 'private local-only helper',
+  })
+  const result = await prepareSiteLocally(root)
+  expect(result).toMatchObject({ kind: 'static', manifestPath: 'freebuff-sites-build/manifest.json', usesAuth: false })
+  const bundle = await bundleSite(root, result.manifestPath!)
+  expect(bundle.entrypoint).toBe('worker.js')
+  expect(bundle.assets?.map((asset) => asset.path)).toEqual(['/css/site.css', '/index.html'])
+  expect(bundle.spa).toBe(false)
+  expect(await readFile(join(root, '.gitignore'), 'utf8')).toContain('/freebuff-sites-build/')
+})
+
+test('Publish works beside an unrelated build folder without writing or serving its files', async () => {
+  const root = await project({
+    'index.html': 'public',
+    'freebuff-sites-build/build.log': 'private notes',
+    'freebuff-sites-build/assets/internal.txt': 'private data',
+  })
+  for (let i = 0; i < 2; i++) {
+    const result = await prepareSiteLocally(root)
+    const bundle = await bundleSite(root, result.manifestPath!)
+    expect(bundle.assets?.map((asset) => asset.path)).toEqual(['/index.html'])
+    expect(await readFile(join(root, 'freebuff-sites-build/build.log'), 'utf8')).toBe('private notes')
+    expect(await readFile(join(root, 'freebuff-sites-build/assets/internal.txt'), 'utf8')).toBe('private data')
+    expect(existsSync(join(root, 'freebuff-sites-build/.freebuff-generated'))).toBe(false)
+  }
+  const ignore = await readFile(join(root, '.gitignore'), 'utf8')
+  expect(ignore.trim()).toBe('/freebuff-publish/freebuff-sites-build/')
+})
+
+test.skipIf(process.platform === 'win32')('Publish never follows a link to a fallback build folder', async () => {
+  const root = await project({ 'index.html': 'public', 'freebuff-sites-build/notes': 'keep' })
+  const elsewhere = await project({
+…
+'node_modules/.keep': '',
+    'package.json': JSON.stringify({
+      name: '@me/cool-app',
+      devDependencies: { vite: '^6.0.0', '@freebuff/auth': '1.0.0' },
+      scripts: {
+        build:
+          "node -e \"const f=require('fs');f.mkdirSync('dist/.vite',{recursive:true});f.writeFileSync('dist/index.html','built');f.writeFileSync('dist/.vite/manifest.json','{}')\" # vite build",
+      },
+    }),
+  })
+  const result = await prepareSiteLocally(root)
+  expect(result).toMatchObject({ kind: 'static', usesAuth: true, name: 'cool-app' })
+  const bundle = await bundleSite(root, result.manifestPath!)
+  expect(bundle.assets?.map((asset) => asset.path)).toEqual(['/index.html'])
+  expect(bundle.spa).toBe(true)
+})
+
+test('a Wrangler Worker is bundled with its assets and declared storage', async () => {
+  const root = await project({
+    'package.json': JSON.stringify({ name: 'edge', devDependencies: { wrangler: '4' } }),
+    'src/index.ts':
+      "import { answer } from './answer'\nexport default { fetch: (_req: Request, env: { ASSETS: { fetch(r: Request): Promise<Response> } }) => Response.json({ answer }) }\n",
+    'src/answer.ts': 'export const answer: number = 42\n',
+    'public/index.html': '<h1>assets</h1>',
+    'wrangler.jsonc': `{
+```
+- File `common/src/sites/__tests__/local-files.test.ts` (4 matching lines):
+```
+const bundle = await bundleSite(root, 'manifest.json')
+
+  const sorted = [...names].sort()
+  const expected = [
+    ...sorted.filter((name) => name < 'nested').map((name) => `/${name}`),
+    ...sorted.map((name) => `/nested/${name}`),
+    ...sorted.filter((name) => name > 'nested').map((name) => `/${name}`),
+  ]
+  expect(bundle.assets?.map((asset) => asset.path)).toEqual(expected)
+})
+
+test('realtime is an explicit true-only managed capability in the deployment manifest', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'local-realtime-files-'))
+  roots.push(root)
+  await writeFile(
+    join(root, 'worker.js'),
+    'export default {fetch:()=>new Response("ok")}',
+  )
+  const manifest = {
+    entrypoint: 'worker.js',
+    compatibilityDate: '2026-10-01',
+    modules: [{ name: 'worker.js', type: 'esm', path: 'worker.js' }],
+  }
+  await writeFile(
+    join(root, 'manifest.json'),
+    JSON.stringify({ ...manifest, realtime: true }),
+  )
+  expect((await bundleSite(root, 'manifest.json')).realtime).toBe(true)
+  for (const realtime of [false, 'true', 1, { class_name: 'Custom' }]) {
+    await writeFile(
+      join(root, 'manifest.json'),
+      JSON.stringify({ ...manifest, realtime }),
+    )
+    await expect(bundleSite(root, 'manifest.json')).rejects.toThrow(
+      'Invalid deploy manifest',
+    )
+  }
+})
+
+test('a relative manifest inside the checkout bundles its modules relative to the manifest', async () => {
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/sites/__tests__/next-prepare.test.ts`: "a broken local preview cache does not block Publish or drop its private cache records"
+```
+import { SitesClient } from '../client'
+async function fixture({ previewSeedExit = 0 } = {}) {
+    if(process.argv.includes('populateCache')) process.exit(${previewSeedExit});
+test('a broken local preview cache does not block Publish or drop its private cache records', async () => {
+  const root = await fixture({ previewSeedExit: 42 })
+  await expect(prepareNextSite(root)).rejects.toThrow(
+    'seeding the local preview cache',
+  )
+  const client = new SitesClient({
+    host: 'https://example.invalid',
+    originApp: 'desktop',
+    getToken: () => undefined,
+  })
+  const result = await client.runToolWithContext(
+    'sites_prepare_next',
+    {},
+    root,
+    'publish',
+  )
+  if (
+    !result ||
+    typeof result !== 'object' ||
+    !('manifestPath' in result) ||
+    typeof result.manifestPath !== 'string'
+  )
+    throw new Error('Missing Next.js manifest')
+  const bundle = await bundleSite(root, result.manifestPath)
+  expect(bundle.cache).toHaveLength(2)
+  expect(bundle.assets?.map((asset) => asset.path)).toEqual([
+    '/_headers',
+    '/_next/static/app.js',
+  ])
+})
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 087626e3d..7da50d497 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -828,54 +828,58 @@ export class SitesClient {
+         throw invalid('Sites mutations are unavailable in plan mode.')
+       if (tool === 'sites_list')
+         return await this.request('', 'GET', undefined, undefined, signal)
+       if (tool === 'sites_prepare_realtime') {
+         const args = z
+           .object({ projectDirectory: SITE_ARGS.workspacePath.optional() })
+           .strict()
+           .parse(raw)
+         return await preparing(() =>
+           (this.options.prepareRealtime ?? prepareRealtimeSite)(
+             cwd,
+             args.projectDirectory ?? '.',
+             signal,
+           ),
+         )
+       }
+       if (tool === 'sites_prepare_next') {
+         const args = z
+           .object({
+             projectDirectory: SITE_ARGS.workspacePath.optional(),
+             realtime: z.literal(true).optional(),
+           })
+           .strict()
+           .parse(raw)
+         const prepare = this.options.prepareNext ?? prepareNextSite
++        // The local Publish button selects this mode. Tool arguments cannot
++        // opt out of preparing the cache for an explicit local preview.
++        const forPublish = mode === 'publish'
+         return await preparing(() =>
+-          args.realtime
++          args.realtime || forPublish
+             ? prepare(cwd, args.projectDirectory ?? '.', signal, {
+-                realtime: true,
++                realtime: args.realtime,
++                ...(forPublish ? { forPublish: true } : {}),
+               })
+             : prepare(cwd, args.projectDirectory ?? '.', signal),
+         )
+       }
+       if (tool === 'sites_create') {
+         const args = z
+           .object({ siteId: uuid, name: z.string().min(1).max(80) })
+           .strict()
+           .parse(raw)
+         return await this.request(
+           '',
+           'POST',
+           { id: args.siteId, name: args.name },
+           undefined,
+           signal,
+         )
+       }
+       const args = target.passthrough().parse(raw)
+       const path = `/${args.siteId}/environments/${args.environment}`
+       if (tool === 'sites_set_published') {
+         const input = target
+           .extend({ published: z.boolean(), requestId: key })
+           .strict()
+           .parse(raw)
+         return await this.setPublished(
+diff --git a/common/src/sites/next-prepare.ts b/common/src/sites/next-prepare.ts
+index 54ae32359..8a76f305d 100644
+--- a/common/src/sites/next-prepare.ts
++++ b/common/src/sites/next-prepare.ts
+@@ -70,114 +70,114 @@ export function parseNextPreparationOutput(
+       'nextVersion',
+       'adapterVersion',
+     ].every(
+       (key) => typeof value[key as keyof NextPreparationResult] === 'string',
+     )
+   )
+     throw new Error('Invalid Next.js preparation result.')
+   return value
+ }
+ 
+ /** Only the bounded, program-generated message belongs in a tool response. */
+ export function parseNextPreparationError(output: string): string | undefined {
+   return output
+     .split('\n')
+     .findLast((line) => line.startsWith(NEXT_ERROR_PREFIX))
+     ?.slice(NEXT_ERROR_PREFIX.length, NEXT_ERROR_PREFIX.length + 4096)
+     .trim()
+ }
+ 
+ /**
+  * Exactly the same credential-free preparation program runs in a local workspace
+  * and in a Cloud VM. Child build output goes to a private local log, never into
+  * the tool response. No Cloudflare API or account credentials are used here.
+  */
+ export function nextPreparationScript(
+-  options: { projectDirectory?: string; realtime?: true } = {},
++  options: { projectDirectory?: string; realtime?: true; forPublish?: true } = {},
+ ): string {
+   const installCommands = Object.fromEntries(
+     ['win32', 'posix'].map((platform) => [
+       platform,
+       Object.fromEntries(
+         ['npm', 'pnpm', 'yarn', 'bun'].map((manager) => [
+           manager,
+           nextInstallInvocation(manager, platform),
+         ]),
+       ),
+     ]),
+   )
+   return (
+-    `const input = ${JSON.stringify({ projectDirectory: options.projectDirectory ?? '.', realtime: options.realtime, realtimeFiles: realtimePreparationFiles(), realtimeBinding: REALTIME_LOCAL_BINDING, adapterVersion: NEXT_ADAPTER_VERSION, wranglerVersion: NEXT_WRANGLER_VERSION, installCommands })};\n` +
++    `const input = ${JSON.stringify({ projectDirectory: options.projectDirectory ?? '.', realtime: options.realtime, forPublish: options.forPublish, realtimeFiles: realtimePreparationFiles(), realtimeBinding: REALTIME_LOCAL_BINDING, adapterVersion: NEXT_ADAPTER_VERSION, wranglerVersion: NEXT_WRANGLER_VERSION, installCommands })};\n` +
+     NEXT_PREPARATION_PROGRAM
+   )
+ }
+ 
+ // Both local preparation programs use Node first and the running Desktop Bun
+ // when Node is absent. Keep the child environment restricted in either case.
+ export async function runLocalPreparation(
+   attempt: (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<string | null>,
+ ): Promise<string | null> {
+   const env = nextPreparationEnvironment(process.env)
+   const bun = process.versions.bun ? process.execPath : undefined
+   const run = async () => {
+     const result = await attempt('node', ['--input-type=module', '-'], env)
+     // Like Node, the preparation program must never auto-load the project's .env.
+     return result === null && bun ? attempt(bun, ['--no-env-file', 'run', '-'], env) : result
+   }
+   if (!bun) return run()
+   env.FREEBUFF_BUN = bun
+   const { basename, join } = await import('node:path')
+   const suffix = process.platform === 'win32' ? '.exe' : ''
+   const name = basename(bun).toLowerCase()
+   if (name === 'bun' + suffix || !/^bun(?:-baseline)?(?:\.exe)?$/.test(name)) return run()
+ 
+   // Desktop can select bun-baseline.exe because its sibling bun.exe crashes
+   // on older CPUs. bunx also names its binary bun.exe on Unix. Give nested
+   // "bun run build" a private copy with the platform's expected name.
+   const { copyFile, mkdtemp, rm } = await import('node:fs/promises')
+   const { tmpdir } = await import('node:os')
+   let dir: string | undefined
+   try {
+     dir = await mkdtemp(join(tmpdir(), 'freebuff-site-bun-'))
+     const alias = join(dir, 'bun' + suffix)
+     await copyFile(bun, alias)
+     env.FREEBUFF_BUN = alias
+   } catch {
+     // Static sites and projects with an installed package manager can still build.
+   }
+   try {
+     return await run()
+   } finally {
+     if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+   }
+ }
+ 
+ export async function prepareNextSite(
+   cwd: string,
+   projectDirectory = '.',
+   signal?: AbortSignal,
+-  options: { realtime?: true } = {},
++  options: { realtime?: true; forPublish?: true } = {},
+ ): Promise<NextPreparationResult> {
+   // This program comes from stdin, not a file to bundle. Keep the native
+   // import at runtime so Turbopack does not trace Node's flags as file paths.
+   const { spawn, execFile } = await import(
+     /* webpackIgnore: true */ /* turbopackIgnore: true */ 'node:child_process'
+   )
+   const buildSignal = AbortSignal.any([
+     AbortSignal.timeout(NEXT_PREPARE_MS),
+     ...(signal ? [signal] : []),
+   ])
+   const cancelled = () =>
+     new SitesClientError(
+       400,
+       'next_prepare_failed',
+       'Next.js preparation was cancelled or exceeded its 15-minute limit.',
+     )
+   const noRuntime = () =>
+     new SitesClientError(
+       400,
+       'next_prepare_failed',
+       'Next.js preparation needs Node.js 20.19 or newer in the workspace PATH.',
+     )
+   // Resolves null when `command` is not installed.
+   const attempt = (command: string, args: string[], env: NodeJS.ProcessEnv) =>
+     new Promise<string | null>((resolve, reject) => {
+@@ -571,43 +571,43 @@ ${SITE_BUILD_DIRECTORY}
+     if (!type) throw safeError('Wrangler produced an unsupported Worker module. Inspect the local build log.');
+     modules.push({name,type,path:'worker/'+name});
+   });
+   if (!modules.some((module) => module.name === 'deploy-entry.js')) throw safeError('Wrangler did not produce the expected Worker entrypoint.');
+   const cacheDir = join(out,'cache');
+   await rm(cacheDir,{recursive:true,force:true});
+   await mkdir(cacheDir);
+   const cache = [];
+   const openNextCacheDir = join(project,'.open-next/cache');
+   if (await exists(openNextCacheDir)) {
+     await walk(openNextCacheDir,async (path,name) => {
+       const parts=name.split('/'), isFetch=parts[0]==='__fetch';
+       if(isFetch) parts.shift();
+       const buildId=parts.shift();
+       if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
+       const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
+       const hash=createHash('sha256').update(route).digest('hex');
+       const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
+       const file=cache.length+'.json';
+       await copyFile(path,join(cacheDir,file));
+       cache.push({key,path:'cache/'+file});
+     });
+   }
+   const manifest={runtime:'opennext',...(realtime?{realtime:true}:{}),entrypoint:'deploy-entry.js',compatibilityDate:localConfig.compatibility_date,compatibilityFlags:hostedFlags,modules,assetsDirectory:'assets',cache,spa:false};
+   await writeFile(join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
+-  // Only the local Wrangler preview reads this cache, never the publish. On Bun, Miniflare's R2 writes
+-  // time out and retry until the 15-minute limit, so the preview renders those pages on demand instead.
+-  if (cache.length && !process.versions.bun) {
++  // Publish already has the private cache in the manifest. Only wrangler dev
++  // reads this second copy. On Bun, Miniflare's local R2 writes time out.
++  if (cache.length && !input.forPublish && !process.versions.bun) {
+     stage = 'seeding the local preview cache';
+     await runSelf([adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+   }
+   await log.close(); log=undefined;
+   process.stdout.write('FREEBUFF_NEXT_RESULT:'+JSON.stringify({runtime:'opennext',manifestPath:slash(relative(root,join(out,'manifest.json'))),localWranglerConfigPath:slash(relative(root,join(project,'freebuff.wrangler.jsonc'))),...(realtime?{realtimeWranglerConfigPath:slash(relative(root,join(project,'freebuff-realtime/wrangler.jsonc')))}:{}),logPath,nextVersion,adapterVersion:input.adapterVersion})+'\n');
+ } catch(error) {
+   // The message below sends people to this log, so the reason must be in it.
+   if(log) { try { await log.write('\nPreparation failed at '+stage+'\n'+(error?.stack||String(error))+'\n'); await log.close(); } catch {} }
+   const message=(error?.safe?error.message:'Next.js preparation failed while '+stage+'. Inspect '+logPath+' for the build error.').slice(0,4096);
+   const errorLine='FREEBUFF_NEXT_ERROR:'+message+'\n';
+   process.stderr.write(errorLine);
+   process.stdout.write(errorLine);
+   process.exitCode=1;
+ }
+ `
+
+```
