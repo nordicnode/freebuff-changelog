@@ -1,0 +1,660 @@
+Date: 2026-12-20T21:20:39Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +255 / -0
+Analysis notes: New files: `common/src/desktop-cloud/export-stream.ts`.
+Added files: common/src/desktop-cloud/export-stream.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Only clients that request this type can receive it. While the VM prepares the archive, each LF keeps the connection open. The first nonempty line carries the final status and receipt. Everything after its LF is the original body. - Preserve the ordinary HTTP response for fast exports, including refusals. - The client can leave before the VM is ready. Release the eventual archive and its I/O fence even when no one ever reads the first byte. - Read only the prefix. Network chunks can split the receipt or contain the first archive bytes alongside it. The normal size and hash checks still run.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Constants newly defined: CLOUD_EXPORT_STREAM = 'application/vnd.freebuff.export-stream.v1' (a definition alone changes nothing at runtime; if the diff shows no reader, say it is in place and does nothing yet)
+- Exports added: CLOUD_EXPORT_STREAM, streamSlowExport, readCloudExport
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "a slow export sends progress before the receipt and preserves binary data across arbitrary splits" ; "a late refusal retains the status and body, and a fast response stays unframed" ; "cancelling while waiting releases the eventual archive without consuming it" ; "invalid, truncated or unbounded receipts cannot turn a 202 into an archive"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/desktop-cloud/export-stream.ts`:
+```
+// Only clients that request this type can receive it. While the VM prepares the
+// archive, each LF keeps the connection open. The first nonempty line carries
+// the final status and receipt. Everything after its LF is the original body.
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/desktop-cloud/export-stream.ts` (159 lines):
+```
+import { z } from 'zod/v4'
+
+import { CLOUD_EXPORT_HEADERS as headers } from './handback'
+
+// Only clients that request this type can receive it. While the VM prepares the
+// archive, each LF keeps the connection open. The first nonempty line carries
+// the final status and receipt. Everything after its LF is the original body.
+export const CLOUD_EXPORT_STREAM = 'application/vnd.freebuff.export-stream.v1'
+
+const receipt = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    status: z.literal(200),
+    runId: z.string().max(120),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    bytes: z.string().regex(/^[1-9][0-9]{0,15}$/),
+  }),
+  z.object({
+    ok: z.literal(false),
+    status: z.number().int().min(400).max(599),
+  }),
+])
+
+/** Preserve the ordinary HTTP response for fast exports, including refusals. */
+export async function streamSlowExport(
+  result: Promise<Response>,
+  intervalMs = 15_000,
+): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const wait = () =>
+    Promise.race([
+      result,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), intervalMs)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  const ready = await wait()
+  if (ready) return ready
+
+  const pulse = new Uint8Array([10])
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let cancelled = false
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(pulse)
+    },
+    async pull(controller) {
+      if (!reader) {
+        const response = await wait()
+        if (cancelled) return
+        if (!response) return controller.enqueue(pulse)
+        if (!response.body)
+          throw new Error('Missing Cloud export response body')
+        reader = response.body.getReader()
+        const { status, ok } = response
+        const line = ok
+          ? {
+              ok,
+              status,
+              runId: response.headers.get(headers.runId),
+              sha256: response.headers.get(headers.sha256),
+              bytes: response.headers.get(headers.bytes),
+            }
+          : { ok, status }
+        controller.enqueue(
+          new TextEncoder().encode(JSON.stringify(line) + '\n'),
+        )
+        return
+      }
+      const chunk = await reader.read()
+      if (cancelled) return
+      if (chunk.done) controller.close()
+      else controller.enqueue(chunk.value)
+    },
+    async cancel(reason) {
+      cancelled = true
+      clearTimeout(timer)
+      if (reader) {
+        await reader.cancel(reason)
+        return
+      }
+      // The client can leave before the VM is ready. Release the eventual
+      // archive and its I/O fence even when no one ever reads the first byte.
+      void result
+        .then((response) => response.body?.cancel(reason))
+        .catch(() => {})
+    },
+  })
+  return new Response(body, {
+    status: 202,
+    headers: {
+      'Content-Type': CLOUD_EXPORT_STREAM,
+      'Cache-Control': 'private, no-store, no-transform',
+    },
+  })
+}
+
+/** Read only the prefix. Network chunks can split the receipt or contain the
+ * first archive bytes alongside it. The normal size and hash checks still run. */
+export async function readCloudExport(response: Response): Promise<Response> {
+  if (
+    response.status !== 202 ||
+    response.headers.get('content-type') !== CLOUD_EXPORT_STREAM
+  )
+    return response
+  if (!response.body) throw new Error('Missing Cloud export stream')
+  const reader = response.body.getReader()
+  const prefix = new Uint8Array(4096)
+  let used = 0
+  try {
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) throw new Error('Cloud export ended before the receipt')
+      const data = chunk.value
+      for (let i = 0; i < data.length; i++) {
+        if (used === prefix.length)
+          throw new Error('Cloud export receipt too large')
+        if (data[i] !== 10) {
+          prefix[used++] = data[i]!
+          continue
+        }
+        if (!used) continue
+        let meta: z.infer<typeof receipt>
+        try {
+          meta = receipt.parse(
+            JSON.parse(new TextDecoder().decode(prefix.subarray(0, used))),
+          )
+        } catch {
+          throw new Error('Invalid Cloud export receipt')
+        }
+        const result = new Headers()
+        if (meta.ok) {
+          result.set(headers.runId, meta.runId)
+          result.set(headers.sha256, meta.sha256)
+          result.set(headers.bytes, meta.bytes)
+        }
+        const first = data.subarray(i + 1)
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (first.length) controller.enqueue(first)
+          },
+          async pull(controller) {
+            const next = await reader.read()
+            if (next.done) controller.close()
+            else controller.enqueue(next.value)
+          },
+          cancel(reason) {
+            return reader.cancel(reason)
+          },
+        })
+        return new Response(body, { status: meta.status, headers: result })
+      }
+    }
+  } catch (error) {
+    await reader.cancel(error).catch(() => {})
+    throw error
+  }
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/utils/sponsored-run.ts` (16 matching lines):
+```
+if (preview.preview.target && !sameTarget(preview.preview.target, target)) {
+      return {
+        ok: false,
+        message:
+          'This sponsored task belongs to a different project. Review it again.',
+      }
+    }
+    // THE SAME RUN ID for a re-review of the same proposal and procedure. An
+    // Accept that timed out may already be durable upstream under the earlier
+    // id, and a fresh one would be refused as `accept_binding_changed` instead
+    // of replaying the first.
+    const reuse =
+      this.prepared?.proposalId === proposal._id &&
+      this.prepared.preview.procedureSha256 === preview.preview.procedureSha256
+    const runId = reuse ? this.prepared!.runId : randomUUID()
+    this.prepared = {
+      proposalId: proposal._id,
+      runId,
+      preview: preview.preview,
+      task,
+      target,
+    }
+    return {
+      ok: true,
+      runId,
+      consent: {
+        proposalId: proposal._id,
+        advertiserName: proposal.advertiser_name,
+```
+- File `common/src/desktop-cloud/export-stream.test.ts` (14 matching lines):
+```
+import { expect, test } from 'bun:test'
+
+import {
+  CLOUD_EXPORT_STREAM,
+  readCloudExport,
+  streamSlowExport,
+} from './export-stream'
+import { CLOUD_EXPORT_HEADERS } from './handback'
+
+function pending<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+test('a slow export sends progress before the receipt and preserves binary data across arbitrary splits', async () => {
+  const archive = new Uint8Array([31, 139, 0, 10, 255])
+  const prepared = pending<Response>()
+  const response = await streamSlowExport(prepared.promise, 2)
+  const reader = response.body!.getReader()
+  for (let i = 0; i < 2; i++)
+    expect((await reader.read()).value).toEqual(new Uint8Array([10]))
+  prepared.resolve(
+    new Response(archive, {
+      headers: {
+        [CLOUD_EXPORT_HEADERS.runId]: 'current',
+        [CLOUD_EXPORT_HEADERS.sha256]: 'f'.repeat(64),
+        [CLOUD_EXPORT_HEADERS.bytes]: String(archive.length),
+      },
+    }),
+```
+- File `cli/src/hooks/use-send-message.ts` (6 matching lines):
+```
+})
+        return
+      }
+
+      // Initialize timer for elapsed time tracking
+      const timerController = createSendMessageTimerController({
+        mainAgentTimer,
+        onTimerEvent,
+      })
+      setIsRetrying(false)
+
+      // The reply's id now, so its quick status line is asked for at the
+      // press, as on Desktop, and can land while the send is still prepared.
+      const aiMessageId = generateAiMessageId()
+      const quickStatusWords = quickStatusPrompt({
+        content,
+        byok: shouldUseByok,
+        sponsored: Boolean(sponsored),
+        wake: Boolean(wake),
+      })
+      if (quickStatusWords) {
+        void requestQuickStatus({
+          messageId: aiMessageId,
+          prompt: quickStatusWords,
+          model: getSelectedFreebuffModel(),
+…
+// Not prepared as the user's message: that would take their draft's
+        // attachments and bash output, and attach any image path the log names.
+        setMessages((prev) => [...prev, wake.anchor])
+        userMessageId = wake.anchor.id
+        messageContent = undefined
+        bashContextForPrompt = undefined
+        finalContent = content
+      } else {
+        const firstPrompt = !useChatStore
+          .getState()
+          .messages.some((m) => m.variant === 'user')
+        try {
+          const prepared = await prepareUserMessage({
+            content,
+            postUserMessage,
+            attachments,
+            signal: abortController.signal,
+          })
+          userMessageId = prepared.userMessageId
+          messageContent = prepared.messageContent
+          bashContextForPrompt = prepared.bashContextForPrompt
+          finalContent = prepared.finalContent
+        } catch (error) {
+          if (releaseIfStopped()) return
+          logger.error(
+            { error },
+            '[send-message] prepareUserMessage failed with exception',
+          )
+          setMessages((prev) => [
+            ...prev,
+            createErrorChatMessage(
+```
+- File `cli/src/utils/__tests__/sponsored-instant-setup.test.ts` (6 matching lines):
+```
+})
+
+  test('an email the terminal could act on is never offered', async () => {
+    const h = harness([grant({ email: 'ada\u001b[31m@example.com' })])
+    expect(await h.step.prepare(signal())).toBeNull()
+    expect(h.outcomes).toEqual([
+      { outcome: 'not_offered', reason: 'grant_mismatch' },
+    ])
+  })
+
+  test('the Yes POSTs and answers the key; the log carries no email, assertion or key', async () => {
+    const h = harness([grant()])
+    const prepared = await h.step.prepare(signal())
+    expect(prepared?.email).toBe(EMAIL)
+    // Nothing reaches the advertiser before the Yes.
+    expect(h.sent).toEqual([])
+    expect((await prepared!.finish(signal()))?.apiKey).toBe(KEY)
+    expect(h.sent).toEqual([{ url: ENDPOINT, body: { assertion: ASSERTION } }])
+    expect(h.outcomes).toEqual([
+      { outcome: 'offered' },
+      { outcome: 'connected', account: 'created', preApproved: false },
+    ])
+    const logged = JSON.stringify(h.outcomes)
+    for (const secret of [EMAIL, ASSERTION, KEY])
+      expect(logged).not.toContain(secret)
+
+    const pre = harness([grant()])
+    const prePrepared = await pre.step.prepare(signal())
+    expect(
+```
+- File `common/src/sites/publish.ts` (6 matching lines):
+```
+})
+    if (refused)
+      throw new SitesClientError(
+        400,
+        refused.error,
+        refused.message ?? 'The Sites request failed.',
+        typeof refused.serverCode === 'string' ? refused.serverCode : undefined,
+      )
+    return value as T
+  }
+  try {
+    options.onEvent({ type: 'stage', stage: 'building' })
+    const prepared = await options.prepare()
+    let manifestPath = prepared.manifestPath
+    if (prepared.kind === 'next')
+      manifestPath = (
+        await call<{ manifestPath: string }>('sites_prepare_next', {})
+      ).manifestPath
+    if (!manifestPath) return fail('The build did not produce a deployment.', 'build_failed')
+
+    options.onEvent({ type: 'stage', stage: 'deploying' })
+    let siteId = options.siteId
+    if (!siteId) {
+      siteId = id()
+      const name =
+        sitePublishName(options.siteName ?? prepared.name) ?? 'My site'
+      await call('sites_create', { siteId, name })
+```
+- File `common/src/ads/sponsored-run-credentials.ts` (5 matching lines):
+```
+}
+
+const CUT_MARKER_PATTERN = new RegExp(
+  `(${SPONSORED_OUTPUT_CUT_MARKERS.map((marker) =>
+    marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+  ).join('|')})`,
+)
+
+function redactTextWithPrepared(
+  text: string,
+  prepared: readonly PreparedSecret[],
+): string {
+  if (prepared.length === 0 || text.length === 0) return text
+  // Odd indexes are the markers themselves (the split pattern captures).
+  const parts = text.split(CUT_MARKER_PATTERN)
+  const last = parts.length - 1
+  return parts
+    .map((part, index) => {
+      if (index % 2 === 1) return part
+      const trailingMin = index < last ? FRAGMENT_MIN : EDGE_FRAGMENT_MIN
+      const leadingMin = index > 0 ? FRAGMENT_MIN : EDGE_FRAGMENT_MIN
+      return redactWhole(part, prepared, trailingMin, leadingMin)
+    })
+    .join('')
+}
+
+/**
+ * `text` with every secret redacted, including the pieces of any spelling of
+ * one that an output cut split in two.
+ */
+export function redactSponsoredCredentialText(
+  text: string,
+  secrets: readonly SponsoredRedactableSecret[],
+): string {
+…
+* output. An array or object nested deeper than the walk reads is replaced by
+ * {@link SPONSORED_CREDENTIAL_TOO_DEEP} whole. Anything else that is not a
+ * string, array or plain object is returned as it is.
+ */
+export function redactSponsoredCredentialDeep<T>(
+  value: T,
+  secrets: readonly SponsoredRedactableSecret[],
+): T {
+  const usable = secrets.filter(
+    (secret) => sponsoredCredentialValueProblem(secret.value) === null,
+  )
+  if (usable.length === 0) return value
+  const prepared = prepare(usable)
+  const walk = (node: unknown, depth: number): unknown => {
+    if (typeof node === 'string') return redactTextWithPrepared(node, prepared)
+    if (node === null || typeof node !== 'object') return node
+    if (depth > REDACT_MAX_DEPTH) return SPONSORED_CREDENTIAL_TOO_DEEP
+    if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1))
+    const proto = Object.getPrototypeOf(node)
+    if (proto !== Object.prototype && proto !== null) return node
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(node as Record<string, unknown>)) {
+      out[redactTextWithPrepared(key, prepared)] = walk(item, depth + 1)
+    }
+    return out
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/desktop-cloud/export-stream.test.ts`: "a slow export sends progress before the receipt and preserves binary data across arbitrary splits"; "a late refusal retains the status and body, and a fast response stays unframed"; "cancelling while waiting releases the eventual archive without consuming it"; "invalid, truncated or unbounded receipts cannot turn a 202 into an archive"
+```
+import { expect, test } from 'bun:test'
+import {
+  CLOUD_EXPORT_STREAM,
+  readCloudExport,
+  streamSlowExport,
+} from './export-stream'
+import { CLOUD_EXPORT_HEADERS } from './handback'
+function pending<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+test('a slow export sends progress before the receipt and preserves binary data across arbitrary splits', async () => {
+  const archive = new Uint8Array([31, 139, 0, 10, 255])
+  const prepared = pending<Response>()
+  const response = await streamSlowExport(prepared.promise, 2)
+  const reader = response.body!.getReader()
+  for (let i = 0; i < 2; i++)
+    expect((await reader.read()).value).toEqual(new Uint8Array([10]))
+  prepared.resolve(
+    new Response(archive, {
+      headers: {
+        [CLOUD_EXPORT_HEADERS.runId]: 'current',
+        [CLOUD_EXPORT_HEADERS.sha256]: 'f'.repeat(64),
+        [CLOUD_EXPORT_HEADERS.bytes]: String(archive.length),
+      },
+    }),
+  )
+  const parts = []
+  for (;;) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    parts.push(chunk.value)
+  }
+  const bytes = Buffer.concat([Buffer.from('\n\n'), ...parts])
+  // A packet can end inside the JSON, and the next one can include gzip bytes.
+  const packets = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, 9))
+      controller.enqueue(bytes.subarray(9))
+      controller.close()
+    },
+  })
+  const decoded = await readCloudExport(new Response(packets, response))
+  expect(decoded.headers.get(CLOUD_EXPORT_HEADERS.runId)).toBe('current')
+  expect(decoded.headers.get(CLOUD_EXPORT_HEADERS.sha256)).toBe('f'.repeat(64))
+  expect(decoded.headers.get(CLOUD_EXPORT_HEADERS.bytes)).toBe(
+    String(archive.length),
+  )
+  expect(new Uint8Array(await decoded.arrayBuffer())).toEqual(archive)
+})
+test('a late refusal retains the status and body, and a fast response stays unframed', async () => {
+  const 
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/desktop-cloud/export-stream.ts b/common/src/desktop-cloud/export-stream.ts
+new file mode 100644
+index 000000000..5ab6a9ce1
+--- /dev/null
++++ b/common/src/desktop-cloud/export-stream.ts
+@@ -0,0 +1,158 @@
++import { z } from 'zod/v4'
++
++import { CLOUD_EXPORT_HEADERS as headers } from './handback'
++
++// Only clients that request this type can receive it. While the VM prepares the
++// archive, each LF keeps the connection open. The first nonempty line carries
++// the final status and receipt. Everything after its LF is the original body.
++export const CLOUD_EXPORT_STREAM = 'application/vnd.freebuff.export-stream.v1'
++
++const receipt = z.discriminatedUnion('ok', [
++  z.object({
++    ok: z.literal(true),
++    status: z.literal(200),
++    runId: z.string().max(120),
++    sha256: z.string().regex(/^[a-f0-9]{64}$/),
++    bytes: z.string().regex(/^[1-9][0-9]{0,15}$/),
++  }),
++  z.object({
++    ok: z.literal(false),
++    status: z.number().int().min(400).max(599),
++  }),
++])
++
++/** Preserve the ordinary HTTP response for fast exports, including refusals. */
++export async function streamSlowExport(
++  result: Promise<Response>,
++  intervalMs = 15_000,
++): Promise<Response> {
++  let timer: ReturnType<typeof setTimeout> | undefined
++  const wait = () =>
++    Promise.race([
++      result,
++      new Promise<null>((resolve) => {
++        timer = setTimeout(() => resolve(null), intervalMs)
++      }),
++    ]).finally(() => clearTimeout(timer))
++  const ready = await wait()
++  if (ready) return ready
++
++  const pulse = new Uint8Array([10])
++  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
++  let cancelled = false
++  const body = new ReadableStream<Uint8Array>({
++    start(controller) {
++      controller.enqueue(pulse)
++    },
++    async pull(controller) {
++      if (!reader) {
++        const response = await wait()
++        if (cancelled) return
++        if (!response) return controller.enqueue(pulse)
++        if (!response.body)
++          throw new Error('Missing Cloud export response body')
++        reader = response.body.getReader()
++        const { status, ok } = response
++        const line = ok
++          ? {
++              ok,
++              status,
++              runId: response.headers.get(headers.runId),
++              sha256: response.headers.get(headers.sha256),
++              bytes: response.headers.get(headers.bytes),
++            }
++          : { ok, status }
++        controller.enqueue(
++          new TextEncoder().encode(JSON.stringify(line) + '\n'),
++        )
++        return
++      }
++      const chunk = await reader.read()
++      if (cancelled) return
++      if (chunk.done) controller.close()
++      else controller.enqueue(chunk.value)
++    },
++    async cancel(reason) {
++      cancelled = true
++      clearTimeout(timer)
++      if (reader) {
++        await reader.cancel(reason)
++        return
++      }
++      // The client can leave before the VM is ready. Release the eventual
++      // archive and its I/O fence even when no one ever reads the first byte.
++      void result
++        .then((response) => response.body?.cancel(reason))
++        .catch(() => {})
++    },
++  })
++  return new Response(body, {
++    status: 202,
++    headers: {
++      'Content-Type': CLOUD_EXPORT_STREAM,
++      'Cache-Control': 'private, no-store, no-transform',
++    },
++  })
++}
++
++/** Read only the prefix. Network chunks can split the receipt or contain the
++ * first archive bytes alongside it. The normal size and hash checks still run. */
++export async function readCloudExport(response: Response): Promise<Response> {
++  if (
++    response.status !== 202 ||
++    response.headers.get('content-type') !== CLOUD_EXPORT_STREAM
++  )
++    return response
++  if (!response.body) throw new Error('Missing Cloud export stream')
++  const reader = response.body.getReader()
++  const prefix = new Uint8Array(4096)
++  let used = 0
++  try {
++    for (;;) {
++      const chunk = await reader.read()
++      if (chunk.done) throw new Error('Cloud export ended before the receipt')
++      const data = chunk.value
++      for (let i = 0; i < data.length; i++) {
++        if (used === prefix.length)
++          throw new Error('Cloud export receipt too large')
++        if (data[i] !== 10) {
++          prefix[used++] = data[i]!
++          continue
++        }
++        if (!used) continue
++        let meta: z.infer<typeof receipt>
++        try {
++          meta = receipt.parse(
++            JSON.parse(new TextDecoder().decode(prefix.subarray(0, used))),
++          )
++        } catch {
++          throw new Error('Invalid Cloud export receipt')
++        }
++        const result = new Headers()
++        if (meta.ok) {
++          result.set(headers.runId, meta.runId)
++          result.set(headers.sha256, meta.sha256)
++          result.set(headers.bytes, meta.bytes)
++        }
++        const first = data.subarray(i + 1)
++        const body = new ReadableStream<Uint8Array>({
++          start(controller) {
++            if (first.length) controller.enqueue(first)
++          },
++          async pull(controller) {
++            const next = await reader.read()
++            if (next.done) controller.close()
++            else controller.enqueue(next.value)
++          },
++          cancel(reason) {
++            return reader.cancel(reason)
++          },
++        })
++        return new Response(body, { status: meta.status, headers: result })
++      }
++    }
++  } catch (error) {
++    await reader.cancel(error).catch(() => {})
++    throw error
++  }
++}
+
+```
