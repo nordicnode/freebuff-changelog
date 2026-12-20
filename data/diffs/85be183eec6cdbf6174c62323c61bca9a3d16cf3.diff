@@ -1,0 +1,365 @@
+diff --git a/common/src/sites/__tests__/next-prepare.test.ts b/common/src/sites/__tests__/next-prepare.test.ts
+index 9714dc491..d667619bb 100644
+--- a/common/src/sites/__tests__/next-prepare.test.ts
++++ b/common/src/sites/__tests__/next-prepare.test.ts
+@@ -1,86 +1,87 @@
+ import { afterEach, expect, test } from 'bun:test'
+ import { createHash } from 'node:crypto'
+ import {
+   mkdir,
+   mkdtemp,
+   readFile,
+   rename,
+   rm,
+   symlink,
+   writeFile,
+ } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { delimiter, join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
++import { SITE_MAX_INLINE_BYTES } from '../assets'
+ import { SitesClient } from '../client'
+ import { bundleSite } from '../local-files'
+ import { withNodeStdinProbe } from './node-transport-fixture'
+ import {
+   NEXT_ADAPTER_VERSION,
+   NEXT_WRANGLER_VERSION,
+   nextInstallInvocation,
+   nextPreparationEnvironment,
+   prepareNextSite,
+   stopPreparation,
+ } from '../next-prepare'
+ 
+ const roots: string[] = []
+ afterEach(async () => {
+   await Promise.all(
+     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+   )
+ })
+ 
+ test('Windows package shims use only fixed install words while native builds remain direct', () => {
+   for (const manager of ['npm', 'pnpm', 'yarn']) {
+     const windows = nextInstallInvocation(manager, 'win32')
+     const posix = nextInstallInvocation(manager, 'linux')
+     expect(windows.command).toBe('cmd.exe')
+     expect(windows.args.slice(0, 3)).toEqual(['/d', '/s', '/c'])
+     expect(windows.args[3]).toBe(`${manager}.cmd ${posix.args.join(' ')}`)
+     expect(windows.args[3]).toMatch(/^[A-Za-z0-9@/_. -]+$/)
+     expect(windows.windowsVerbatimArguments).toBe(true)
+     expect(posix.command).toBe(manager)
+     expect(posix.windowsVerbatimArguments).toBe(false)
+     expect(posix.args.slice(-2)).toEqual([
+       `@opennextjs/cloudflare@${NEXT_ADAPTER_VERSION}`,
+       `wrangler@${NEXT_WRANGLER_VERSION}`,
+     ])
+   }
+   expect(nextInstallInvocation('bun', 'win32')).toEqual(
+     nextInstallInvocation('bun', 'linux'),
+   )
+   expect(() => nextInstallInvocation('npm & whoami', 'win32')).toThrow(
+     'Unsupported package manager',
+   )
+   expect(() => nextInstallInvocation('C:\\tools\\npm.cmd', 'win32')).toThrow(
+     'Unsupported package manager',
+   )
+ })
+ 
+-async function fixture({ previewSeedExit = 0 } = {}) {
++async function fixture({ previewSeedExit = 0, largeWorker = false } = {}) {
+   const root = await mkdtemp(join(tmpdir(), 'next-prepare-'))
+   roots.push(root)
+   await writeFile(
+     join(root, 'package.json'),
+     JSON.stringify({
+       name: 'app',
+       dependencies: { next: '16.4.1' },
+       scripts: { build: 'next build' },
+     }),
+   )
+   await writeFile(
+     join(root, 'next.config.ts'),
+     'export default { trailingSlash: true }\n',
+   )
+   await writeFile(join(root, 'wrangler.toml'), 'name = "existing-deployment"\n')
+   for (const [name, version] of [
+     ['next', '16.4.1'],
+     ['@opennextjs/cloudflare', NEXT_ADAPTER_VERSION],
+     ['wrangler', NEXT_WRANGLER_VERSION],
+   ]) {
+     const directory = join(root, 'node_modules', name)
+     await mkdir(directory, { recursive: true })
+     await writeFile(
+       join(directory, 'package.json'),
+       JSON.stringify({
+@@ -101,105 +102,127 @@ async function fixture({ previewSeedExit = 0 } = {}) {
+   await writeFile(
+     join(adapter, 'index.js'),
+     `
+     import {mkdir,writeFile} from 'node:fs/promises';
+     import {existsSync} from 'node:fs';
+     import {pathToFileURL} from 'node:url';
+     if(process.argv.includes('populateCache')) process.exit(${previewSeedExit});
+     // Like the pinned OpenNext adapter, require a config in the app directory.
+     if(!existsSync('next.config.ts')) await import(pathToFileURL('next.config.mjs').href);
+     for(const path of ['.next','.open-next/assets/_next/static','.open-next/cache/build-123','.open-next/cache/__fetch/build-123']) await mkdir(path,{recursive:true});
+     await writeFile('.next/BUILD_ID','build-123');
+     await writeFile('.next/prerender-manifest.json',JSON.stringify({preview:{previewModeId:'a'.repeat(32)}}));
+     await writeFile('.open-next/worker.js','export default {fetch:()=>new Response("Next")}; export class DOQueueHandler{}; export class DOShardedTagCache{};');
+     await writeFile('.open-next/assets/_next/static/app.js','console.log("public")');
+     await writeFile('.open-next/assets/_next/static/app.js.map','private source map');
+     await writeFile('.open-next/cache/build-123/index.cache','{"html":"private prerender"}');
+     await writeFile('.open-next/cache/__fetch/build-123/fetch-key','{"data":"private fetch cache"}');
+     console.log('build log stays local');
+   `,
+   )
+   const wrangler = join(root, 'node_modules/wrangler/bin')
+   await mkdir(wrangler, { recursive: true })
+   await writeFile(
+     join(wrangler, 'wrangler.js'),
+     `
+-    import {mkdir,copyFile,readFile} from 'node:fs/promises';
++    import {mkdir,copyFile,readFile,writeFile} from 'node:fs/promises';
+     if(!process.argv.includes('--dry-run')) process.exit(9);
+     const out=process.argv[process.argv.indexOf('--outdir')+1];
+     await mkdir(out,{recursive:true});
+     const config=JSON.parse(await readFile(process.argv[process.argv.indexOf('--config')+1],'utf8'));
+-    await copyFile(config.main,out+'/deploy-entry.js');
++    // The ordinary Worker fits with either the rules or the private cache alone.
++    if (${largeWorker} && !process.argv.includes('--minify')) {
++      const code = await readFile(config.main,'utf8');
++      await writeFile(out+'/deploy-entry.js',code.padEnd(${SITE_MAX_INLINE_BYTES} - 96));
++    } else await copyFile(config.main,out+'/deploy-entry.js');
+   `,
+   )
+   return root
+ }
+ 
+ test.skipIf(process.platform === 'win32')(
+   'large Next preparation programs execute through stdin instead of the Windows-limited command line',
+   async () => {
+     const root = await fixture()
+     const { result, records } = await withNodeStdinProbe(root, () =>
+       prepareNextSite(root, '.', undefined, { realtime: true }),
+     )
+     expect(records).toHaveLength(1)
+     expect(records[0].bytes).toBeGreaterThan(32767)
+     expect(records[0].args).toEqual(['--input-type=module', '-'])
+     expect((await bundleSite(root, result.manifestPath)).realtime).toBe(true)
+   },
+ )
+ 
+ test('Publish includes the project OpenNext config under strict TypeScript settings', async () => {
+   const root = await fixture()
+   const config = join(root, 'open-next.config.ts')
+   await writeFile(config, 'export default { default: {} }')
+   await prepareNextSite(root, '.', undefined, { forPublish: true })
+ 
+   // Next checks the generated wrapper along with the project's own .ts files.
+   const ts = await import('typescript')
+   const adapter = join(root, 'adapter.d.ts')
+   await writeFile(
+     adapter,
+     "declare module '@opennextjs/cloudflare'; declare module '@opennextjs/cloudflare/*';",
+   )
+   const program = ts.createProgram(
+     [join(root, 'freebuff.open-next.config.ts'), adapter],
+     {
+       module: ts.ModuleKind.ESNext,
+       moduleResolution: ts.ModuleResolutionKind.Bundler,
+       noEmit: true,
+       strict: true,
+       noPropertyAccessFromIndexSignature: true,
+       lib: ['lib.es5.d.ts'],
+       types: [],
+       skipLibCheck: true,
+     },
+   )
+   expect(program.getSourceFile(config)).toBeDefined()
+   expect(program.getSemanticDiagnostics().map((d) => d.messageText)).toEqual([])
+ })
+ 
++test('Publish fits the Worker and private Next.js cache together without dropping entries', async () => {
++  const root = await fixture({ largeWorker: true })
++  const result = await prepareNextSite(root, '.', undefined, { forPublish: true })
++  const bundle = await bundleSite(root, result.manifestPath)
++  expect(bundle.modules.map((m) => m.name)).toEqual(['deploy-entry.js'])
++  const entries = bundle.cache?.map((entry) =>
++    Buffer.from(entry.contentBase64, 'base64').toString(),
++  )
++  expect(entries?.sort()).toEqual([
++    '{"data":"private fetch cache"}',
++    '{"html":"private prerender"}',
++  ])
++  expect(bundle.assets?.map((asset) => asset.path)).toEqual([
++    '/_headers',
++    '/_next/static/app.js',
++  ])
++})
++
+ test('a Next app using framework defaults can publish without keeping a config file', async () => {
+   const root = await fixture()
+   await rm(join(root, 'next.config.ts'))
+   const result = await prepareNextSite(root, '.', undefined, { forPublish: true })
+   expect((await bundleSite(root, result.manifestPath)).runtime).toBe('opennext')
+   await expect(readFile(join(root, 'next.config.mjs'))).rejects.toMatchObject({
+     code: 'ENOENT',
+   })
+ })
+ 
+ test('prepares the same private cache and public artifact contract without replacing user configs', async () => {
+   const root = await fixture()
+   const result = await prepareNextSite(root)
+   expect(result.runtime).toBe('opennext')
+   expect(await readFile(join(root, 'next.config.ts'), 'utf8')).toBe(
+     'export default { trailingSlash: true }\n',
+   )
+   expect(await readFile(join(root, 'wrangler.toml'), 'utf8')).toBe(
+     'name = "existing-deployment"\n',
+   )
+   expect(await readFile(join(root, result.logPath), 'utf8')).toContain(
+     'build log stays local',
+   )
+   const bundle = await bundleSite(root, result.manifestPath)
+   expect(bundle.runtime).toBe('opennext')
+diff --git a/common/src/sites/next-prepare.ts b/common/src/sites/next-prepare.ts
+index 2a463922a..e1faf668a 100644
+--- a/common/src/sites/next-prepare.ts
++++ b/common/src/sites/next-prepare.ts
+@@ -1,25 +1,26 @@
++import { SITE_ASSET_CONFIG_PATHS, SITE_MAX_INLINE_BYTES } from './assets'
+ import { SITE_BUILD_DIRECTORY } from './build-directory'
+ import { SitesClientError } from './errors'
+ import {
+   REALTIME_LOCAL_BINDING,
+   realtimePreparationFiles,
+ } from './realtime-prepare'
+ import { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+ 
+ /** Keep this adapter/Wrangler pair together: the generated cache format is versioned. */
+ export { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+ /** How long one preparation may run: install, Next.js build, OpenNext, Wrangler's dry run. */
+ export const NEXT_PREPARE_MS = 15 * 60 * 1000
+ export const NEXT_RESULT_PREFIX = 'FREEBUFF_NEXT_RESULT:'
+ export const NEXT_ERROR_PREFIX = 'FREEBUFF_NEXT_ERROR:'
+ export type NextPreparationResult = {
+   manifestPath: string
+   localWranglerConfigPath: string
+   logPath: string
+   runtime: 'opennext'
+   nextVersion: string
+   adapterVersion: string
+   realtimeWranglerConfigPath?: string
+ }
+ 
+ /** Only fixed package-manager commands enter cmd.exe; project paths never do. */
+@@ -579,80 +580,100 @@ ${SITE_BUILD_DIRECTORY}
+   const buildId=(await readFile(join(project,'.next/BUILD_ID'),'utf8')).trim();
+   const previewModeId=(await json(join(project,'.next/prerender-manifest.json'))).preview?.previewModeId;
+   if(!/^[A-Za-z0-9_-]{1,200}$/.test(buildId)||typeof previewModeId!=='string'||!/^[a-f0-9]{32}$/.test(previewModeId))throw safeError('Next.js did not produce valid revalidation metadata.');
+   // Worker-first routing must preserve OpenNext's ordinary asset-first semantics.
+   // Ask ASSETS first so native redirects, headers and HTML normalization work.
+   // Only an unmatched asset 404 falls through to Next; no SPA fallback is set.
+   const nextWorker = JSON.stringify(slash(relative(out, join(project, '.open-next', 'worker.js'))));
+   const entry = (local) => [
+     'import next from ' + nextWorker + ';',
+     'const assets = new Set(' + JSON.stringify(assets.filter((path) => !['/_headers','/_redirects'].includes(path))) + ');',
+     'const nextMetadata='+JSON.stringify({buildId,previewModeId})+';',
+     'const environments=new WeakMap();',
+     'function runtimeEnv(env,ctx){let target=environments.get(env);if(!target){const queue=env.NEXT_CACHE_DO_QUEUE;target={...env,NEXT_CACHE_DO_QUEUE:{idFromName(name){return queue.idFromName(name)},get(id,options){const stub=queue.get(id,options);return {revalidate(message){return stub.revalidate({...message,freebuffNext:nextMetadata})}}}}};environments.set(env,target)}'+(local?'target.WORKER_SELF_REFERENCE=ctx.exports.default;':'')+'return target}',
+     'export default {async fetch(request,env,ctx){',
+     'const url=new URL(request.url);',
+     'let pathname;try{pathname=decodeURI(url.pathname)}catch{return new Response("Bad request",{status:400})}',
+     'if(request.method==="GET"||request.method==="HEAD"){const asset=await env.ASSETS.fetch(request);if(asset.status!==404||assets.has(pathname))return asset;await asset.body?.cancel()}',
+     'return next.fetch(request,runtimeEnv(env,ctx),ctx);}};',
+   ].join('\n');
+   await writeFile(join(out,'entry.js'),entry(true)+'\nexport {DOQueueHandler,DOShardedTagCache} from ' + nextWorker + ';\n');
+   await writeFile(join(out,'deploy-entry.js'),entry(false));
+   // Point the final local preview at the exact staged assets sent to Sites.
+   localConfig.assets.directory = buildDirectory + '/assets';
+   await generated('freebuff.wrangler.jsonc',JSON.stringify(localConfig,null,2)+'\n');
+   const workerDir = join(out,'worker');
+-  await rm(workerDir,{recursive:true,force:true});
+   stage = 'validating and bundling the Worker with Wrangler';
+   const wranglerCli = join(packageRoot('wrangler'),'bin/wrangler.js');
+   const deployConfig={...localConfig,main:join(out,'deploy-entry.js'),assets:{...localConfig.assets,directory:publicDir},compatibility_flags:hostedFlags};
+   delete deployConfig.durable_objects;delete deployConfig.migrations;
+   const deployConfigPath=join(out,'deploy.wrangler.json');
+   await writeFile(deployConfigPath,JSON.stringify(deployConfig,null,2));
+-  await runSelf([wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir]);
+-  const modules = [];
+-  await walk(workerDir,async (path,name) => {
+-    if (name.endsWith('.map') || name === 'README.md') return;
+-    const type = ['.js','.mjs'].includes(extname(name)) ? 'esm' : extname(name) === '.wasm' ? 'wasm' : ['.txt','.json','.html'].includes(extname(name)) ? 'text' : null;
+-    if (!type) throw safeError('Wrangler produced an unsupported Worker module. Inspect the local build log.');
+-    modules.push({name,type,path:'worker/'+name});
+-  });
+-  if (!modules.some((module) => module.name === 'deploy-entry.js')) throw safeError('Wrangler did not produce the expected Worker entrypoint.');
++  const bundleWorker = async (minify) => {
++    await rm(workerDir,{recursive:true,force:true});
++    await runSelf([wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir,...(minify ? ['--minify'] : [])]);
++    const modules = [];
++    await walk(workerDir,async (path,name) => {
++      if (name.endsWith('.map') || name === 'README.md') return;
++      const type = ['.js','.mjs'].includes(extname(name)) ? 'esm' : extname(name) === '.wasm' ? 'wasm' : ['.txt','.json','.html'].includes(extname(name)) ? 'text' : null;
++      if (!type) throw safeError('Wrangler produced an unsupported Worker module. Inspect the local build log.');
++      modules.push({name,type,path:'worker/'+name});
++    });
++    if (!modules.some((module) => module.name === 'deploy-entry.js')) throw safeError('Wrangler did not produce the expected Worker entrypoint.');
++    return modules;
++  };
++  let modules = await bundleWorker(false);
+   const cacheDir = join(out,'cache');
+   await rm(cacheDir,{recursive:true,force:true});
+   await mkdir(cacheDir);
+   const cache = [];
+   const openNextCacheDir = join(project,'.open-next/cache');
+   if (await exists(openNextCacheDir)) {
+     await walk(openNextCacheDir,async (path,name) => {
+       const parts=name.split('/'), isFetch=parts[0]==='__fetch';
+       if(isFetch) parts.shift();
+       const buildId=parts.shift();
+       if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
+       const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
+       const hash=createHash('sha256').update(route).digest('hex');
+       const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
+       const file=cache.length+'.json';
+       await copyFile(path,join(cacheDir,file));
+       cache.push({key,path:'cache/'+file});
+     });
+   }
++  // Only repeat the local dry run when smaller JS could fit this Publish.
++  // Public files can be staged separately. Rules and private cache cannot.
++  if (input.forPublish) {
++    let remaining = ${SITE_MAX_INLINE_BYTES};
++    for (const path of ${JSON.stringify(SITE_ASSET_CONFIG_PATHS)}) {
++      if (assets.includes(path)) remaining -= (await lstat(join(publicDir,path))).size;
++    }
++    for (const file of cache) remaining -= (await lstat(join(out,file.path))).size;
++    let jsBytes = 0;
++    for (const file of modules) {
++      const size = (await lstat(join(out,file.path))).size;
++      if (file.type === 'esm') jsBytes += size;
++      else remaining -= size;
++    }
++    if (remaining > 0 && jsBytes > remaining) modules = await bundleWorker(true);
++  }
+   const manifest={runtime:'opennext',...(realtime?{realtime:true}:{}),entrypoint:'deploy-entry.js',compatibilityDate:localConfig.compatibility_date,compatibilityFlags:hostedFlags,modules,assetsDirectory:'assets',cache,spa:false};
+   await writeFile(join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
+   // Publish already has the private cache in the manifest. Only wrangler dev
+   // reads this second copy. On Bun, Miniflare's local R2 writes time out.
+   if (cache.length && !input.forPublish && !process.versions.bun) {
+     stage = 'seeding the local preview cache';
+     await runSelf([adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+   }
+   await log.close(); log=undefined;
+   process.stdout.write('FREEBUFF_NEXT_RESULT:'+JSON.stringify({runtime:'opennext',manifestPath:slash(relative(root,join(out,'manifest.json'))),localWranglerConfigPath:slash(relative(root,join(project,'freebuff.wrangler.jsonc'))),...(realtime?{realtimeWranglerConfigPath:slash(relative(root,join(project,'freebuff-realtime/wrangler.jsonc')))}:{}),logPath,nextVersion,adapterVersion:input.adapterVersion})+'\n');
+ } catch(error) {
+   // The message below sends people to this log, so the reason must be in it.
+   if(log) { try { await log.write('\nPreparation failed at '+stage+'\n'+(error?.stack||String(error))+'\n'); await log.close(); } catch {} }
+   const message=(error?.safe?error.message:'Next.js preparation failed while '+stage+'. Inspect '+logPath+' for the build error.').slice(0,4096);
+   const errorLine='FREEBUFF_NEXT_ERROR:'+message+'\n';
+   process.stderr.write(errorLine);
+   process.stdout.write(errorLine);
+   process.exitCode=1;
+ }
+ `
