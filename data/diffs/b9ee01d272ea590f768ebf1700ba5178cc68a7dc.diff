@@ -1,0 +1,321 @@
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+index a657ad3fe..75f4cffe9 100644
+--- a/common/src/sites/assets.ts
++++ b/common/src/sites/assets.ts
+@@ -1,40 +1,42 @@
+ import { createHash } from 'node:crypto'
+ 
+ /**
+  * Static asset limits of a Sites deployment. A deploy names its files by
+  * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+  * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+  * (docs/freebuff-sites-backend.md, "Deployment payload").
+  *
+  * The count and per-file size are Cloudflare's own limits for one Worker
+  * version's static assets on Workers Free (20,000 files, 25 MiB each).
+  */
+ export const SITE_MAX_ASSETS = 20_000
+ export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+ /** Worker modules, private cache records and inline files, decoded, in one deploy body. */
+ export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
++/** Bound the work a small compressed upload can ask of the Sites API. */
++export const SITE_UPLOAD_MAX_EXPANSION = 32
+ /** Whole pages and scripts the server can require in the inline body. */
+ export const SITE_MAX_INLINE_CONTENT_BYTES = 8 * 1024 * 1024
+ /** Worker modules after gzip: Cloudflare's Worker size limit. */
+ export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
+ /** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
+ export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
+ /** What a client packs into one request; a larger file goes alone. */
+ export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
+ export const SITE_UPLOAD_CHUNK_FILES = 1_000
+ /**
+  * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
+  * with one VM command that carries their paths, and Linux caps one argument
+  * at 128 KiB.
+  */
+ export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
+ 
+ export const SITE_TOO_MANY_FILES_MESSAGE =
+   'A site may contain at most 20,000 files.'
+ export const SITE_FILE_TOO_LARGE_MESSAGE =
+   'Each site file may be at most 25 MiB.'
+ export const siteFileTooLargeMessage = (path: string) =>
+   `Each site file may be at most 25 MiB: ${path}`
+ export const SITE_INLINE_TOO_LARGE_MESSAGE =
+   'Worker code and Next.js cache files may total at most 32 MiB.'
+ export const SITE_WORKER_TOO_LARGE_MESSAGE =
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 39f53af38..5b312d79b 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -1,34 +1,36 @@
+ import { AsyncLocalStorage } from 'node:async_hooks'
+ import { randomUUID } from 'node:crypto'
+ import { z } from 'zod/v4'
++import { gzipOnePass } from '../util/zlib-one-pass'
+ import {
+   isSiteAssetConfig,
+   sha256Hex,
+   SITE_FILE_CHANGED_MESSAGE,
+   SITE_INLINE_TOO_LARGE_MESSAGE,
+   SITE_MAX_INLINE_BYTES,
++  SITE_UPLOAD_MAX_EXPANSION,
+   siteUploadChunks,
+   type SiteAssetEntry,
+ } from './assets'
+ import {
+   bundleSiteFiles,
+   readSiteFiles,
+   readSiteSecret,
+   type SiteBundle,
+ } from './local-files'
+ import { prepareNextSite } from './next-prepare'
+ import { prepareRealtimeSite } from './realtime-prepare'
+ import { SITE_ARGS } from './tools'
+ 
+ import { shouldRetrySitesGet, SitesClientError } from './errors'
+ export { SitesClientError } from './errors'
+ // The SAME objects the tools publish as their input schemas, so a constraint
+ // cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+ const uuid = SITE_ARGS.siteId
+ const environment = SITE_ARGS.environment
+ const key = SITE_ARGS.requestId
+ const name = SITE_ARGS.bindingName
+ const target = z.object({ siteId: uuid, environment })
+ const invalid = (message: string) =>
+   new SitesClientError(400, 'invalid_site_request', message)
+ 
+@@ -79,60 +81,74 @@ function rejectedArguments(error: z.ZodError): string {
+ /**
+  * Run workspace preparation (bundling, reading a secret file, a framework
+  * build) so that a Zod failure INSIDE it is never reported as a bad argument.
+  *
+  * Cloud's bundler parsed its VM script's refusal as `undefined`, and the
+  * root-level issue read as "Sites rejected these arguments: invalid_type", so
+  * models and people kept retrying an argument-perfect call (2026-11).
+  */
+ async function preparing<T>(
+   work: () => Promise<T>,
+   message = 'Could not read the site files in this workspace. Rebuild the site, then check the deploy manifest and the files it lists.',
+ ): Promise<T> {
+   try {
+     return await work()
+   } catch (error) {
+     if (error instanceof z.ZodError) throw invalid(message)
+     throw error
+   }
+ }
+ /**
+  * Send up to this much static content whole when the complete deploy fits
+  * inline. Otherwise check which files hosting lacks and upload only those.
+  */
+ export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
+ 
++const LARGE_UPLOAD_BYTES = 1024 * 1024
++
++// Large modules and static files cross the uplink as base64 JSON. Keep the
++// same JSON for hashing and for backends that only accept plain uploads.
++async function compressUpload(json: string) {
++  const bytes = Buffer.byteLength(json)
++  if (bytes < LARGE_UPLOAD_BYTES) return
++  // Bun's level 1 barely shrinks base64 of already compressed media.
++  const wire = await gzipOnePass(Buffer.from(json), { level: 2 })
++  return wire.length < bytes && wire.length * SITE_UPLOAD_MAX_EXPANSION >= bytes
++    ? wire
++    : undefined
++}
++
+ // The final deploy can carry more bytes than a separate asset upload.
+ // Give large bodies the same time on a slow uplink, without replaying a
+ // mutation whose response never arrived.
+ export function siteRequestTimeoutMs(path: string, method: string, body?: string) {
+   const upload =
+     method === 'POST' &&
+     (path.endsWith('/assets/upload') ||
+       (path.endsWith('/deployments') &&
+         body !== undefined &&
+-        Buffer.byteLength(body) >= 1024 * 1024))
++        Buffer.byteLength(body) >= LARGE_UPLOAD_BYTES))
+   return upload ? 5 * 60_000 : 120_000
+ }
+ 
+ /** Upload attempts per request, for a busy, rate-limited or dropped one. */
+ const UPLOAD_ATTEMPTS = 4
+ const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+ /** A rate-limit wait longer than this fails the deploy instead. */
+ const MAX_UPLOAD_WAIT_MS = 60_000
+ // A usage check can defer a publish for a minute plus up to a minute of
+ // per-owner jitter. Only extend the wait for that explicit pre-write refusal
+ // when the caller can still cancel. Never retry an ambiguous write.
+ function maxRetryWaitMs(status: number, code?: string, signal?: AbortSignal) {
+   return signal && status === 503 && code === 'sites_usage_unavailable'
+     ? 120_000
+     : MAX_UPLOAD_WAIT_MS
+ }
+ const DEFAULT_GET_RETRY_DELAY_MS = 300
+ /**
+  * Server 503 error codes rejected before any route or provider write starts.
+  * Retrying them preserves the caller's Idempotency-Key without risking double
+  * mutations.
+  */
+ const PRE_MUTATION_RETRY_DELAYS_MS: Record<string, readonly number[]> = {
+   sites_usage_unavailable: [2_000],
+   sites_busy: [1_000, 3_000],
+@@ -208,77 +224,91 @@ export class SitesClient {
+       getRetryDelayMs?: number
+       preMutationRetryDelayMs?: number
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+     idempotencyKey?: string,
+     signal?: AbortSignal,
+     timeoutMs?: number,
+   ): Promise<unknown> {
+     const token = this.options.getToken()
+     if (!token)
+       throw new SitesClientError(
+         401,
+         'sites_sign_in_required',
+         'Sign in to Freebuff to view and deploy sites.',
+       )
+     if (signal?.aborted) throw callerAbortError(signal)
+     const canRetryGet = method === 'GET'
+     const retryDelayMs =
+       this.options.getRetryDelayMs ?? DEFAULT_GET_RETRY_DELAY_MS
+     let requestKey = idempotencyKey
+     let remainingUsageWaitMs = 0
++    let encoded: string | undefined
++    try {
++      encoded = body === undefined ? undefined : JSON.stringify(body)
++    } catch {
++      throw invalid(
++        'Could not prepare the Sites request. Check arguments and workspace files.',
++      )
++    }
++    let compressed =
++      method === 'POST' &&
++      encoded &&
++      (path.endsWith('/deployments') || path.endsWith('/assets/upload'))
++        ? await compressUpload(encoded).catch(() => undefined)
++        : undefined
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     for (let attempt = 0; ; attempt++) {
++      if (signal?.aborted) throw callerAbortError(signal)
+       this.requestGuard.getStore()?.()
+       let response: Response
+       try {
+-        const encoded = body === undefined ? undefined : JSON.stringify(body)
+         response = await (this.options.fetcher ?? fetch)(
+           `${this.options.host}/api/v1/sites${path}`,
+           {
+             method,
+             redirect: 'error',
+             signal: AbortSignal.any([
+               AbortSignal.timeout(
+                 timeoutMs ?? siteRequestTimeoutMs(path, method, encoded),
+               ),
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+-              'Content-Type': 'application/json',
++              'Content-Type': compressed ? 'application/gzip' : 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+                 ...this.context.getStore(),
+               }),
+               ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+             },
+-            body: encoded,
++            body: compressed ?? encoded,
+           },
+         )
+       } catch (error) {
+         if (signal?.aborted) throw callerAbortError(signal)
+         const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+         if (canRetryGet && attempt === 0 && !isTimeout) {
+           try {
+             await waitForRetry(retryDelayMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+           }
+         }
+         throw new SitesClientError(
+           502,
+           'sites_connection_failed',
+           'Couldn’t reach Sites. Check your connection and try again.',
+         )
+       }
+       if (
+         !response.ok &&
+         canRetryGet &&
+         attempt === 0 &&
+         !signal?.aborted &&
+         shouldRetrySitesGet(path, response, retryDelayMs)
+@@ -305,50 +335,61 @@ export class SitesClient {
+         data = (await response.json()) as {
+           message?: string
+           error?: string
+           operation?: unknown
+         }
+       } catch {
+         if (signal?.aborted) throw callerAbortError(signal)
+         if (response.ok) {
+           if (canRetryGet && attempt === 0) {
+             try {
+               await waitForRetry(retryDelayMs, signal)
+               continue
+             } catch {
+               if (signal?.aborted) throw callerAbortError(signal)
+             }
+           }
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+         data = {}
+       }
+       if (!response.ok && !data.operation) {
++        // The older API refuses this media type before parsing the body or
++        // reserving an operation. Never resend an ambiguous deployment.
++        if (
++          compressed &&
++          response.status === 415 &&
++          data.error === 'invalid_content_type'
++        ) {
++          compressed = undefined
++          attempt--
++          continue
++        }
+         const retryAfter = Number(response.headers.get('retry-after'))
+         const retryAfterMs =
+           Number.isFinite(retryAfter) && retryAfter > 0
+             ? retryAfter * 1000
+             : undefined
+         // The key names an earlier, different request, so Sites refused this one
+         // before starting it. Agents choose their own request ids and reuse them
+         // for the next change; for a deploy or publication change a new key runs
+         // the change that was asked for.
+         if (
+           data.error === 'idempotency_conflict' &&
+           idempotencyKey !== undefined &&
+           requestKey === idempotencyKey &&
+           CONVERGING_WRITE_PATH.test(path) &&
+           !signal?.aborted
+         ) {
+           requestKey = randomUUID()
+           continue
+         }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
