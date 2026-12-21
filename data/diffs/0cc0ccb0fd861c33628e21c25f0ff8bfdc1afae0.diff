@@ -1,0 +1,275 @@
+diff --git a/common/src/sites/__tests__/asset-upload.test.ts b/common/src/sites/__tests__/asset-upload.test.ts
+index a06391642..68756e9b1 100644
+--- a/common/src/sites/__tests__/asset-upload.test.ts
++++ b/common/src/sites/__tests__/asset-upload.test.ts
+@@ -1,37 +1,38 @@
+ import { afterEach, expect, test } from 'bun:test'
+ import { createHash } from 'node:crypto'
+ import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ 
+ import {
+   SITE_INLINE_TOO_LARGE_MESSAGE,
+   SITE_MAX_INLINE_BYTES,
+   SITE_UPLOAD_CHUNK_FILES,
+   SITE_UPLOAD_CHUNK_PATH_BYTES,
+   SITE_UPLOAD_TARGET_BYTES,
++  siteMissingAssetChunks,
+   siteUploadChunks,
+ } from '../assets'
+ import { siteRequestTimeoutMs, SitesClient } from '../client'
+ import { bundleSiteFiles } from '../local-files'
+ 
+ const MiB = 1024 * 1024
+ const siteId = 'fb44f955-0d10-4f7c-9415-b378c9a5c67c'
+ const roots: string[] = []
+ afterEach(async () => {
+   await Promise.all(
+     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+   )
+ })
+ const sha256 = (bytes: Buffer) =>
+   createHash('sha256').update(bytes).digest('hex')
+ 
+ /** A site whose public files are `files` (path → bytes). */
+ async function site(files: Record<string, Buffer>) {
+   const root = await mkdtemp(join(tmpdir(), 'site-assets-'))
+   roots.push(root)
+   await writeFile(join(root, 'worker.js'), 'export default {}')
+   await writeFile(
+     join(root, 'manifest.json'),
+     JSON.stringify({
+       entrypoint: 'worker.js',
+@@ -280,50 +281,73 @@ test('a backend without uploads gets the site whole; a briefly rate-limited uplo
+   expect(old.calls[1].body.assets[0].contentBase64).toBeDefined()
+ 
+   let refused = false
+   const limited = hosting((call) => {
+     if (call.path === '/assets')
+       return Response.json({ missing: ['/a.bin'], inline: [] })
+     if (call.path === '/assets/upload' && !refused) {
+       refused = true
+       return Response.json(
+         { error: 'sites_upload_rate_limited', message: 'Too many.' },
+         { status: 429, headers: { 'Retry-After': '1' } },
+       )
+     }
+     if (call.path === '/assets/upload') return Response.json({ uploaded: 1 })
+     return Response.json({ operation: { id: 'receipt', state: 'succeeded' } })
+   })
+   expect(JSON.stringify(await limited.deploy(root))).toContain('receipt')
+   expect(limited.calls.map((call) => call.path)).toEqual([
+     '/assets',
+     '/assets/upload',
+     '/assets/upload',
+     '/deployments',
+   ])
+ })
+ 
++test('missing files fit around large assets without spending an upload per file', () => {
++  // In manifest order, eight images alternating with seven videos need
++  // 15 uploads plus a check, enough to hit the per-minute limit.
++  const files = Array.from({ length: 15 }, (_, i) => ({
++    path: '/media/' + i,
++    size: (i % 2 ? 17 : 1) * MiB,
++  }))
++  const chunks = siteMissingAssetChunks(Object.freeze(files))
++  expect(chunks).toHaveLength(8)
++  expect(chunks.filter((chunk) => chunk.length === 1)).toHaveLength(7)
++  expect(chunks.flat().sort((a, b) => a.path.localeCompare(b.path))).toEqual(
++    [...files].sort((a, b) => a.path.localeCompare(b.path)),
++  )
++  const mixed = [10, 10, 6, 6].map((size, i) => ({
++    path: '/f' + i,
++    size: size * MiB,
++  }))
++  expect(siteMissingAssetChunks(mixed)).toHaveLength(2)
++  // Preserve plan order if repacking cannot improve it.
++  const separate = mixed.slice(0, 2).concat({ path: '/f2', size: 9 * MiB })
++  expect(siteMissingAssetChunks(separate)).toEqual(separate.map((file) => [file]))
++})
++
+ test('upload requests stay within their file, byte and path budgets', () => {
+   const files = (count: number, size: number, path = (i: number) => `/f${i}`) =>
+     Array.from({ length: count }, (_, i) => ({ path: path(i), size }))
+   // A file larger than the target still goes, alone.
+   expect(
+     siteUploadChunks([
+       { path: '/a', size: 1 },
+       { path: '/big', size: 25 * MiB },
+       { path: '/b', size: 1 },
+     ]).map((chunk) => chunk.map((file) => file.path)),
+   ).toEqual([['/a'], ['/big'], ['/b']])
+   for (const chunk of siteUploadChunks(files(2_500, 1)))
+     expect(chunk.length).toBeLessThanOrEqual(SITE_UPLOAD_CHUNK_FILES)
+   for (const chunk of siteUploadChunks(files(40, MiB)))
+     expect(chunk.reduce((sum, file) => sum + file.size, 0)).toBeLessThanOrEqual(
+       SITE_UPLOAD_TARGET_BYTES,
+     )
+   const long = siteUploadChunks(
+     files(400, 1, (i) => `/${'長'.repeat(100)}${i}`),
+   )
+   expect(long.length).toBeGreaterThan(1)
+   for (const chunk of long)
+     expect(
+       chunk.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+     ).toBeLessThanOrEqual(SITE_UPLOAD_CHUNK_PATH_BYTES)
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+index 75f4cffe9..afe1aa92e 100644
+--- a/common/src/sites/assets.ts
++++ b/common/src/sites/assets.ts
+@@ -68,25 +68,58 @@ export function siteUploadChunks<T extends { path: string; size: number }>(
+ ): T[][] {
+   const chunks: T[][] = []
+   let chunk: T[] = []
+   let bytes = 0
+   let pathBytes = 0
+   for (const file of files) {
+     const length = Buffer.byteLength(file.path, 'utf8')
+     if (
+       chunk.length &&
+       (chunk.length >= SITE_UPLOAD_CHUNK_FILES ||
+         bytes + file.size > SITE_UPLOAD_TARGET_BYTES ||
+         pathBytes + length > SITE_UPLOAD_CHUNK_PATH_BYTES)
+     ) {
+       chunks.push(chunk)
+       chunk = []
+       bytes = 0
+       pathBytes = 0
+     }
+     chunk.push(file)
+     bytes += file.size
+     pathBytes += length
+   }
+   if (chunk.length) chunks.push(chunk)
+   return chunks
+ }
++
++/**
++ * Each missing-file upload opens its own Cloudflare session. A large file
++ * between two small files can force three sessions when two would do.
++ * Only the staging order is flexible. Keep the manifest and inline reads
++ * in their original order and never add a request to an existing plan.
++ */
++export function siteMissingAssetChunks<T extends { path: string; size: number }>(
++  files: readonly T[],
++): T[][] {
++  const ordered = siteUploadChunks(files)
++  if (ordered.length < 3) return ordered
++
++  // Start with the largest remaining file, filling the space with smaller
++  // ones. Sorting once and taking from either end bounds work for 20k files.
++  const bySize = [...files].sort((a, b) => a.size - b.size)
++  const packed: T[] = []
++  let low = 0
++  let high = bySize.length - 1
++  while (low <= high) {
++    const largest = bySize[high--]!
++    packed.push(largest)
++    let room = SITE_UPLOAD_TARGET_BYTES - largest.size
++    while (low <= high && bySize[low]!.size <= room) {
++      const next = bySize[high]!.size <= room ? bySize[high--]! : bySize[low++]!
++      packed.push(next)
++      room -= next.size
++    }
++  }
++  // Apply the same path, count and decoded byte limits to both candidates.
++  const candidate = siteUploadChunks(packed)
++  return candidate.length < ordered.length ? candidate : ordered
++}
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 5b312d79b..7336c0708 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -1,36 +1,37 @@
+ import { AsyncLocalStorage } from 'node:async_hooks'
+ import { randomUUID } from 'node:crypto'
+ import { z } from 'zod/v4'
+ import { gzipOnePass } from '../util/zlib-one-pass'
+ import {
+   isSiteAssetConfig,
+   sha256Hex,
+   SITE_FILE_CHANGED_MESSAGE,
+   SITE_INLINE_TOO_LARGE_MESSAGE,
+   SITE_MAX_INLINE_BYTES,
+   SITE_UPLOAD_MAX_EXPANSION,
++  siteMissingAssetChunks,
+   siteUploadChunks,
+   type SiteAssetEntry,
+ } from './assets'
+ import {
+   bundleSiteFiles,
+   readSiteFiles,
+   readSiteSecret,
+   type SiteBundle,
+ } from './local-files'
+ import { prepareNextSite } from './next-prepare'
+ import { prepareRealtimeSite } from './realtime-prepare'
+ import { SITE_ARGS } from './tools'
+ 
+ import { shouldRetrySitesGet, SitesClientError } from './errors'
+ export { SitesClientError } from './errors'
+ // The SAME objects the tools publish as their input schemas, so a constraint
+ // cannot be enforced here without the model being shown it. See `SITE_ARGS`.
+ const uuid = SITE_ARGS.siteId
+ const environment = SITE_ARGS.environment
+ const key = SITE_ARGS.requestId
+ const name = SITE_ARGS.bindingName
+ const target = z.object({ siteId: uuid, environment })
+ const invalid = (message: string) =>
+   new SitesClientError(400, 'invalid_site_request', message)
+ 
+@@ -841,51 +842,51 @@ export class SitesClient {
+           undefined,
+           signal,
+         ),
+       )
+     } catch (error) {
+       // A backend from before uploads: send the site whole, as it expects.
+       if (
+         error instanceof SitesClientError &&
+         error.serverCode === 'route_not_found'
+       )
+         return inlineAll()
+       throw error
+     }
+     const byPath = new Map(hashed.map((asset) => [asset.path, asset]))
+     const listed = (paths: string[]) =>
+       paths.flatMap((assetPath) => {
+         const asset = byPath.get(assetPath)
+         if (!asset && !isSiteAssetConfig(assetPath))
+           throw invalid('Sites asked for a file this deployment does not have.')
+         return asset ? [asset] : []
+       })
+     // Content review needs these bytes even if hosting already has the files.
+     const required = listed(plan.inline)
+     if (assetBytes(required) > remaining)
+       throw invalid(SITE_INLINE_TOO_LARGE_MESSAGE)
+-    for (const chunk of siteUploadChunks(listed(plan.missing))) {
++    for (const chunk of siteMissingAssetChunks(listed(plan.missing))) {
+       const [files] = await this.readAssets(cwd, bundle, chunk)
+       await this.uploadChunk(path, files, signal)
+     }
+     const inline = new Map(
+       (await this.readAssets(cwd, bundle, required))
+         .flat()
+         .map((file) => [file.path, file.contentBase64]),
+     )
+     return {
+       ...deployment,
+       assets: deployment.assets!.map((asset) => {
+         const contentBase64 = inline.get(asset.path)
+         return contentBase64 === undefined ? asset : { ...asset, contentBase64 }
+       }),
+     }
+   }
+   async runToolWithContext(
+     tool: string,
+     raw: unknown,
+     cwd: string,
+     mode: string,
+     signal?: AbortSignal,
+     context?: SiteRequestContext,
+   ) {
+     const run = () => this.runTool(tool, raw, cwd, mode, signal)
