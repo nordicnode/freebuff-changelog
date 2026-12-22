@@ -1,0 +1,461 @@
+diff --git a/common/src/sites/__tests__/client-args.test.ts b/common/src/sites/__tests__/client-args.test.ts
+index 521bb11d8..bc759196e 100644
+--- a/common/src/sites/__tests__/client-args.test.ts
++++ b/common/src/sites/__tests__/client-args.test.ts
+@@ -615,88 +615,109 @@ describe('a rejected argument says which one', () => {
+       },
+     })
+     const attempts = async (path: string, method: string, body?: unknown) => {
+       calls.length = 0
+       await client.request(path, method, body, 'reused-request-1').catch((error) => {
+         expect(error).toMatchObject({ serverCode: 'idempotency_conflict' })
+       })
+       return calls.length
+     }
+     expect(await attempts(env + '/deployments', 'POST', {})).toBe(2)
+     expect(await attempts(env + '/publication', 'PUT')).toBe(2)
+     expect(await attempts(env + '/publication', 'DELETE')).toBe(2)
+     for (const [path, method, body] of [
+       [env + '/d1', 'POST', { name: 'DB' }],
+       [env + '/r2', 'POST', { name: 'FILES' }],
+       [env + '/kv', 'POST', { name: 'CACHE' }],
+       [env + '/secrets/API_KEY', 'PUT', { value: 'v' }],
+       [env + '/secrets/API_KEY', 'DELETE', undefined],
+       [env + '/subdomain', 'POST', { subdomain: 'a' }],
+       [env + '/domains', 'POST', { action: 'connect', hostname: 'a.example' }],
+       [env + '/auth', 'POST', {}],
+     ] as const)
+       expect({ path, method, attempts: await attempts(path, method, body) }).toEqual({ path, method, attempts: 1 })
+   })
+ 
+-  test('a renewed usage cooldown can use only the time left from the first wait', async () => {
+-    const publish = (seconds: number[], signal?: AbortSignal) => {
++  test('a renewed usage cooldown stays within the caller’s total wait budget', async () => {
++    const publish = (seconds: number[], signal?: AbortSignal, mode?: string) => {
+       const key = crypto.randomUUID()
+       const client = new SitesClient({
+         getToken: () => crypto.randomUUID(),
+         host: 'https://example.invalid',
+         originApp: 'web',
+         preMutationRetryDelayMs: 0,
+         fetcher: async (_url, init) => {
+           if (new Headers(init.headers).get('Idempotency-Key') !== key)
+             return Response.json({ error: 'unexpected_key' }, { status: 409 })
+           const delay = seconds.shift()
+           return delay === undefined
+             ? Response.json({ operation: { state: 'succeeded' } })
+             : Response.json(
+                 { error: 'sites_usage_unavailable' },
+                 { status: 503, headers: { 'Retry-After': String(delay) } },
+               )
+         },
+       })
++      if (mode)
++        return client.runToolWithContext(
++          'sites_set_published',
++          {
++            siteId: crypto.randomUUID(),
++            environment: 'production',
++            published: true,
++            requestId: key,
++          },
++          '/workspace',
++          mode,
++          signal,
++        )
+       return client.request(
+         '/site/environments/production/deployments',
+         'POST',
+         {},
+         key,
+         signal,
+       )
+     }
+     const { signal } = new AbortController()
+     const refused = { status: 503, serverCode: 'sites_usage_unavailable' }
+     expect(await publish([43, 77], signal)).toEqual({
+       operation: { state: 'succeeded' },
+     })
+     await expect(publish([43, 78], signal)).rejects.toMatchObject(refused)
+     await expect(publish([0, 10], signal)).rejects.toMatchObject(refused)
+     await expect(publish([10, 0], signal)).rejects.toMatchObject(refused)
+     await expect(publish([10, 10, 10], signal)).rejects.toMatchObject(refused)
+     await expect(publish([10, 10])).rejects.toMatchObject(refused)
++    // A second provider throttle extended a 64-second wait by 83 seconds.
++    expect(await publish([64, 83], signal, 'publish')).toEqual({
++      operation: { state: 'succeeded' },
++    })
++    const deferred = { serverCode: 'sites_usage_unavailable' }
++    expect(await publish([64, 83], signal, 'build')).toMatchObject(deferred)
++    expect(await publish([64, 117], signal, 'publish')).toMatchObject(deferred)
++    expect(await publish([30, 121], signal, 'publish')).toMatchObject(deferred)
+   })
+ 
+   test('mutations retry explicit pre-mutation 503s (sites_usage_unavailable, sites_busy) while never retrying bare 503s or other errors', async () => {
+     const idempotencyKey = 'request-pre-mutation-1'
+     const seenKeys: (string | null)[] = []
+     let usageCalls = 0
+     const usageClient = new SitesClient({
+       getToken: () => 'token',
+       host: 'https://example.invalid',
+       originApp: 'web',
+       preMutationRetryDelayMs: 0,
+       fetcher: async (_url, init) => {
+         usageCalls++
+         seenKeys.push(new Headers(init.headers).get('Idempotency-Key'))
+         if (usageCalls === 1)
+           return Response.json(
+             {
+               error: 'sites_usage_unavailable',
+               message: 'Hosting usage is being checked. Try again shortly.',
+             },
+             // The shared minute of backoff plus the owner's restart spread.
+             { status: 503, headers: { 'Retry-After': '120' } },
+           )
+         return Response.json({ operation: { id: 'op-1', state: 'succeeded' } })
+       },
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index c30057836..017cf0ebd 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -114,50 +114,53 @@ async function compressUpload(json: string) {
+   // Bun's level 1 barely shrinks base64 of already compressed media.
+   const wire = await gzipOnePass(Buffer.from(json), { level: 2 })
+   return wire.length < bytes && wire.length * SITE_UPLOAD_MAX_EXPANSION >= bytes
+     ? wire
+     : undefined
+ }
+ 
+ // The final deploy can carry more bytes than a separate asset upload.
+ // Give large bodies the same time on a slow uplink, without replaying a
+ // mutation whose response never arrived.
+ export function siteRequestTimeoutMs(path: string, method: string, body?: string) {
+   const upload =
+     method === 'POST' &&
+     (path.endsWith('/assets/upload') ||
+       (path.endsWith('/deployments') &&
+         body !== undefined &&
+         Buffer.byteLength(body) >= LARGE_UPLOAD_BYTES))
+   return upload ? 5 * 60_000 : 120_000
+ }
+ 
+ /** Upload attempts per request, for a busy, rate-limited or dropped one. */
+ const UPLOAD_ATTEMPTS = 4
+ const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+ /** A rate-limit wait longer than this fails the deploy instead. */
+ const MAX_UPLOAD_WAIT_MS = 60_000
++// A second throttle can move an in-flight Publish past its first two-minute
++// window. Allow one more minute of total waiting, never a longer single delay.
++const PUBLISH_USAGE_WAIT_BUDGET_MS = 180_000
+ // A usage check can defer a publish for a minute plus up to a minute of
+ // per-owner jitter. Only extend the wait for that explicit pre-write refusal
+ // when the caller can still cancel. Never retry an ambiguous write.
+ function maxRetryWaitMs(status: number, code?: string, signal?: AbortSignal) {
+   return signal && status === 503 && code === 'sites_usage_unavailable'
+     ? 120_000
+     : MAX_UPLOAD_WAIT_MS
+ }
+ const DEFAULT_GET_RETRY_DELAY_MS = 300
+ /**
+  * Server 503 error codes rejected before any route or provider write starts.
+  * Retrying them preserves the caller's Idempotency-Key without risking double
+  * mutations.
+  */
+ const PRE_MUTATION_RETRY_DELAYS_MS: Record<string, readonly number[]> = {
+   sites_usage_unavailable: [2_000],
+   sites_busy: [1_000, 3_000],
+ }
+ 
+ function callerAbortError(signal: AbortSignal): Error {
+   return signal.reason instanceof Error
+     ? signal.reason
+     : new DOMException('The operation was aborted.', 'AbortError')
+ }
+ 
+@@ -182,51 +185,54 @@ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+     signal?.addEventListener('abort', onAbort, { once: true })
+   })
+ }
+ // Only these writes converge on the state asked for, so running one again under
+ // a new key cannot add a second resource. Every other keyed write keeps its refusal.
+ const CONVERGING_WRITE_PATH = /\/environments\/[^/]+\/(deployments|publication)$/
+ const planSchema = z.object({
+   missing: z.array(z.string()),
+   inline: z.array(z.string()),
+ })
+ const IDEMPOTENT_TOOLS = new Set([
+   'sites_deploy',
+   'sites_add_storage',
+   'sites_set_secret',
+   'sites_set_published',
+ ])
+ 
+ /** Attribution sent with every request; a Cloud chat also names itself. */
+ export type SiteRequestContext = {
+   originProjectId: string
+   originProjectType: 'local' | 'cloud'
+   originChatId?: string
+ }
+ 
+ export class SitesClient {
+-  private context = new AsyncLocalStorage<SiteRequestContext>()
++  private context = new AsyncLocalStorage<{
++    origin?: SiteRequestContext
++    forPublish?: boolean
++  }>()
+   // A Desktop Publish may wait across a change of account or checkout.
+   // Keep its live grant out of the serialized product context and isolate
+   // it from concurrent operations on the same client.
+   protected readonly requestGuard = new AsyncLocalStorage<() => void>()
+   constructor(
+     private options: {
+       getToken: () => string | null | undefined
+       originApp: 'desktop' | 'web'
+       files?: {
+         bundle: typeof bundleSiteFiles
+         read: typeof readSiteFiles
+         secret: typeof readSiteSecret
+       }
+       prepareNext?: typeof prepareNextSite
+       prepareRealtime?: typeof prepareRealtimeSite
+       host: string
+       fetcher?: (url: string, init: RequestInit) => Promise<Response>
+       getRetryDelayMs?: number
+       preMutationRetryDelayMs?: number
+     },
+   ) {}
+   async request(
+     path: string,
+     method = 'GET',
+     body?: unknown,
+@@ -261,51 +267,51 @@ export class SitesClient {
+       (path.endsWith('/deployments') || path.endsWith('/assets/upload'))
+         ? await compressUpload(encoded).catch(() => undefined)
+         : undefined
+     // All callers construct a relative path from validated ids; no redirects may receive the bearer.
+     for (let attempt = 0; ; attempt++) {
+       if (signal?.aborted) throw callerAbortError(signal)
+       this.requestGuard.getStore()?.()
+       let response: Response
+       try {
+         response = await (this.options.fetcher ?? fetch)(
+           `${this.options.host}/api/v1/sites${path}`,
+           {
+             method,
+             redirect: 'error',
+             signal: AbortSignal.any([
+               AbortSignal.timeout(
+                 timeoutMs ?? siteRequestTimeoutMs(path, method, encoded),
+               ),
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+               'Content-Type': compressed ? 'application/gzip' : 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+-                ...this.context.getStore(),
++                ...this.context.getStore()?.origin,
+               }),
+               ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+             },
+             body: compressed ?? encoded,
+           },
+         )
+       } catch (error) {
+         if (signal?.aborted) throw callerAbortError(signal)
+         const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+         if (canRetryGet && attempt === 0 && !isTimeout) {
+           try {
+             await waitForRetry(retryDelayMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+           }
+         }
+         throw new SitesClientError(
+           502,
+           'sites_connection_failed',
+           'Couldn’t reach Sites. Check your connection and try again.',
+         )
+       }
+       if (
+         !response.ok &&
+@@ -376,64 +382,68 @@ export class SitesClient {
+             : undefined
+         // The key names an earlier, different request, so Sites refused this one
+         // before starting it. Agents choose their own request ids and reuse them
+         // for the next change; for a deploy or publication change a new key runs
+         // the change that was asked for.
+         if (
+           data.error === 'idempotency_conflict' &&
+           idempotencyKey !== undefined &&
+           requestKey === idempotencyKey &&
+           CONVERGING_WRITE_PATH.test(path) &&
+           !signal?.aborted
+         ) {
+           requestKey = randomUUID()
+           continue
+         }
+         // Pre-mutation 503s rejected before any route or provider write starts.
+         const preMutationDelays =
+           !canRetryGet &&
+           !path.endsWith('/assets/upload') &&
+           response.status === 503 &&
+           typeof data.error === 'string'
+             ? PRE_MUTATION_RETRY_DELAYS_MS[data.error]
+             : undefined
+         // Another owner can trigger a new shared cooldown while we wait.
+         // Honor one renewal only if both refusals specified a delay and
+-        // the two waits together fit the original cancellable wait budget.
++        // the two waits together fit the cancellable wait budget.
+         const maxWaitMs = maxRetryWaitMs(response.status, data.error, signal)
+         const usageCooldown =
+           data.error === 'sites_usage_unavailable' && retryAfterMs !== undefined
+         const renewedCooldown =
+           attempt === 1 && usageCooldown && retryAfterMs <= remainingUsageWaitMs
+         if (
+           preMutationDelays &&
+           (attempt < preMutationDelays.length || renewedCooldown) &&
+           !signal?.aborted &&
+           (retryAfterMs === undefined || retryAfterMs <= maxWaitMs)
+         ) {
+-          if (attempt === 0 && signal && usageCooldown)
+-            remainingUsageWaitMs = maxWaitMs - retryAfterMs
++          if (attempt === 0 && signal && usageCooldown) {
++            const budget = this.context.getStore()?.forPublish
++              ? PUBLISH_USAGE_WAIT_BUDGET_MS
++              : maxWaitMs
++            remainingUsageWaitMs = budget - retryAfterMs
++          }
+           const waitMs =
+             this.options.preMutationRetryDelayMs ??
+             retryAfterMs ??
+             preMutationDelays[attempt]!
+           try {
+             await waitForRetry(waitMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+             throw new SitesClientError(
+               502,
+               'sites_connection_failed',
+               'Couldn’t reach Sites. Check your connection and try again.',
+             )
+           }
+         }
+         const knownErrors: Record<string, string> = {
+           // The server's text for a limit names the plan and, on the free
+           // plan, the upgrade link; these are for an older server.
+           sites_usage_limit:
+             data.message ??
+             'Your sites have reached a hosting allowance and are paused. Open Sites to view usage and reset dates. Your data is preserved.',
+           sites_usage_unavailable:
+             'Hosting usage is being checked. Try again shortly.',
+           project_limit:
+@@ -672,51 +682,51 @@ export class SitesClient {
+               .strictObject({
+                 value: z
+                   .string()
+                   .min(1)
+                   .max(5120)
+                   .refine((value) => Buffer.byteLength(value, 'utf8') <= 5120),
+               })
+               .parse(raw)
+           : undefined
+       return await this.request(
+         `/${siteId}/environments/${env}/secrets/${binding}`,
+         method,
+         input,
+         requestId,
+       )
+     } catch (error) {
+       if (error instanceof SitesClientError) throw error
+       throw invalid(
+         'Use an uppercase variable name and a non-empty value of at most 5 KB. Platform binding names are reserved.',
+       )
+     }
+   }
+   publishReader(signal: AbortSignal, context?: SiteRequestContext) {
+     return (parts: string[]) => {
+       const read = () => this.read(parts, undefined, signal)
+-      return context ? this.context.run(context, read) : read()
++      return context ? this.context.run({ origin: context }, read) : read()
+     }
+   }
+   async read(
+     parts: string[],
+     query = new URLSearchParams(),
+     signal?: AbortSignal,
+   ) {
+     if (parts.length === 0)
+       return this.request('', 'GET', undefined, undefined, signal)
+     uuid.parse(parts[0])
+     if (parts.length === 1)
+       return this.request('/' + parts[0], 'GET', undefined, undefined, signal)
+     if (parts[1] !== 'environments') throw invalid('Unknown Sites path.')
+     environment.parse(parts[2])
+     const suffix = parts.slice(3)
+     if (
+       !(
+         suffix.length === 0 ||
+         (suffix.length === 1 &&
+           ['operations', 'analytics', 'domains', 'subdomain'].includes(suffix[0])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'auth' &&
+           ['analytics', 'users'].includes(suffix[1])) ||
+         (suffix.length === 2 &&
+           suffix[0] === 'operations' &&
+@@ -905,51 +915,51 @@ export class SitesClient {
+       const [files] = await this.readAssets(cwd, bundle, chunk)
+       await this.uploadChunk(path, files, signal)
+     }
+     const inline = new Map(
+       (await this.readAssets(cwd, bundle, required))
+         .flat()
+         .map((file) => [file.path, file.contentBase64]),
+     )
+     return {
+       ...deployment,
+       assets: deployment.assets!.map((asset) => {
+         const contentBase64 = inline.get(asset.path)
+         return contentBase64 === undefined ? asset : { ...asset, contentBase64 }
+       }),
+     }
+   }
+   async runToolWithContext(
+     tool: string,
+     raw: unknown,
+     cwd: string,
+     mode: string,
+     signal?: AbortSignal,
+     context?: SiteRequestContext,
+   ) {
+     const run = () => this.runTool(tool, raw, cwd, mode, signal)
+-    return context ? this.context.run(context, run) : run()
++    return this.context.run({ origin: context, forPublish: mode === 'publish' }, run)
+   }
+   private async runTool(
+     tool: string,
+     raw: unknown,
+     cwd: string,
+     mode: string,
+     signal?: AbortSignal,
+   ) {
+     try {
+       if (mode === 'plan' && !['sites_list', 'sites_inspect'].includes(tool))
+         throw invalid('Sites mutations are unavailable in plan mode.')
+       if (tool === 'sites_list')
+         return await this.request('', 'GET', undefined, undefined, signal)
+       if (tool === 'sites_prepare_realtime') {
+         const args = z
+           .object({ projectDirectory: SITE_ARGS.workspacePath.optional() })
+           .strict()
+           .parse(raw)
+         return await preparing(() =>
+           (this.options.prepareRealtime ?? prepareRealtimeSite)(
+             cwd,
+             args.projectDirectory ?? '.',
+             signal,
+           ),
+         )
