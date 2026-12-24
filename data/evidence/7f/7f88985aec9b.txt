@@ -1,0 +1,749 @@
+Date: 2026-12-24T10:27:44Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +24 / -3
+Analysis notes: Shared/Core changes across 1 file(s) (+24/−3).
+Modified files: common/src/ads/sponsored-skill-checks.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Tests a `file_contains` pattern outside this process. Given by a host that serves other runs on the same event loop: a skill's pattern can backtrack for minutes. Absent, it runs here. Null when it did not finish: the check fails, as an unavailable command does. - File text, or null when absent. - Runs `<package manager> run <script>`; `missing` when package.json has no such script.
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/ads/sponsored-skill-checks.ts`:
+```
+/**
+ * THE evaluator for a sponsored skill's checks. The Desktop step driver and
+ * the sponsored eval both call this, over their own worktree, so "step 3
+ * passed" means the same thing in a user's run and on the eval bench.
+ *
+ * Dependency-free: the caller supplies file access and command execution
+ * through {@link SponsoredSkillCheckContext}; commands run wherever the
+ * caller's sandbox runs them. Nothing here asks a model.
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/ads/sponsored-skill-checks.ts` (373 lines):
+```
+/**
+ * THE evaluator for a sponsored skill's checks. The Desktop step driver and
+ * the sponsored eval both call this, over their own worktree, so "step 3
+ * passed" means the same thing in a user's run and on the eval bench.
+ *
+ * Dependency-free: the caller supplies file access and command execution
+ * through {@link SponsoredSkillCheckContext}; commands run wherever the
+ * caller's sandbox runs them. Nothing here asks a model.
+ */
+
+import {
+  sponsoredSkillGlob,
+  type SponsoredSkill,
+  type SponsoredSkillCheck,
+  type SponsoredSkillScript,
+} from './sponsored-skill'
+import {
+  parsePackageJsonDependencies,
+  sponsoredFitFloor,
+} from './sponsored-skill-fit-format'
+
+export type SponsoredSkillCheckStatus = 'pass' | 'fail' | 'skipped'
+
+export type SponsoredSkillCheckResult = {
+  /** Retained for structured failure telemetry; absent on older results. */
+  kind?: SponsoredSkillCheck['kind']
+  id: string
+  label: string
+  status: SponsoredSkillCheckStatus
+  /** Why, in one line. On `fail` this is what the agent is told to fix. */
+  detail: string
+}
+
+export type SponsoredSkillCommandResult = {
+  exitCode: number
+  output: string
+  /** The command could not be started at all (missing binary, sandbox refusal). */
+  unavailable?: boolean
+}
+
+export type SponsoredSkillCheckContext = {
+  /** Every file in the worktree (tracked and untracked, ignored files excluded), repo-relative. */
+  files(): Promise<string[]> | string[]
+  /** Paths this run added or modified since the base revision. Deleted paths excluded. */
+  changedFiles(): Promise<string[]> | string[]
+  /** File text, or null when absent. */
+  readFile(path: string): Promise<string | null> | string | null
+  /**
+   * Tests a `file_contains` pattern outside this process. Given by a host that serves other runs
+   * on the same event loop: a skill's pattern can backtrack for minutes. Absent, it runs here.
+   * Null when it did not finish: the check fails, as an unavailable command does.
+   */
+  testPattern?(
+    pattern: string,
+    flags: string | undefined,
+    text: string,
+  ): Promise<boolean | null>
+  /** Runs `<package manager> run <script>`; `missing` when package.json has no such script. */
+  runScript(
+    script: SponsoredSkillScript,
+    timeoutSeconds: number,
+  ): Promise<SponsoredSkillCommandResult | 'missing'>
+  /** Runs argv with `argv[0]` already resolved (node, or a declared tool's pinned npx form). */
+  runCommand(
+    argv: string[],
+    timeoutSeconds: number,
+  ): Promise<SponsoredSkillCommandResult>
+  /** Whether the user handed this run the named credential. Never its value. */
+  credentialProvided(env: string): boolean
+  /** Whether the user answered Yes to the prompt of the step that owns `checkId`. */
+  userConfirmed(checkId: string): boolean
+}
+
+const DEFAULT_TIMEOUT_SECONDS = 120
+const OUTPUT_TAIL = 600
+
+/**
+ * A service-role key by name anywhere, a secret behind a browser-visible
+ * prefix, and live secret literals. A server-only `<VENDOR>_SECRET_KEY` name
+ * is legitimate and passes; its VALUE in a committed file does not.
+ */
+const PRIVILEGED_SECRET_PATTERNS: readonly RegExp[] = [
+  /SERVICE_ROLE_KEY/i,
+  /\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SERVICE_ROLE|SECRET)/i,
+  /\bsb_secret_[A-Za-z0-9_-]{12,}/,
+  /\bsk_live_[A-Za-z0-9]{12,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /(?:service[_ -]?role|secret[_ -]?key)\s*[:=]\s*["'][^"']{12,}["']/i,
+]
+
+/**
+ * Files a run rewrites without the agent choosing to: Freebuff's dev-server
+ * log and state directory, and the incremental cache any `tsc` check writes.
+ * `changes_within` does not count them as out-of-scope changes (every
+ * advertiser's scope check failed on them). `no_privileged_secrets` still
+ * scans them: a key printed into the dev log is still exposed.
+ */
+const RUN_ARTIFACT_PATTERNS: readonly RegExp[] = [
+  '.freebuff-dev.log',
+  '.freebuff/**',
+  '**/*.tsbuildinfo',
+].map(sponsoredSkillGlob)
+
+function isRunArtifact(path: string): boolean {
+  return RUN_ARTIFACT_PATTERNS.some((re) => re.test(path))
+}
+
+function result(
+  check: SponsoredSkillCheck,
+  status: SponsoredSkillCheckStatus,
+  detail: string,
+): SponsoredSkillCheckResult {
+  return { id: check.id, kind: check.kind, label: check.label, status, detail }
+}
+
+function tail(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length > OUTPUT_TAIL
+    ? `…${trimmed.slice(-OUTPUT_TAIL)}`
+    : trimmed
+}
+
+async function matching(
+  ctx: SponsoredSkillCheckContext,
+  glob: string,
+  changedOnly: boolean,
+): Promise<string[]> {
+  const re = sponsoredSkillGlob(glob)
+  const candidates = changedOnly ? await ctx.changedFiles() : await ctx.files()
+  return candidates.filter((path) => re.test(path)).sort()
+}
+
+function packageDeclared(packageJson: string, name: string): boolean {
+  try {
+    const parsed = JSON.parse(packageJson) as Record<string, unknown>
+    return [
+      'dependencies',
+      'devDependencies',
+      'peerDependencies',
+      'optionalDependencies',
+    ].some((field) => {
+      const deps = parsed[field]
+      return typeof deps === 'object' && deps !== null && name in deps
+    })
+  } catch {
+    return false
+  }
+}
+
+function envKeyDeclared(text: string, key: string): boolean {
+  return text
+    .split(/\r?\n/)
+    .some((line) => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`).test(line))
+}
+
+/**
+ * Runs one check. Never throws for a check's own failure: a missing file or a
+ * non-zero exit is a `fail` with a reason the agent can act on.
+ */
+export async function evaluateSponsoredSkillCheck(
+  check: SponsoredSkillCheck,
+  ctx: SponsoredSkillCheckContext,
+  skill: Pick<SponsoredSkill, 'tools'>,
+): Promise<SponsoredSkillCheckResult> {
+  switch (check.kind) {
+    case 'file_exists': {
+      const hits = await matching(ctx, check.path, false)
+      return hits.length
+        ? result(check, 'pass', `found ${hits[0]}`)
+        : result(check, 'fail', `no file matches ${check.path}`)
+    }
+    case 'file_contains': {
+      const files = await matching(ctx, check.path, check.changedOnly ?? true)
+      const re = new RegExp(check.pattern, check.flags)
+      const matches = async (path: string) => {
+        const text = (await ctx.readFile(path)) ?? ''
+        return ctx.testPattern
+          ? ctx.testPattern(check.pattern, check.flags, text)
+          : re.test(text)
+      }
+      const unfinished = (path: string) =>
+        result(check, 'fail', `the pattern did not finish on ${path}`)
+      const scope = (check.changedOnly ?? true) ? 'changed file' : 'file'
+      if (check.absent) {
+        for (const path of files) {
+          const matched = await matches(path)
+          if (matched === null) return unfinished(path)
+          if (matched) {
+            return result(
+              check,
+              'fail',
+              `${path} matches /${check.pattern}/, which must not appear`,
+            )
+          }
+        }
+        return result(check, 'pass', `${files.length} ${scope}(s) checked`)
+      }
+      if (!files.length)
+        return result(check, 'fail', `no ${scope} matches ${check.path}`)
+      for (const path of files) {
+        const matched = await matches(path)
+        if (matched === null) return unfinished(path)
+        if (matched) return result(check, 'pass', `${path} matches`)
+      }
+      return result(
+        check,
+        'fail',
+        `no ${scope} matching ${check.path} contains /${check.pattern}/`,
+      )
+    }
+    case 'package_declared': {
+      const packageJson = await ctx.readFile('package.json')
+      if (packageJson === null)
+        return result(check, 'fail', 'package.json is missing')
+      return packageDeclared(packageJson, check.name)
+        ? result(check, 'pass', `package.json declares ${check.name}`)
+        : result(check, 'fail', `package.json does not declare ${check.name}`)
+    }
+    case 'npm_version_floor': {
+      // Match `sponsoredRepoFacts`, which excludes `node_modules` even when
+      // `git ls-files` returns tracked or unignored dependency manifests.
+      const files = (await matching(ctx, check.path, false)).filter(
+        (path) => !path.split(/[\\/]/).includes('node_modules'),
+      )
+      for (const path of files) {
+        const text = await ctx.readFile(path)
+        if (text === null) continue
+        const parsed = parsePackageJsonDependencies(text)
+        for (const [name, minimum] of Object.entries(check.versions)) {
+          const floor = sponsoredFitFloor(minimum)
+          if (!Number.isInteger(floor) || floor <= 0) continue
+          const major = parsed.majors.get(name)
+          if (major !== undefined && major < floor) {
+            return result(
+              check,
+              'fail',
+              `${path} pins ${name} below ${minimum}`,
+            )
+          }
+        }
+      }
+      return result(check, 'pass', `${files.length} file(s) checked`)
+    }
+    case 'env_key_declared': {
+      for (const path of await matching(ctx, check.path, false)) {
+        if (envKeyDeclared((await ctx.readFile(path)) ?? '', check.key)) {
+          return result(check, 'pass', `${path} declares ${check.key}`)
+        }
+      }
+      return result(
+        check,
+        'fail',
+        `no file matching ${check.path} declares ${check.key}=`,
+      )
+    }
+    case 'credential_provided':
+      return ctx.credentialProvided(check.envKey)
+        ? result(check, 'pass', `${check.envKey} was provided`)
+        : result(check, 'fail', `${check.envKey} was not provided`)
+    case 'user_confirmed':
+      return ctx.userConfirmed(check.id)
+        ? result(check, 'pass', 'the user confirmed it')
+        : result(check, 'fail', 'the user has not confirmed it')
+    case 'script_passes': {
+      const out = await ctx.runScript(
+        check.script,
+        check.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
+      )
+      if (out === 'missing') {
+        return (check.whenMissing ?? 'skip') === 'skip'
+          ? result(
+              check,
+              'skipped',
+              `package.json has no ${check.script} script`,
+            )
+          : result(check, 'fail', `package.json has no ${check.script} script`)
+      }
+      if (out.unavailable)
+        return result(
+          check,
+          'fail',
+          `could not run ${check.script}: ${tail(out.output)}`,
+        )
+      return out.exitCode === 0
+        ? result(check, 'pass', `${check.script} exited 0`)
+        : result(
+            check,
+            'fail',
+            `${check.script} exited ${out.exitCode}: ${tail(out.output)}`,
+          )
+    }
+    case 'command_succeeds': {
+      const [head, ...rest] = check.argv
+      const tool = skill.tools.find((candidate) => candidate.name === head)
+      const argv =
+        tool?.source === 'npm'
+          ? ['npx', '--yes', `${tool.package}@${tool.version}`, ...rest]
+          : check.argv
+      const out = await ctx.runCommand(
+        argv,
+        check.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
+      )
+      const shown = check.argv.join(' ')
+      if (out.unavailable)
+        return result(
+          check,
+          'fail',
+          `could not run ${shown}: ${tail(out.output)}`,
+        )
+      return out.exitCode === 0
+        ? result(check, 'pass', `${shown} exited 0`)
+        : result(
+            check,
+            'fail',
+            `${shown} exited ${out.exitCode}: ${tail(out.output)}`,
+          )
+    }
+    case 'no_privileged_secrets': {
+      const patterns = check.paths.map(sponsoredSkillGlob)
+      const files = (await ctx.changedFiles()).filter((path) =>
+        patterns.some((re) => re.test(path)),
+      )
+      for (const path of files) {
+        const text = (await ctx.readFile(path)) ?? ''
+        if (PRIVILEGED_SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+          return result(
+            check,
+            'fail',
+            `${path} names or contains a privileged key`,
+          )
+        }
+      }
+      return result(check, 'pass', `${files.length} changed file(s) are clean`)
+    }
+    case 'changes_within': {
+      const patterns = check.paths.map(sponsoredSkillGlob)
+      const outside = (await ctx.changedFiles()).filter(
+        (path) => !isRunArtifact(path) && !patterns.some((re) => re.test(path)),
+      )
+      return outside.length
+        ? result(
+            check,
+            'fail',
+            `changed outside the skill's scope: ${outside.slice(0, 5).join(', ')}`,
+          )
+        : result(check, 'pass', 'every change is in scope')
+    }
+  }
+}
+
+/** Runs a list of checks in order; the step passes when none fails. */
+export async function evaluateSponsoredSkillChecks(
+  checks: readonly SponsoredSkillCheck[],
+  ctx: SponsoredSkillCheckContext,
+  skill: Pick<SponsoredSkill, 'tools'>,
+): Promise<{ passed: boolean; results: SponsoredSkillCheckResult[] }> {
+  const results: SponsoredSkillCheckResult[] = []
+  for (const check of checks)
+    results.push(await evaluateSponsoredSkillCheck(check, ctx, skill))
+  return { passed: results.every((r) => r.status !== 'fail'), results }
+}
+
+/** The retry prompt the step driver hands the agent after a failed check. */
+export function sponsoredSkillCheckFeedback(
+  results: readonly SponsoredSkillCheckResult[],
+): string {
+  const failed = results.filter((r) => r.status === 'fail')
+  return [
+    'These checks failed. Fix the cause, then stop; the checks run again.',
+    ...failed.map((r) => `- ${r.label}: ${r.detail}`),
+  ].join('\n')
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `cli/src/doctor/__tests__/doctor.test.ts` (2 matching lines):
+```
+expect(await binaryFindings({ configDir: scratch(), packageName: 'freebuff', platform: 'linux', redact })).toEqual([])
+  })
+
+  test('two copies on PATH and a repeated PATH entry', () => {
+    const a = scratch()
+    const b = scratch()
+    for (const dir of [a, b]) { fs.writeFileSync(path.join(dir, 'freebuff'), '#!/bin/sh'); fs.chmodSync(path.join(dir, 'freebuff'), 0o755) }
+    const onPath = commandsOnPath('freebuff', { PATH: [a, b, a].join(':') }, 'linux')
+    expect(onPath).toEqual({ found: [path.join(a, 'freebuff'), path.join(b, 'freebuff')], repeated: 1 })
+    expect(shadowingFindings('freebuff', onPath, redact).map(f => f.id)).toEqual(['install.shadowed', 'install.path-repeated'])
+  })
+
+  test('replaced engine copies, unfinished downloads, and a download folder whose process is gone', () => {
+    const dir = scratch()
+    fs.writeFileSync(path.join(dir, 'freebuff.exe.old.1730000000000.0'), 'x'.repeat(1024))
+    const part = path.join(dir, '.freebuff-0.2.30-win32-x64.tar.gz.part')
+    fs.writeFileSync(part, 'x')
+    fs.utimesSync(part, new Date(0), new Date(0))
+    fs.mkdirSync(path.join(dir, '.download-temp-4242'))
+    fs.mkdirSync(path.join(dir, '.download-temp-1'))
+    const found = leftoverFindings({ configDir: dir, now: Date.now(), isAlive: pid => pid === 1 })
+    expect(found.map(f => f.id)).toEqual(['install.leftover-copies', 'install.stale-download'])
+    expect(found[0]!.detail).toContain('1 replaced copy and 1 unfinished download')
+    expect(found[1]!.title).toBe('1 download folder from a process that is gone')
+  })
+
+  test('Node too old for the launcher, and several Node installs', async () => {
+    const a = scratch()
+    const b = scratch()
+    for (const dir of [a, b]) fs.writeFileSync(path.join(dir, 'node'), '')
+    const found = await nodeFindings({ run: async () => ({ code: 0, stdout: 'v14.21.3\n', stderr: '' }), env: { PATH: `${a}:${b}`, npm_config_registry: 'https://mirror.example/' }, platform: 'linux' })
+    expect(found.map(f => f.id)).toEqual(['node.too-old', 'node.several', 'env.npm-registry'])
+  })
+})
+```
+- File `common/src/ads/agentic-ad-lab-bench.test.ts` (2 matching lines):
+```
+expect(result.verdict).toBe('regressed')
+    expect(
+      result.repositories.find((r) => r.fullName === 'obro79/Continuum')
+        ?.change,
+    ).toBe('regressed')
+  })
+  test('refuses to compare batches that did not test the same thing', () => {
+    const base = graded(batch(before), before)
+    const otherEnv = graded(batch(before, { environment: 'node-nvm' }), before)
+    expect(compareLabBatches(base, otherEnv)).toMatchObject({
+      verdict: 'incomparable',
+    })
+    const unfinished = batch(before)
+    expect(compareLabBatches(base, unfinished).reasons.join(' ')).toContain(
+      'ungraded',
+    )
+    const unpinned = graded(batch(before), before)
+    unpinned.repositories = unpinned.repositories.map(
+      ({ commit: _, ...r }) => r,
+    )
+    expect(compareLabBatches(base, unpinned).reasons.join(' ')).toContain(
+      'Not pinned',
+    )
+    const fewer = { 'obro79/Continuum': ['perfect'] } satisfies Record<
+      string,
+      LabRunGrade['tier'][]
+```
+- File `packages/agent-runtime/src/__tests__/loop-agent-steps.test.ts` (2 matching lines):
+```
+})
+        }
+        return promptSuccess(`progress-${calls}`)
+      },
+    })
+    expect(calls).toBe(9)
+    expect(result.output.type).not.toBe('error')
+    expect(JSON.stringify(result.agentState.messageHistory)).not.toContain(
+      TODO_LOOP_RECOVERY_MESSAGE,
+    )
+  })
+
+  describe('followup cards with unfinished to-dos', () => {
+    const answer = `Here is what changed.\n\n${'- A concrete change and why it was needed.\n'.repeat(10)}`
+    const answerNote = JSON.stringify(
+      SUGGEST_PROMPTS_BEFORE_ANSWER_MESSAGE,
+    ).slice(1, -1)
+    const followups = () =>
+      createToolCallChunk('suggest_followups', {
+        followups: [
+          { prompt: 'Continue with the next step', label: 'Continue' },
+        ],
+      })
+    const list = (doneCount: number, total = 3) =>
+      createToolCallChunk('write_todos', {
+…
+},
+      })
+
+      expect(calls).toBe(4)
+      expect(result.output.type).not.toBe('error')
+      expect(seenPrompts[1]).not.toContain('to-do list still has')
+      expect(seenPrompts[2]).toContain(
+        JSON.stringify(
+          'to-do list still has 2 unfinished items: "Step 2", "Step 3"',
+        ).slice(1, -1),
+      )
+      expect(nudges(result.agentState)).toBe(1)
+      // The unfinished list wins over asking for the answer.
+      expect(seenPrompts.join('\n')).not.toContain(answerNote)
+    })
+
+    it('ends on cards when every to-do is done', async () => {
+      let calls = 0
+      const result = await loopAgentSteps({
+        ...loopAgentStepsBaseParams,
+        promptAiSdkStream: async function* () {
+          if (++calls === 1) {
+            yield list(3)
+          } else {
+            yield { type: 'text', text: answer }
+```
+- File `cli/src/__tests__/release/deferred-update.test.ts` (1 matching line):
+```
+async ({ child, config, check, finish, exits, output }) => {
+        await check('0'.repeat(64))
+        expect(child.signals).toEqual([])
+        expect(exits).toEqual([])
+        await finish()
+        expect(readFileSync(config.binaryPath, 'utf8')).toBe('binary 1.0.0')
+        expect(output).toEqual([])
+        expect(exits).toEqual([0])
+      },
+    )
+  })
+
+  test('exit does not wait for an unfinished download or install it later', async () => {
+    await withFixture(
+      async ({ child, config, check, finish, exits, pauseDownload }) => {
+        const gate = pauseDownload()
+        const updating = check()
+        await gate.started
+        try {
+          await finish()
+          expect(exits).toEqual([0])
+        } finally {
+          gate.resume()
+          await updating
+        }
+```
+- File `cli/src/doctor/checks.ts` (1 matching line):
+```
+const full = path.join(input.configDir, name)
+    let stats: fs.Stats
+    try { stats = files.statSync(full) } catch { continue }
+    if (/\.old\.\d+(?:\.\d+)?$/.test(name)) { oldCopies++; bytes += stats.size }
+    else if (/\.(?:part|crdownload)$/.test(name) && input.now - stats.mtimeMs > 60 * 60_000) { partial++; bytes += stats.size }
+    else {
+      const pid = PID_DIR.exec(name)?.[1]
+      if (pid && stats.isDirectory() && !input.isAlive(Number(pid))) stale++
+    }
+  }
+  const out: DoctorFinding[] = []
+  if (oldCopies || partial)
+    out.push(finding('install.leftover-copies', 'info', 'install', `Old app copies and unfinished downloads use ${mb(bytes)}`,
+      `${[oldCopies ? plural(oldCopies, 'replaced copy', 'replaced copies') : '', partial ? plural(partial, 'unfinished download') : ''].filter(Boolean).join(' and ')} are left in the CLI's folder from earlier updates. On Windows a copy still in use cannot be deleted until it exits.`,
+      ['Quit every running copy of the CLI, then delete the files ending in `.old.<number>` or `.part` in its config folder.']))
+  if (stale)
+    out.push(finding('install.stale-download', 'info', 'install', `${plural(stale, 'download folder')} from a process that is gone`,
+      'An update download was interrupted and its folder was left behind. The next update starts over.', ['Delete the `.download-temp-<number>` folders in the CLI\'s config folder.']))
+  return out
+}
+
+// ---------------------------------------------------------------- sign-in
+
+/** The credentials file's shape and permissions. The token itself is never read into a finding. */
+export function authFindings(input: { configDir: string; platform: string; redact: DoctorRedactor; fs?: Fs; command: string }): DoctorFinding[] {
+```
+- File `cli/src/utils/split-mouse-report-guard.ts` (1 matching line):
+```
+import type { CliRenderer } from '@opentui/core'
+
+/**
+ * Keeps mouse reports that arrive split across stdin reads out of the input box.
+ *
+ * With mouse tracking on, the terminal sends each move or wheel tick as an SGR
+ * report, `ESC [ < 35 ; 76 ; 40 M`. OpenTUI's stdin parser waits a short time
+ * for the rest of an unfinished sequence, then flushes it. A report split
+ * right after `ESC [` (a slow ssh or relay hop, a busy machine) loses its
+ * introducer to that flush as an opaque `ESC [` response, and the rest,
+ * `<35;76;40M`, is then parsed as typed characters. OpenTUI recovers a report
+ * split after a lone ESC or after `ESC [ <`, but not this one.
+ *
+ * The guard watches the renderer's input sequences: after a flushed `ESC [`,
+ * keys that spell an SGR report body are swallowed. Nothing a person types
+ * produces a lone flushed `ESC [` followed by `<`, so typing is untouched.
+ */
+
+/** The introducer OpenTUI flushes on its own when a report is split after it. */
+const FLUSHED_CSI = '\x1b['
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/ads/sponsored-skill-checks.ts b/common/src/ads/sponsored-skill-checks.ts
+index ea239359d..fd0db4484 100644
+--- a/common/src/ads/sponsored-skill-checks.ts
++++ b/common/src/ads/sponsored-skill-checks.ts
+@@ -23,50 +23,60 @@ export type SponsoredSkillCheckStatus = 'pass' | 'fail' | 'skipped'
+ 
+ export type SponsoredSkillCheckResult = {
+   /** Retained for structured failure telemetry; absent on older results. */
+   kind?: SponsoredSkillCheck['kind']
+   id: string
+   label: string
+   status: SponsoredSkillCheckStatus
+   /** Why, in one line. On `fail` this is what the agent is told to fix. */
+   detail: string
+ }
+ 
+ export type SponsoredSkillCommandResult = {
+   exitCode: number
+   output: string
+   /** The command could not be started at all (missing binary, sandbox refusal). */
+   unavailable?: boolean
+ }
+ 
+ export type SponsoredSkillCheckContext = {
+   /** Every file in the worktree (tracked and untracked, ignored files excluded), repo-relative. */
+   files(): Promise<string[]> | string[]
+   /** Paths this run added or modified since the base revision. Deleted paths excluded. */
+   changedFiles(): Promise<string[]> | string[]
+   /** File text, or null when absent. */
+   readFile(path: string): Promise<string | null> | string | null
++  /**
++   * Tests a `file_contains` pattern outside this process. Given by a host that serves other runs
++   * on the same event loop: a skill's pattern can backtrack for minutes. Absent, it runs here.
++   * Null when it did not finish: the check fails, as an unavailable command does.
++   */
++  testPattern?(
++    pattern: string,
++    flags: string | undefined,
++    text: string,
++  ): Promise<boolean | null>
+   /** Runs `<package manager> run <script>`; `missing` when package.json has no such script. */
+   runScript(
+     script: SponsoredSkillScript,
+     timeoutSeconds: number,
+   ): Promise<SponsoredSkillCommandResult | 'missing'>
+   /** Runs argv with `argv[0]` already resolved (node, or a declared tool's pinned npx form). */
+   runCommand(
+     argv: string[],
+     timeoutSeconds: number,
+   ): Promise<SponsoredSkillCommandResult>
+   /** Whether the user handed this run the named credential. Never its value. */
+   credentialProvided(env: string): boolean
+   /** Whether the user answered Yes to the prompt of the step that owns `checkId`. */
+   userConfirmed(checkId: string): boolean
+ }
+ 
+ const DEFAULT_TIMEOUT_SECONDS = 120
+ const OUTPUT_TAIL = 600
+ 
+ /**
+  * A service-role key by name anywhere, a secret behind a browser-visible
+  * prefix, and live secret literals. A server-only `<VENDOR>_SECRET_KEY` name
+  * is legitimate and passes; its VALUE in a committed file does not.
+  */
+ const PRIVILEGED_SECRET_PATTERNS: readonly RegExp[] = [
+@@ -140,68 +150,79 @@ function packageDeclared(packageJson: string, name: string): boolean {
+ function envKeyDeclared(text: string, key: string): boolean {
+   return text
+     .split(/\r?\n/)
+     .some((line) => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`).test(line))
+ }
+ 
+ /**
+  * Runs one check. Never throws for a check's own failure: a missing file or a
+  * non-zero exit is a `fail` with a reason the agent can act on.
+  */
+ export async function evaluateSponsoredSkillCheck(
+   check: SponsoredSkillCheck,
+   ctx: SponsoredSkillCheckContext,
+   skill: Pick<SponsoredSkill, 'tools'>,
+ ): Promise<SponsoredSkillCheckResult> {
+   switch (check.kind) {
+     case 'file_exists': {
+       const hits = await matching(ctx, check.path, false)
+       return hits.length
+         ? result(check, 'pass', `found ${hits[0]}`)
+         : result(check, 'fail', `no file matches ${check.path}`)
+     }
+     case 'file_contains': {
+       const files = await matching(ctx, check.path, check.changedOnly ?? true)
+       const re = new RegExp(check.pattern, check.flags)
++      const matches = async (path: string) => {
++        const text = (await ctx.readFile(path)) ?? ''
++        return ctx.testPattern
++          ? ctx.testPattern(check.pattern, check.flags, text)
++          : re.test(text)
++      }
++      const unfinished = (path: string) =>
++        result(check, 'fail', `the pattern did not finish on ${path}`)
+       const scope = (check.changedOnly ?? true) ? 'changed file' : 'file'
+       if (check.absent) {
+         for (const path of files) {
+-          if (re.test((await ctx.readFile(path)) ?? '')) {
++          const matched = await matches(path)
++          if (matched === null) return unfinished(path)
++          if (matched) {
+             return result(
+               check,
+               'fail',
+               `${path} matches /${check.pattern}/, which must not appear`,
+             )
+           }
+         }
+         return result(check, 'pass', `${files.length} ${scope}(s) checked`)
+       }
+       if (!files.length)
+         return result(check, 'fail', `no ${scope} matches ${check.path}`)
+       for (const path of files) {
+-        if (re.test((await ctx.readFile(path)) ?? ''))
+-          return result(check, 'pass', `${path} matches`)
++        const matched = await matches(path)
++        if (matched === null) return unfinished(path)
++        if (matched) return result(check, 'pass', `${path} matches`)
+       }
+       return result(
+         check,
+         'fail',
+         `no ${scope} matching ${check.path} contains /${check.pattern}/`,
+       )
+     }
+     case 'package_declared': {
+       const packageJson = await ctx.readFile('package.json')
+       if (packageJson === null)
+         return result(check, 'fail', 'package.json is missing')
+       return packageDeclared(packageJson, check.name)
+         ? result(check, 'pass', `package.json declares ${check.name}`)
+         : result(check, 'fail', `package.json does not declare ${check.name}`)
+     }
+     case 'npm_version_floor': {
+       // Match `sponsoredRepoFacts`, which excludes `node_modules` even when
+       // `git ls-files` returns tracked or unignored dependency manifests.
+       const files = (await matching(ctx, check.path, false)).filter(
+         (path) => !path.split(/[\\/]/).includes('node_modules'),
+       )
+       for (const path of files) {
+         const text = await ctx.readFile(path)
+         if (text === null) continue
+         const parsed = parsePackageJsonDependencies(text)
+
+```
