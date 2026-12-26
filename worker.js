@@ -118,7 +118,7 @@ function sameOriginRequest (request) {
 export default {
   async fetch (request, env) {
     // Nothing may escape as a Worker-level throw: `run_worker_first` routes
-    // EVERY request through here, so one uncaught TypeError answers the whole
+    // every dynamic path (see wrangler.json) through here, so one uncaught TypeError answers the whole
     // zone -- static files included -- with Cloudflare's 1101 page. This exact
     // shape shipped once (assets binding missing -> env.ASSETS.fetch on
     // undefined); the catch below and fetchAsset() make that class of slip a
