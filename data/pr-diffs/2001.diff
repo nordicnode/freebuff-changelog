@@ -1,0 +1,467 @@
+diff --git a/packages/agent-runtime/src/__tests__/tool-stream-parser-leaked-markup.test.ts b/packages/agent-runtime/src/__tests__/tool-stream-parser-leaked-markup.test.ts
+new file mode 100644
+index 0000000000..0440f26ef4
+--- /dev/null
++++ b/packages/agent-runtime/src/__tests__/tool-stream-parser-leaked-markup.test.ts
+@@ -0,0 +1,75 @@
++import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
++import { promptSuccess } from '@codebuff/common/util/error'
++import { describe, expect, it } from 'bun:test'
++
++import { processStreamWithTools } from '../tool-stream-parser'
++
++import type { StreamChunk } from '@codebuff/common/types/contracts/llm'
++
++describe('processStreamWithTools foreign tool-call markup', () => {
++  it('removes leaked markup from streamed chunks and consolidated events', async () => {
++    const text = [
++      'Before.\n',
++      '<tool_calls>\n',
++      '<invoke name="example_tool">\n',
++      '<parameter name="value">123</parameter>\n',
++      '</invoke>\n',
++      '</tool_calls>',
++      '\nAfter.',
++    ]
++    const pieces = text.join('').match(/.{1,2}/gs) ?? []
++
++    async function* stream(): AsyncGenerator<StreamChunk, any> {
++      for (const piece of pieces) {
++        yield { type: 'text', text: piece }
++      }
++      return promptSuccess('message-id')
++    }
++
++    const streamed: string[] = []
++    const events: string[] = []
++    const noop = { onTagStart: () => {}, onTagEnd: () => {} }
++
++    for await (const chunk of processStreamWithTools({
++      ...TEST_AGENT_RUNTIME_IMPL,
++      stream: stream(),
++      processors: {},
++      defaultProcessor: () => noop,
++      onResponseChunk: (chunk) => {
++        if (chunk.type === 'text') events.push(chunk.text)
++      },
++      executeXmlToolCall: async () => {},
++    })) {
++      if (chunk.type === 'text') streamed.push(chunk.text)
++    }
++
++    expect(streamed.join('')).toBe('Before.\n\nAfter.')
++    expect(events).toEqual(['Before.\n\nAfter.'])
++  })
++
++  it('removes stray closing control tags from a streamed answer', async () => {
++    async function* stream(): AsyncGenerator<StreamChunk, any> {
++      yield { type: 'text', text: 'Answer text.' }
++      yield { type: 'text', text: '</parameter>' }
++      yield { type: 'text', text: '</invoke>' }
++      yield { type: 'text', text: '</tool_calls>' }
++      return promptSuccess('message-id')
++    }
++
++    const streamed: string[] = []
++    const noop = { onTagStart: () => {}, onTagEnd: () => {} }
++
++    for await (const chunk of processStreamWithTools({
++      ...TEST_AGENT_RUNTIME_IMPL,
++      stream: stream(),
++      processors: {},
++      defaultProcessor: () => noop,
++      onResponseChunk: () => {},
++      executeXmlToolCall: async () => {},
++    })) {
++      if (chunk.type === 'text') streamed.push(chunk.text)
++    }
++
++    expect(streamed.join('')).toBe('Answer text.')
++  })
++})
+diff --git a/packages/agent-runtime/src/tool-stream-parser.ts b/packages/agent-runtime/src/tool-stream-parser.ts
+index 1bb64e0c6d..d0a7c624c2 100644
+--- a/packages/agent-runtime/src/tool-stream-parser.ts
++++ b/packages/agent-runtime/src/tool-stream-parser.ts
+@@ -1,5 +1,6 @@
+ import {
+   createStreamParserState,
++  flushStreamParser,
+   parseStreamChunk,
+ } from './util/stream-xml-parser'
+ 
+@@ -107,6 +108,14 @@ export async function* processStreamWithTools(params: {
+     chunk: StreamChunk | undefined,
+   ): AsyncGenerator<StreamChunk> {
+     if (chunk === undefined) {
++      const trailingText = flushStreamParser(xmlParserState)
++      if (trailingText) {
++        buffer += trailingText
++        yield {
++          type: 'text',
++          text: trailingText,
++        }
++      }
+       await flush()
+       streamCompleted = true
+       return
+diff --git a/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts b/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
+index 6365720299..30d6f2ee24 100644
+--- a/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
++++ b/packages/agent-runtime/src/util/__tests__/stream-xml-parser.test.ts
+@@ -268,6 +268,31 @@ Thinking about the task...
+         { toolName: 'write_file', input: { content } },
+       ])
+     })
++
++    it('filters a foreign tool-call XML block instead of leaking it as text', () => {
++      const fullText = [
++        'Answer text.',
++        '<tool_calls>',
++        '<invoke name="example_tool">',
++        '<parameter name="value">123</parameter>',
++        '</invoke>',
++        '</tool_calls>',
++      ].join('\n')
++
++      expect(streamInChunks(fullText, 1).text).toBe('Answer text.\n')
++      expect(streamInChunks(fullText, 3).text).toBe('Answer text.\n')
++      expect(streamInChunks(fullText, 7).toolCalls).toEqual([])
++    })
++
++    it('filters stray closing control tags from a reply', () => {
++      const state = createStreamParserState()
++      const result = parseStreamChunk(
++        'Answer text.</parameter></invoke></tool_calls>',
++        state,
++      )
++
++      expect(result.filteredText).toBe('Answer text.')
++    })
+   })
+ })
+ 
+diff --git a/packages/agent-runtime/src/util/__tests__/tool-call-markup-filter.test.ts b/packages/agent-runtime/src/util/__tests__/tool-call-markup-filter.test.ts
+new file mode 100644
+index 0000000000..3831e02207
+--- /dev/null
++++ b/packages/agent-runtime/src/util/__tests__/tool-call-markup-filter.test.ts
+@@ -0,0 +1,103 @@
++import { describe, expect, it } from 'bun:test'
++
++import {
++  createToolCallMarkupFilterState,
++  filterToolCallMarkup,
++} from '../tool-call-markup-filter'
++
++describe('filterToolCallMarkup', () => {
++  const leakedBlock = [
++    '<tool_calls>',
++    '<invoke name="example_tool">',
++    '<parameter name="value">123</parameter>',
++    '</invoke>',
++    '</tool_calls>',
++  ].join('\n')
++
++  it('removes a complete foreign tool-call block', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup(
++      `Answer text.\n${leakedBlock}`,
++      state,
++      true,
++    )
++
++    expect(output).toBe('Answer text.\n')
++  })
++
++  it('preserves text before and after a block', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup(
++      `Before\n${leakedBlock}\nAfter`,
++      state,
++      true,
++    )
++
++    expect(output).toBe('Before\n\nAfter')
++  })
++
++  it('removes stray closing control tags from the end of a reply', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup(
++      'Answer text.</parameter></invoke></tool_calls>',
++      state,
++      true,
++    )
++
++    expect(output).toBe('Answer text.')
++  })
++
++  it('removes a block split at every possible chunk boundary', () => {
++    const input = `Before\n${leakedBlock}\nAfter`
++    for (let size = 1; size <= 12; size++) {
++      const state = createToolCallMarkupFilterState()
++      let output = ''
++      for (let i = 0; i < input.length; i += size) {
++        output += filterToolCallMarkup(input.slice(i, i + size), state)
++      }
++      output += filterToolCallMarkup('', state, true)
++      expect(output).toBe('Before\n\nAfter')
++    }
++  })
++
++  it('handles a foreign block split into 1-character chunks', () => {
++    const input = `Before${leakedBlock}After`
++    const state = createToolCallMarkupFilterState()
++    let output = ''
++    for (const char of input) {
++      output += filterToolCallMarkup(char, state)
++    }
++    output += filterToolCallMarkup('', state, true)
++
++    expect(output).toBe('BeforeAfter')
++  })
++
++  it('drops an unterminated foreign block at end of stream', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup(
++      'Answer.<tool_calls><invoke name="example_tool">partial',
++      state,
++      true,
++    )
++
++    expect(output).toBe('Answer.')
++  })
++
++  it('handles variants with spaces and antml prefixes', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup(
++      'A<tool calls><invoke name="x"></invoke></tool calls>B<antml:function_calls><invoke name="y"></invoke></antml:function_calls>C',
++      state,
++      true,
++    )
++
++    expect(output).toBe('ABC')
++  })
++
++  it('leaves ordinary comparison text unchanged', () => {
++    const state = createToolCallMarkupFilterState()
++    const output = filterToolCallMarkup('1 < 2 and 3 > 2', state, true)
++
++    expect(output).toBe('1 < 2 and 3 > 2')
++  })
++})
+diff --git a/packages/agent-runtime/src/util/stream-xml-parser.ts b/packages/agent-runtime/src/util/stream-xml-parser.ts
+index f3095d2ad5..4a1ed447a2 100644
+--- a/packages/agent-runtime/src/util/stream-xml-parser.ts
++++ b/packages/agent-runtime/src/util/stream-xml-parser.ts
+@@ -10,6 +10,13 @@ import {
+   toolXmlName,
+ } from '@codebuff/common/tools/constants'
+ 
++import {
++  createToolCallMarkupFilterState,
++  filterToolCallMarkup,
++} from './tool-call-markup-filter'
++
++import type { ToolCallMarkupFilterState } from './tool-call-markup-filter'
++
+ // Use flexible tag matching without requiring specific newlines
+ const startToolTag = `<${toolXmlName}>`
+ const endToolTag = `</${toolXmlName}>`
+@@ -26,6 +33,8 @@ export type StreamParserState = {
+   insideToolCall: boolean
+   /** Body of the open tool call, joined once its end tag arrives */
+   toolCallBody: string[]
++  /** Filter state for leaked non-Codebuff tool-call markup */
++  toolCallMarkupFilter: ToolCallMarkupFilterState
+ }
+ 
+ export type ParseResult = {
+@@ -43,6 +52,7 @@ export function createStreamParserState(): StreamParserState {
+     buffer: '',
+     insideToolCall: false,
+     toolCallBody: [],
++    toolCallMarkupFilter: createToolCallMarkupFilterState(),
+   }
+ }
+ 
+@@ -117,7 +127,20 @@ export function parseStreamChunk(
+     }
+   }
+ 
+-  return { filteredText, toolCalls }
++  return {
++    filteredText: filterToolCallMarkup(
++      filteredText,
++      state.toolCallMarkupFilter,
++    ),
++    toolCalls,
++  }
++}
++
++/**
++ * Releases or drops text held back at the end of the stream.
++ */
++export function flushStreamParser(state: StreamParserState): string {
++  return filterToolCallMarkup('', state.toolCallMarkupFilter, true)
+ }
+ 
+ /**
+diff --git a/packages/agent-runtime/src/util/tool-call-markup-filter.ts b/packages/agent-runtime/src/util/tool-call-markup-filter.ts
+new file mode 100644
+index 0000000000..5c5e46682f
+--- /dev/null
++++ b/packages/agent-runtime/src/util/tool-call-markup-filter.ts
+@@ -0,0 +1,152 @@
++/**
++ * Filters tool-call control markup emitted by models that do not use the
++ * <codebuff_tool_call> format. This is display/history cleanup only: these
++ * blocks are not executed as tool calls.
++ */
++
++const XML_PREFIXES = ['', 'antml:']
++const BLOCK_TAG_NAMES = [
++  'tool_calls',
++  'tool calls',
++  'tool_call',
++  'tool call',
++  'function_calls',
++  'function calls',
++  'function_call',
++  'function call',
++]
++
++const BLOCK_OPEN_TAGS = XML_PREFIXES.flatMap((prefix) =>
++  BLOCK_TAG_NAMES.map((name) => `<${prefix}${name}>`),
++)
++const BLOCK_CLOSE_TAGS = XML_PREFIXES.flatMap((prefix) =>
++  BLOCK_TAG_NAMES.map((name) => `</${prefix}${name}>`),
++)
++const STRAY_CONTROL_CLOSE_TAGS = [
++  ...BLOCK_CLOSE_TAGS,
++  ...XML_PREFIXES.flatMap((prefix) => [
++    `</${prefix}parameter>`,
++    `</${prefix}invoke>`,
++  ]),
++  // Control markers seen in issue #952/#953.
++  '</\uFF5C\uFF5Cparameter>',
++  '</\uFF5C\uFF5Cinvoke>',
++  '</\uFF5C\uFF5Ctool_calls>',
++]
++
++export type ToolCallMarkupFilterState = {
++  /** Text held back because it may be the start of a control tag. */
++  buffer: string
++  /** Whether we are suppressing a foreign tool-call block. */
++  insideBlock: boolean
++}
++
++export function createToolCallMarkupFilterState(): ToolCallMarkupFilterState {
++  return { buffer: '', insideBlock: false }
++}
++
++/**
++ * Removes leaked foreign tool-call XML from a streamed text chunk.
++ * Set final to true on the last call to drop buffered partial tags and
++ * unterminated blocks.
++ */
++export function filterToolCallMarkup(
++  chunk: string,
++  state: ToolCallMarkupFilterState,
++  final = false,
++): string {
++  let text = state.buffer + chunk
++  state.buffer = ''
++  let output = ''
++
++  while (text.length > 0) {
++    if (state.insideBlock) {
++      const close = findEarliestTag(text, BLOCK_CLOSE_TAGS)
++      if (close) {
++        text = text.slice(close.index + close.tag.length)
++        state.insideBlock = false
++        continue
++      }
++
++      if (final) {
++        text = ''
++        break
++      }
++
++      const partial = findLongestPartialSuffix(text, BLOCK_CLOSE_TAGS)
++      state.buffer = partial > 0 ? text.slice(-partial) : ''
++      text = ''
++      break
++    }
++
++    const open = findEarliestTag(text, BLOCK_OPEN_TAGS)
++    const strayClose = findEarliestTag(text, STRAY_CONTROL_CLOSE_TAGS)
++    const next =
++      open && (!strayClose || open.index <= strayClose.index)
++        ? ({ kind: 'open', ...open } as const)
++        : strayClose
++          ? ({ kind: 'close', ...strayClose } as const)
++          : null
++
++    if (next) {
++      output += text.slice(0, next.index)
++      text = text.slice(next.index + next.tag.length)
++      if (next.kind === 'open') {
++        state.insideBlock = true
++      }
++      continue
++    }
++
++    const partial = findLongestPartialSuffix(text, [
++      ...BLOCK_OPEN_TAGS,
++      ...STRAY_CONTROL_CLOSE_TAGS,
++    ])
++    if (partial > 0) {
++      output += text.slice(0, -partial)
++      if (!final) {
++        state.buffer = text.slice(-partial)
++      }
++    } else {
++      output += text
++    }
++    text = ''
++  }
++
++  return output
++}
++
++function findEarliestTag(
++  text: string,
++  tags: readonly string[],
++): { index: number; tag: string } | null {
++  let found: { index: number; tag: string } | null = null
++  for (const tag of tags) {
++    const index = text.indexOf(tag)
++    if (index === -1) continue
++    if (
++      !found ||
++      index < found.index ||
++      (index === found.index && tag.length > found.tag.length)
++    ) {
++      found = { index, tag }
++    }
++  }
++  return found
++}
++
++function findLongestPartialSuffix(
++  text: string,
++  tags: readonly string[],
++): number {
++  let longest = 0
++  for (const tag of tags) {
++    const maxOverlap = Math.min(text.length, tag.length - 1)
++    for (let length = maxOverlap; length > longest; length--) {
++      if (text.endsWith(tag.slice(0, length))) {
++        longest = length
++        break
++      }
++    }
++  }
++  return longest
++}
