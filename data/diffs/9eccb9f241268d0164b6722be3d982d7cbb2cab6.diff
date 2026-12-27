@@ -1,0 +1,453 @@
+diff --git a/sdk/src/__tests__/run-terminal-command.test.ts b/sdk/src/__tests__/run-terminal-command.test.ts
+index b35ad16d7..d1dcbd7e8 100644
+--- a/sdk/src/__tests__/run-terminal-command.test.ts
++++ b/sdk/src/__tests__/run-terminal-command.test.ts
+@@ -677,50 +677,108 @@ describe('managed background commands', () => {
+           () => readFileSync(a.stdoutPath, 'utf8').includes('ready'),
+           2000,
+         ),
+       ).toBe(true)
+       expect(isProcessRunning(a.processId)).toBe(true)
+       releaseBackgroundTerminalCommands(first.signal)
+       first.abort()
+       second.abort()
+       expect(await waitFor(() => !isProcessRunning(b.processId), 2000)).toBe(
+         true,
+       )
+       expect(isProcessRunning(a.processId)).toBe(true)
+     } finally {
+       try {
+         process.kill(
+           process.platform === 'win32' ? a.processId : -a.processId,
+           'SIGKILL',
+         )
+       } catch {}
+       second.abort()
+       for (const value of [a, b])
+         rmSync(join(value.stdoutPath, '..'), { recursive: true, force: true })
+     }
+   })
+ 
++  test('exiting right after a cancel still ends a Windows command and its tree', async () => {
++    if (process.platform !== 'win32') return
++
++    const tempDir = mkdtempSync(join(tmpdir(), 'codebuff-exit-kill-'))
++    const pidFile = join(tempDir, 'grandchild.pid')
++    const bashPath = (value: string) => value.replaceAll('\\', '/')
++    const fixture = join(
++      import.meta.dir,
++      'fixtures',
++      'windows-stubborn-grandchild.ts',
++    )
++    const moduleUrl = new URL('../tools/run-terminal-command.ts', import.meta.url)
++      .href
++    const command = `bun ${JSON.stringify(bashPath(fixture))} ${JSON.stringify(bashPath(pidFile))}`
++    let pids: number[] = []
++    try {
++      const parent = Bun.spawn(
++        [
++          process.execPath,
++          '-e',
++          `
++        import { existsSync } from 'fs';
++        import { runTerminalCommand } from ${JSON.stringify(moduleUrl)};
++        const abort = new AbortController();
++        await runTerminalCommand({command:${JSON.stringify(command)}, process_type:'BACKGROUND', cwd:${JSON.stringify(tmpdir())}, timeout_seconds:1, signal:abort.signal});
++        for (let i = 0; i < 400 && !existsSync(${JSON.stringify(pidFile)}); i++) await Bun.sleep(25);
++        await Bun.sleep(100);
++        abort.abort();
++        process.exit(0);
++      `,
++        ],
++        { stdout: 'ignore', stderr: 'pipe' },
++      )
++      const [stderr, exitCode] = await Promise.all([
++        new Response(parent.stderr).text(),
++        parent.exited,
++      ])
++      if (exitCode !== 0) {
++        throw new Error(`SDK subprocess exited ${exitCode}: ${stderr}`)
++      }
++      const fixturePids = JSON.parse(readFileSync(pidFile, 'utf8')) as {
++        parentPid: number
++        grandchildPid: number
++      }
++      pids = [fixturePids.parentPid, fixturePids.grandchildPid]
++      expect(
++        await waitFor(() => !pids.some((pid) => isProcessRunning(pid)), 2000),
++      ).toBe(true)
++    } finally {
++      for (const pid of pids) {
++        try {
++          process.kill(pid, 'SIGKILL')
++        } catch {}
++      }
++      rmSync(tempDir, { recursive: true, force: true })
++    }
++  }, 25_000)
++
+   test('a sandbox can retain a service across SDK exit; ordinary exit reaps it', async () => {
+     // Keep the file URL: pathname alone is /D:/... on Windows and also
+     // leaves spaces percent-encoded, neither of which is a module path.
+     const moduleUrl = new URL('../tools/run-terminal-command.ts', import.meta.url)
+       .href
+     for (const transfer of [false, true]) {
+       const parent = Bun.spawn(
+         [
+           process.execPath,
+           '-e',
+           `
+         import { runTerminalCommand, releaseBackgroundTerminalCommands } from ${JSON.stringify(moduleUrl)};
+         const abort = new AbortController();
+         const result = await runTerminalCommand({command:'sleep 60', process_type:'BACKGROUND', cwd:${JSON.stringify(tmpdir())}, timeout_seconds:1, signal:abort.signal});
+         if (${transfer}) releaseBackgroundTerminalCommands(abort.signal);
+         console.log(JSON.stringify(result[0].value));
+         process.exit(0);
+       `,
+         ],
+         { stdout: 'pipe', stderr: 'pipe' },
+       )
+       const [output, stderr, exitCode] = await Promise.all([
+         new Response(parent.stdout).text(),
+         new Response(parent.stderr).text(),
+         parent.exited,
+diff --git a/sdk/src/tools/run-terminal-command.ts b/sdk/src/tools/run-terminal-command.ts
+index 5902cacf8..a6951bfde 100644
+--- a/sdk/src/tools/run-terminal-command.ts
++++ b/sdk/src/tools/run-terminal-command.ts
+@@ -1,26 +1,26 @@
+-import { spawn, spawnSync } from 'child_process'
++import { execFile, spawn, spawnSync } from 'child_process'
+ import { randomUUID } from 'crypto'
+ import { closeSync, mkdtempSync, openSync, statSync, writeFileSync } from 'fs'
+ import { Readable as NodeReadable } from 'stream'
+ import * as os from 'os'
+ import * as path from 'path'
+ 
+ import type {
+   ChildProcess,
+   ChildProcessWithoutNullStreams,
+ } from 'child_process'
+ import type { Readable } from 'stream'
+ 
+ import { COMMAND_TIMEOUT_HINT } from '../../../common/src/tools/params/tool/run-terminal-command'
+ import { TERMINAL_COMMAND_TIMING_EVENT } from '../../../common/src/util/axiom-only-log'
+ import { shellMismatchHint } from '../../../common/src/util/shell-mismatch-hint'
+ import { stripColors } from '../../../common/src/util/string'
+ import { getSystemProcessEnv } from '../env'
+ import { createWindowsBashNotFoundError, findWindowsBash } from './windows-bash'
+ 
+ import type { CodebuffToolOutput } from '../../../common/src/tools/list'
+ import type { Logger } from '../../../common/src/types/contracts/logger'
+ 
+ const COMMAND_OUTPUT_LIMIT = 50_000
+ const TRUNCATION_MARKER = '\n[...TRUNCATED DUE TO LENGTH...]\n'
+ const MAX_PENDING_COLOR_SEQUENCE_LENGTH = 32
+@@ -191,109 +191,166 @@ export class BoundedOutputBuffer {
+ 
+       this.truncated = true
+       this.head = combined.slice(0, this.headLimit)
+       this.tail = this.tailLimit === 0 ? '' : combined.slice(-this.tailLimit)
+       return
+     }
+ 
+     this.tail =
+       this.tailLimit === 0
+         ? ''
+         : (this.tail + normalized).slice(-this.tailLimit)
+   }
+ 
+   get retainedLength(): number {
+     return this.head.length + this.tail.length
+   }
+ 
+   format(): string {
+     if (!this.truncated) {
+       return this.head
+     }
+     return this.head + TRUNCATION_MARKER + this.tail
+   }
+ }
+ 
+-/** Ends a shell and everything it started: its process group, or on Windows its tree (taskkill /T). */
+-export function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals) {
++/**
++ * Ends a shell and everything it started: its process group, or on Windows its tree (taskkill /T).
++ * On Windows the tree is still being ended when this returns; `afterTree` runs once it is.
++ */
++export function killProcessGroup(
++  child: ChildProcess,
++  signal: NodeJS.Signals,
++  afterTree?: () => void,
++) {
+   if (os.platform() === 'win32' && child.pid) {
+-    // Node's child.kill() only terminates the direct process on Windows. Since
+-    // the direct process is Git Bash, killing it first can orphan Bun/Node
+-    // grandchildren before the later SIGKILL escalation has a tree to find.
+-    // taskkill snapshots and force-terminates the complete descendant tree.
+-    const result = spawnSync(
+-      'taskkill.exe',
+-      ['/pid', String(child.pid), '/t', '/f'],
+-      {
+-        stdio: 'ignore',
+-        windowsHide: true,
+-        timeout: 5_000,
+-      },
+-    )
+-    if (!result.error && result.status === 0) return
++    killWindowsTree(child, child.pid, signal, afterTree)
++    return
+   }
+ 
+-  if (os.platform() !== 'win32' && child.pid) {
++  if (child.pid) {
+     try {
+       // Negative pid signals the whole process group.
+       process.kill(-child.pid, signal)
+       return
+     } catch {
+       // Process group may already be gone; fall back to a direct kill.
+     }
+   }
+   try {
+     child.kill(signal)
+   } catch {}
+ }
+ 
++/** Windows tree kills under way, each with how to do it over: the `exit` handler repeats them. */
++const windowsTreeKills = new Map<ChildProcess, () => void>()
++
++/**
++ * Node's child.kill() only terminates the direct process on Windows. Since the
++ * direct process is Git Bash, killing it first can orphan Bun/Node
++ * grandchildren before the later SIGKILL escalation has a tree to find.
++ * taskkill snapshots and force-terminates the complete descendant tree.
++ *
++ * Not waited for: taskkill takes seconds on a busy PC, and waiting stopped
++ * Desktop's whole local server for that long on every timeout, abort and Stop.
++ * A command stopped at its 295 s limit then answered after Cloud had given up
++ * on it at 300 s, and the agent never saw what it printed (12-26).
++ */
++function killWindowsTree(
++  child: ChildProcess,
++  pid: number,
++  signal: NodeJS.Signals,
++  afterTree?: () => void,
++) {
++  const args = ['/pid', String(pid), '/t', '/f']
++  const options = { windowsHide: true, timeout: 5_000 } as const
++  const finish = (ended: boolean) => {
++    if (!ended) {
++      try {
++        child.kill(signal)
++      } catch {}
++    }
++    afterTree?.()
++  }
++  if (exitSweep) {
++    if (exitSweep.killed.has(child)) return
++    exitSweep.killed.add(child)
++    const result = spawnSync('taskkill.exe', args, {
++      ...options,
++      stdio: 'ignore',
++    })
++    finish(!result.error && result.status === 0)
++    return
++  }
++  // The SIGKILL escalation, while the first taskkill is still walking the tree.
++  if (windowsTreeKills.has(child)) return
++  installExitSweep()
++  windowsTreeKills.set(child, () =>
++    killWindowsTree(child, pid, signal, afterTree),
++  )
++  const settle = (ended: boolean) => {
++    windowsTreeKills.delete(child)
++    finish(ended)
++  }
++  try {
++    execFile('taskkill.exe', args, options, (error) => settle(!error))
++  } catch {
++    settle(false)
++  }
++}
++
+ /**
+  * Windows has no process groups, and Git Bash breaks the parent links taskkill
+  * /T follows: a program bash forks and then execs is a new Windows process
+  * whose parent has already exited. The members of a timed-out
+  * `find | xargs grep | head` survived the tree kill that way and kept running
+  * after the app quit. Every MSYS descendant inherits the command's environment,
+  * so each command carries a tag of its own there, and the sweep ends the MSYS
+  * processes that still have it: never another command's, never the user's.
+  */
+ export const WINDOWS_COMMAND_TAG = 'CODEBUFF_TERMINAL_COMMAND_ID'
+ // The arguments are `TAG=<id>` entries, one per command. Builtins only: every
+ // fork under MSYS costs tens of ms. /proc lists this MSYS install's processes
+ // (Linux has the same layout, which is how the test runs it); the sweep's own
+ // environment has no tag.
+ export const WINDOWS_SWEEP_SCRIPT =
+   'for f in /proc/[0-9]*/environ; do mapfile -d "" -t e < "$f" || continue; ' +
+   'for v in "${e[@]}"; do for t in "$@"; do if [ "$v" = "$t" ]; then p=${f#/proc/}; kill -9 "${p%/environ}"; continue 3; fi; done; done; ' +
+   'done 2>/dev/null'
+ 
++type ExitSweep = {
++  request?: TerminalCommandSpawnRequest
++  tags: string[]
++  /** Windows trees the handler already ended. */
++  killed: Set<ChildProcess>
++}
+ /**
+  * Set while the `exit` handler kills what is still running: each kill adds its
+  * tag here instead of starting a Git Bash of its own, and the handler runs one
+  * sweep for all of them (Desktop gives the process 3 s on Windows quit).
+  */
+-let exitSweep: { request?: TerminalCommandSpawnRequest; tags: string[] } | null =
+-  null
++let exitSweep: ExitSweep | null = null
+ 
+ /** `wait`: block until it is done, as the `exit` handler must; otherwise it runs in the background. */
+ function sweepWindowsCommand(
+   request: TerminalCommandSpawnRequest,
+   tags: string[],
+   wait: boolean,
+ ) {
+   const args = [
+     '-c',
+     WINDOWS_SWEEP_SCRIPT,
+     'sweep',
+     ...tags.map((tag) => `${WINDOWS_COMMAND_TAG}=${tag}`),
+   ]
+   const options = { env: request.env, stdio: 'ignore', windowsHide: true } as const
+   try {
+     if (wait) spawnSync(request.executable, args, { ...options, timeout: 5_000 })
+     else spawn(request.executable, args, options).once('error', () => {}).unref()
+   } catch {
+     // Cleanup never changes a command's result.
+   }
+ }
+ 
+ function isProcessGroupAlive(child: ChildProcess): boolean {
+   if (!child.pid) return false
+   if (os.platform() === 'win32') {
+@@ -335,54 +392,54 @@ export type ActiveTerminalCommandProcess = {
+ }
+ 
+ /**
+  * Return the process IDs owned by in-flight terminal tools. Commands are
+  * started in their own process group on POSIX, where the group ID matches the
+  * child PID. No command text or environment is exposed: diagnostics are often
+  * pasted into bug reports and those values may contain secrets.
+  */
+ export function getActiveTerminalCommandProcesses(): ActiveTerminalCommandProcess[] {
+   forgetEndedBackgroundCommands()
+   return Array.from(liveChildren).flatMap((child) => {
+     if (!child.pid) return []
+     return [
+       {
+         pid: child.pid,
+         ...(os.platform() === 'win32' ? {} : { processGroupId: child.pid }),
+       },
+     ]
+   })
+ }
+ 
+ function installExitSweep() {
+   if (exitSweepInstalled) return
+   exitSweepInstalled = true
+   process.on('exit', () => {
+-    const sweep: { request?: TerminalCommandSpawnRequest; tags: string[] } = {
+-      tags: [],
+-    }
++    const sweep: ExitSweep = { tags: [], killed: new Set() }
+     exitSweep = sweep
++    // One still under way may end with this process, half done.
++    for (const again of windowsTreeKills.values()) again()
+     for (const child of liveChildren) {
+       try {
+         child.kill('SIGKILL')
+       } catch {}
+     }
+     exitSweep = null
+     if (sweep.request && sweep.tags.length)
+       sweepWindowsCommand(sweep.request, sweep.tags, true)
+   })
+ }
+ 
+ /**
+  * Commands run under Git Bash on Windows, where `nul` is not the null device:
+  * redirecting to it creates a literal file named "nul" (via an NT path that
+  * bypasses the reserved-name check) that Windows tools then refuse to delete.
+  * Models frequently emit cmd-style `> nul 2>&1`, so rewrite `nul` redirection
+  * targets to /dev/null.
+  */
+ export function rewriteWindowsNulRedirects(command: string): string {
+   return command.replace(/([<>]\s*)nul(?![\w.])/gi, '$1/dev/null')
+ }
+ 
+ /**
+  * The error to report for a spawn that failed because `directory` is missing
+  * or not a directory, or null for any other failure.
+@@ -488,60 +545,60 @@ export function spawnDirectTerminalCommand(
+       }
+     }
+ 
+     // SYNC commands do not transfer ownership of background descendants. Reap
+     // anything the shell detached after it reported successful completion,
+     // without making an infinite-timeout terminal tool wait forever.
+     killProcessGroup(child, 'SIGTERM')
+     if (await waitForProcessExit(isAlive, KILL_ESCALATION_MS)) return exitCode
+ 
+     killProcessGroup(child, 'SIGKILL')
+     await waitForProcessExit(isAlive, KILL_ESCALATION_MS)
+     return exitCode
+   })
+ 
+   return {
+     pid: child.pid,
+     write: data => { child.stdin.write(data) },
+     stdout: child.stdout,
+     stderr: child.stderr,
+     completion,
+     kill: (signal) => {
+       if (ownerGraceMs !== undefined) {
+         if (emptied) return
+         ownerKilledAt = Date.now()
+       }
+-      killProcessGroup(child, signal)
+       // After the tree kill, so the shell cannot start another one meanwhile.
+       // In the background: a Git Bash start would block this process's event
+       // loop for every timeout, abort and Stop. Only the exit handler waits.
+-      if (windowsTag) {
++      killProcessGroup(child, signal, () => {
++        if (!windowsTag) return
+         if (exitSweep) {
+           exitSweep.request ??= request
+           exitSweep.tags.push(windowsTag)
+         } else sweepWindowsCommand(request, [windowsTag], false)
+-      }
++      })
+     },
+     isAlive,
+   }
+ }
+ 
+ export function runTerminalCommand({
+   command,
+   process_type,
+   cwd,
+   timeout_seconds,
+   env,
+   scrubEnvironmentKeys,
+   scrubEnvironmentValues,
+   signal,
+   terminalCommandBroker,
+   onTiming,
+   onBackgroundCommandExit,
+   backgroundWakeNote,
+ }: {
+   command: string
+   process_type: 'SYNC' | 'BACKGROUND'
+   cwd: string
+   timeout_seconds: number
+   env?: NodeJS.ProcessEnv
+   /** Keys removed after merging the host environment. Used for run-only keys. */
