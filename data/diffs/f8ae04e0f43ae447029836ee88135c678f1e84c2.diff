@@ -1,0 +1,330 @@
+diff --git a/common/src/sites/__tests__/publish.test.ts b/common/src/sites/__tests__/publish.test.ts
+index c52961229..149e2fc8d 100644
+--- a/common/src/sites/__tests__/publish.test.ts
++++ b/common/src/sites/__tests__/publish.test.ts
+@@ -867,50 +867,83 @@ test('a refused Worker startup says what to fix, from its label alone', () => {
+     expect(startup({ cause: 'missing_module', moduleKind })).toMatch(/^Cloudflare could not start the built Worker: .*publish again\.$/)
+   expect(startup({ cause: 'syntax_error' })).toContain('syntax error')
+   expect(startup({ cause: 'reference_error' })).toContain('request handler')
+   expect(startup({ cause: 'global_scope_io' })).toContain('top level')
+   expect(startup({ cause: 'startup_cpu' })).toContain('too much CPU')
+   // Receipts from before the label, and labels this side doesn't know.
+   const generic = 'it failed startup validation'
+   expect(startup()).toContain(generic)
+   expect(startup({ cause: 'unrecognized' })).toContain(generic)
+   // Only a builtin-shaped name is ever quoted back.
+   expect(startup({ cause: 'missing_module', nodeBuiltin: '"; rm -rf /' })).not.toContain('rm -rf')
+   for (const label of ['missing_module', 'syntax_error', 'type_error', 'uncaught_other', 'startup_memory'])
+     expect(startup({ cause: label })).toMatch(/^Cloudflare could not start the built Worker: .*publish again\.$/)
+ })
+ 
+ test('Windows package shims use only fixed words', () => {
+   for (const action of ['install', 'installDev', 'build', 'wrangler'] as const) {
+     const windows = packageInvocation('pnpm', action, 'win32')
+     expect(windows.command).toBe('cmd.exe')
+     expect(windows.args[3]).toMatch(/^[A-Za-z0-9@/_. -]+$/)
+     expect(packageInvocation('bun', action, 'win32').command).toBe('bun')
+   }
+   expect(packageInvocation('yarn', 'build', 'linux').args).toEqual(['run', 'build'])
+ })
+ 
++test.skipIf(process.platform === 'win32' || !Bun.which('node') || !Bun.which('npm'))(
++  'Windows Publish can install and build with an exe-only package manager',
++  async () => {
++    // Run real, offline npm under the name of a native Windows launcher.
++    // Only the preparation program sees win32. The child processes run normally.
++    const root = await project({
++      'deploy.json': '{}',
++      'package.json': JSON.stringify({
++        name: 'native-launcher',
++        dependencies: { tool: 'file:./tool' },
++        scripts: { build: 'node build.cjs' },
++      }),
++      '.npmrc': 'offline=true\naudit=false\n',
++      'tool/package.json': JSON.stringify({ name: 'tool', version: '1.0.0' }),
++      'build.cjs': "require('fs').writeFileSync('built', require('tool/package.json').version)",
++    })
++    const bin = join(root, 'Tools & Apps')
++    await mkdir(bin)
++    for (const tool of ['node', 'sh', 'npm']) {
++      await symlink(Bun.which(tool)!, join(bin, tool === 'npm' ? 'npm.exe' : tool))
++    }
++    execFileSync(Bun.which('node')!, ['--input-type=module', '-'], {
++      cwd: root,
++      input: "const process = Object.create(globalThis.process, { platform: { value: 'win32' } });\n" + sitePreparationScript(),
++      env: { HOME: root, PATH: bin },
++      timeout: 10_000,
++      stdio: 'pipe',
++    })
++    expect(await readFile(join(root, 'built'), 'utf8')).toBe('1.0.0')
++  },
++  15_000,
++)
++
+ test('a static site is prepared from public files only and passes the upload checks', async () => {
+   const root = await project({
+     'index.html': '<h1>hi</h1>',
+     'css/site.css': 'body{}',
+     '.env': 'SECRET=1',
+     'app.js.map': '{}',
+     'freebuff-realtime/worker.js': 'private local-only helper',
+   })
+   const result = await prepareSiteLocally(root)
+   expect(result).toMatchObject({ kind: 'static', manifestPath: 'freebuff-sites-build/manifest.json', usesAuth: false })
+   const bundle = await bundleSite(root, result.manifestPath!)
+   expect(bundle.entrypoint).toBe('worker.js')
+   expect(bundle.assets?.map((asset) => asset.path)).toEqual(['/css/site.css', '/index.html'])
+   expect(bundle.spa).toBe(false)
+   expect(await readFile(join(root, '.gitignore'), 'utf8')).toContain('/freebuff-sites-build/')
+ })
+ 
+ test('Publish works beside an unrelated build folder without writing or serving its files', async () => {
+   const root = await project({
+     'index.html': 'public',
+     'freebuff-sites-build/build.log': 'private notes',
+     'freebuff-sites-build/assets/internal.txt': 'private data',
+   })
+   for (let i = 0; i < 2; i++) {
+     const result = await prepareSiteLocally(root)
+diff --git a/common/src/sites/build-launcher.ts b/common/src/sites/build-launcher.ts
+index 22b1f154d..d3fec23a0 100644
+--- a/common/src/sites/build-launcher.ts
++++ b/common/src/sites/build-launcher.ts
+@@ -1,24 +1,51 @@
++// A Windows package manager can be a standalone executable instead of a
++// .cmd shim. Preserve the existing shim path when present. Only launch a
++// native alternative by absolute path, with the original argument array.
++export const SITE_PACKAGE_LAUNCHER = String.raw`
++  const managerExe = (() => {
++    if (process.platform !== 'win32' || manager === 'bun') return;
++    const file = path => { try { return statSync(path).isFile(); } catch { return false; } };
++    let exe;
++    if (file(join(project, manager + '.cmd'))) return;
++    for (const entry of (childEnv.PATH || '').split(delimiter)) {
++      const dir = entry.replace(/^"(.+)"$/, '$1');
++      if (file(resolve(project, dir, manager + '.cmd'))) return;
++      if (!exe && isAbsolute(dir)) {
++        const candidate = join(dir, manager + '.exe');
++        if (file(candidate)) exe = candidate;
++      }
++    }
++    return exe;
++  })();
++  const commandPlatform = process.platform === 'win32' && !managerExe ? 'win32' : 'posix';
++  const packageCommand = ({ command }) => {
++    if (command === 'cmd.exe') return childEnv.ComSpec || 'cmd.exe';
++    if (command === 'bun') return bun;
++    return managerExe || command;
++  };
++`
++
+ // Shared by the two credential-free Node preparation programs. A restored
+ // checkout can have the package but no launcher, or a link whose target has
+ // lost its execute bit. Look for a usable workspace or PATH alternative too.
+ export const SITE_BUILD_LAUNCHER = String.raw`
+   const missingBuildLauncher = (tool, checkManager = true) => {
+     const suffixes = process.platform === 'win32' ? ['.cmd', '.exe', '.bat', '.com'] : [''];
+     const hasBin = (dir, name) => suffixes.some(ext => {
+       const path = join(dir, name + ext);
+       try {
+         if (!statSync(path).isFile()) return false;
+         if (process.platform !== 'win32') accessSync(path, constants.X_OK);
+         return true;
+       } catch { return false; }
+     });
+     const dirs = (childEnv.PATH || '').split(delimiter).map(dir => resolve(project, dir));
+     if (checkManager && !dirs.some(dir => hasBin(dir, manager))) return true;
+     // A workspace may have its own link even when the package is hoisted.
+     for (let dir = project; ; dir = dirname(dir)) {
+       if (hasBin(join(dir, 'node_modules/.bin'), tool)) return false;
+       if (dir === dirname(dir)) break;
+     }
+     return !dirs.some(dir => hasBin(dir, tool));
+   };
+ `
+diff --git a/common/src/sites/next-prepare.ts b/common/src/sites/next-prepare.ts
+index 96c08c9bc..6ee1fa74a 100644
+--- a/common/src/sites/next-prepare.ts
++++ b/common/src/sites/next-prepare.ts
+@@ -1,32 +1,32 @@
+ import {
+   SITE_ASSET_CONFIG_PATHS,
+   SITE_MAX_INLINE_BYTES,
+   SITE_MAX_INLINE_CONTENT_BYTES,
+ } from './assets'
+ import { SITE_BUILD_DIRECTORY } from './build-directory'
+-import { SITE_BUILD_LAUNCHER } from './build-launcher'
++import { SITE_BUILD_LAUNCHER, SITE_PACKAGE_LAUNCHER } from './build-launcher'
+ import { SitesClientError } from './errors'
+ import {
+   REALTIME_LOCAL_BINDING,
+   realtimePreparationFiles,
+ } from './realtime-prepare'
+ import { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+ 
+ /** Keep this adapter/Wrangler pair together: the generated cache format is versioned. */
+ export { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+ /** How long one preparation may run: install, Next.js build, OpenNext, Wrangler's dry run. */
+ export const NEXT_PREPARE_MS = 15 * 60 * 1000
+ export const NEXT_RESULT_PREFIX = 'FREEBUFF_NEXT_RESULT:'
+ export const NEXT_ERROR_PREFIX = 'FREEBUFF_NEXT_ERROR:'
+ 
+ // The VM can print arbitrary output. Only these fixed categories can reach
+ // the Cloud Publish log, even if the project produces its own marker.
+ const BUILD_ISSUE_PREFIX = 'FREEBUFF_NEXT_BUILD_ISSUE:'
+ const BUILD_ISSUES = {
+   memory: ['heap out of memory', 'reached heap limit'],
+   font_fetch: ['from google fonts', 'failed to download font', 'error while requesting resource from https://fonts.'],
+   module_missing: ['module not found:', 'cannot find module', 'cannot find package'],
+   typescript: ['type error:', 'error ts', 'failed to type check'],
+   prerender: ['error occurred prerendering', 'failed to collect page data', 'error occurred generating static'],
+   webpack_conflict: ['this build is using turbopack, with a `webpack` config'],
+   compile: ['failed to compile', 'turbopack build failed'],
+@@ -449,53 +449,53 @@ ${SITE_BUILD_DIRECTORY}
+   // in advance. Leave ranges, aliases and workspace resolution to npm.
+   if (!installedNext && manager === 'npm' && project === root &&
+       !pkg.workspaces && !pkg.overrides && !pkg.optionalDependencies?.next &&
+       !(pkg.dependencies?.next && pkg.devDependencies?.next)) {
+     const pin = pkg.dependencies?.next ?? pkg.devDependencies?.next;
+     if (typeof pin === 'string' && /^\d+\.\d+\.\d+$/.test(pin)) assertSupportedNext(pin);
+   }
+   stage = 'installing the OpenNext adapter';
+   // A Bun installed after Desktop started, or whose installer only set BUN_INSTALL, is missing from
+   // the PATH this process inherited, and spawn('bun') was ENOENT with Bun installed. Look where Bun
+   // installs itself, then at the Bun the host runs on, and put its folder on PATH: OpenNext's build
+   // runs "bun run build" by name.
+   let bun = 'bun';
+   if (manager === 'bun') {
+     const name = process.platform === 'win32' ? 'bun.exe' : 'bun';
+     const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };
+     if (!(childEnv.PATH || '').split(delimiter).some((dir) => dir && isFile(join(dir, name)))) {
+       const homes = [process.env.USERPROFILE, process.env.HOME].filter(Boolean).map((home) => join(home, '.bun', 'bin', name));
+       const found = [process.env.BUN_INSTALL && join(process.env.BUN_INSTALL, 'bin', name), ...homes, process.env.FREEBUFF_BUN].find((path) => path && isAbsolute(path) && basename(path).toLowerCase() === name && isFile(path));
+       if (!found) throw safeError('This project installs with Bun, but Bun was not found on PATH or in ~/.bun/bin. Install Bun, then prepare the project again.');
+       bun = found;
+       childEnv.PATH = childEnv.PATH ? childEnv.PATH + delimiter + dirname(found) : dirname(found);
+     }
+   }
+   if (installed('@opennextjs/cloudflare') !== input.adapterVersion || installed('wrangler') !== input.wranglerVersion || !installedNext) {
+-    const invocation=input.installCommands[process.platform==='win32'?'win32':'posix'][manager];
+-    const command=invocation.command==='cmd.exe'?(childEnv.ComSpec||'cmd.exe'):invocation.command==='bun'?bun:invocation.command;
+-    await run(command, invocation.args, invocation.windowsVerbatimArguments);
++${SITE_PACKAGE_LAUNCHER}
++    const invocation = input.installCommands[commandPlatform][manager];
++    await run(packageCommand(invocation), invocation.args, invocation.windowsVerbatimArguments);
+   }
+   const currentPackage = await json(pkgPath);
+   if (!currentPackage.scripts?.build) {
+     currentPackage.scripts = {...currentPackage.scripts, build:'next build'};
+     await writeFile(pkgPath,JSON.stringify(currentPackage,null,2)+'\n');
+   }
+   const nextVersion = installed('next');
+   assertSupportedNext(nextVersion);
+   const generated = async (name, content) => {
+     const path = join(project, name);
+     if (await exists(path)) {
+       if ((await lstat(path)).isSymbolicLink() || !(await readFile(path, 'utf8')).startsWith(marker)) throw safeError(name + ' already exists and is not generated by Freebuff. Rename it before preparing the project.');
+     }
+     await writeFile(path, marker + content);
+   };
+   let userConfig;
+   for (const name of ['open-next.config.ts','open-next.config.js','open-next.config.mjs']) if (await exists(join(project, name))) { userConfig = name; break; }
+   // An explicit .ts import needs a tsconfig opt-in (TS5097), while NodeNext
+   // ESM rejects extensionless imports. TypeScript and esbuild resolve .js
+   // to .ts when no JS sibling exists. Preserve the original file selection
+   // in ambiguous projects and keep the JS-only suppression off TS configs.
+   let userImport = userConfig;
+   if (userConfig === 'open-next.config.ts' &&
+       !(await exists(join(project, 'open-next.config'))) &&
+       !(await exists(join(project, 'open-next.config.tsx')))) {
+diff --git a/common/src/sites/publish.ts b/common/src/sites/publish.ts
+index f27f451eb..00155841c 100644
+--- a/common/src/sites/publish.ts
++++ b/common/src/sites/publish.ts
+@@ -1,28 +1,28 @@
+ import { randomUUID } from 'node:crypto'
+ import { SITE_BUILD_DIRECTORY } from './build-directory'
+-import { SITE_BUILD_LAUNCHER } from './build-launcher'
++import { SITE_BUILD_LAUNCHER, SITE_PACKAGE_LAUNCHER } from './build-launcher'
+ import { SitesClientError } from './errors'
+ import {
+   NEXT_WRANGLER_VERSION,
+   runLocalPreparation,
+   stopPreparation,
+ } from './next-prepare'
+ import {
+   SITE_DEPLOY_MANIFEST_FILES,
+   SITE_SERVER_PACKAGES,
+   SITE_VITE_BUILD_ALIAS,
+   SITE_VITE_BUILD_SCRIPT,
+   SITE_VITE_BUILD_TARGET,
+   SITE_VUE_BUILD_SCRIPTS,
+ } from './project-context'
+ import {
+   sitePublishFailureReason,
+   sitePublishName,
+   sitePublishReasonToken,
+   type SitePublishEvent,
+   type SitePublishFailureCode,
+   type SitePublishReplace,
+   type SitePublishResult,
+ } from './publish-events'
+ 
+ /**
+@@ -927,53 +927,54 @@ ${SITE_BUILD_DIRECTORY}
+     child.once('close', (code) => code === 0 ? resolve() : reject(new Error('command failed')));
+   });
+   let manager = typeof pkg?.packageManager === 'string' ? pkg.packageManager.split('@')[0] : null;
+   if (!manager) for (const [lock, name] of [['bun.lock','bun'], ['bun.lockb','bun'], ['pnpm-lock.yaml','pnpm'], ['yarn.lock','yarn'], ['package-lock.json','npm']]) if (await exists(join(project, lock))) { manager = name; break; }
+   manager ||= 'npm';
+   if (pkg && !['bun','npm','pnpm','yarn'].includes(manager)) throw safeError('Use npm, Bun, pnpm or Yarn to install this project.');
+   // This program runs on Bun only when the computer has no Node.js (prepareSiteLocally), so npm, pnpm and
+   // Yarn cannot run their builds: Bun installs and builds in their place. --no-save leaves package.json
+   // alone, and the bun.lock Bun migrates from their lockfile anyway is removed.
+   const standIn = !!pkg && !!process.versions.bun && manager !== 'bun';
+   if (standIn) manager = 'bun';
+   const bunLock = join(project, 'bun.lock');
+   const hadBunLock = await exists(bunLock);
+   let bun = 'bun';
+   if (pkg && manager === 'bun') {
+     const name = process.platform === 'win32' ? 'bun.exe' : 'bun';
+     const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };
+     if (!(childEnv.PATH || '').split(delimiter).some((dir) => dir && isFile(join(dir, name)))) {
+       const homes = [process.env.USERPROFILE, process.env.HOME].filter(Boolean).map((home) => join(home, '.bun', 'bin', name));
+       const found = [process.env.BUN_INSTALL && join(process.env.BUN_INSTALL, 'bin', name), ...homes, process.env.FREEBUFF_BUN].find((path) => path && isAbsolute(path) && basename(path).toLowerCase() === name && isFile(path));
+       if (!found) throw safeError('This project installs with Bun, but Bun was not found on PATH or in ~/.bun/bin. Install Bun, then publish again.');
+       bun = found;
+       childEnv.PATH = childEnv.PATH ? childEnv.PATH + delimiter + dirname(found) : dirname(found);
+     }
+   }
++${SITE_PACKAGE_LAUNCHER}
+   const packageManager = async (action) => {
+-    const invocation = input.commands[process.platform === 'win32' ? 'win32' : 'posix'][manager][action];
+-    const command = invocation.command === 'cmd.exe' ? (childEnv.ComSpec || 'cmd.exe') : invocation.command === 'bun' ? bun : invocation.command;
++    const invocation = input.commands[commandPlatform][manager][action];
++    const command = packageCommand(invocation);
+     // A Bun checkout can already have a production-only install. Restore
+     // its build tools without rewriting the project's package or lockfile.
+     const noSave = (standIn && action !== 'build') || (manager === 'bun' && action === 'installDev');
+     if (!noSave) return run(command, invocation.args, invocation.windowsVerbatimArguments);
+     try { await run(command, [...invocation.args, '--no-save'], invocation.windowsVerbatimArguments); }
+     finally { if (standIn && !hadBunLock) await rm(bunLock, { force: true }); }
+   };
+   // The runtime this program runs on, for the programs it starts itself.
+   const runSelf = (args) => run(process.execPath, process.versions.bun ? ['--no-env-file', ...args] : args);
+   // Walk node_modules directly on disk: calling createRequire().resolve before
+   // Wrangler is installed poisons Node 20/24/26's resolution cache so the lookup
+   // still fails after the install step succeeds.
+   const packageRoot = (name) => {
+     for (let directory = project; ; directory = dirname(directory)) {
+       const candidate = join(directory, 'node_modules', name);
+       if (existsSync(join(candidate, 'package.json'))) return realpathSync(candidate);
+       if (dirname(directory) === directory) throw new Error('Package not found: ' + name);
+     }
+   };
+   const installed = (name) => { try { return packageRoot(name); } catch { return null; } };
+ ${SITE_BUILD_LAUNCHER}
+   // A production-only install can omit either tool in a TypeScript
+   // Vite build. Restore missing tools before running the script once.
+   if (pkg) {
+     const modules = join(project, 'node_modules');
