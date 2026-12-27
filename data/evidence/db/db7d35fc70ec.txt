@@ -1,0 +1,768 @@
+Date: 2026-12-27T09:14:11Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +45 / -14
+Analysis notes: Shared/Core changes across 1 file(s) (+45/−14).
+Modified files: common/src/sites/assets.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Prefer smaller requests when the last MiB would not save a session. - Each upload opens a separate hosting session. Combine whole reads first. When a large read separates two that fit together, try packing the reads by size too. Keep the existing order unless it costs a request. - If all reads could fit together, the first pass would already do it. - At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits the 36 MiB JSON cap. Don't trade an upload for extra VM commands. - Target for one file read. A larger file is read on its own.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Constants newly defined: PREFERRED_UPLOAD_BYTES = 24 * 1024 * 1024 (a definition alone changes nothing at runtime; if the diff shows no reader, say it is in place and does nothing yet)
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/sites/assets.ts`:
+```
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/sites/assets.ts` (200 lines):
+```
+import { createHash } from 'node:crypto'
+
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+export const SITE_MAX_ASSETS = 20_000
+export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+/** Worker modules, private cache records and inline files, decoded, in one deploy body. */
+export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
+/** Bound the work a small compressed upload can ask of the Sites API. */
+export const SITE_UPLOAD_MAX_EXPANSION = 32
+/** Whole pages and scripts the server can require in the inline body. */
+export const SITE_MAX_INLINE_CONTENT_BYTES = 8 * 1024 * 1024
+/** Worker modules after gzip: Cloudflare's Worker size limit. */
+export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
+/** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
+export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
+/** Target for one file read. A larger file is read on its own. */
+export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
+/** Prefer smaller requests when the last MiB would not save a session. */
+const PREFERRED_UPLOAD_BYTES = 24 * 1024 * 1024
+export const SITE_UPLOAD_CHUNK_FILES = 1_000
+/**
+ * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
+ * with one VM command that carries their paths, and Linux caps one argument
+ * at 128 KiB.
+ */
+export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
+
+export const SITE_TOO_MANY_FILES_MESSAGE =
+  'A site may contain at most 20,000 files.'
+export const SITE_FILE_TOO_LARGE_MESSAGE =
+  'Each site file may be at most 25 MiB.'
+export const siteFileTooLargeMessage = (path: string) =>
+  `Each site file may be at most 25 MiB: ${path}`
+export const SITE_INLINE_TOO_LARGE_MESSAGE =
+  'Worker code and Next.js cache files may total at most 32 MiB.'
+export const SITE_WORKER_TOO_LARGE_MESSAGE =
+  'Worker code may be at most 10 MiB compressed.'
+export const SITE_FILE_CHANGED_MESSAGE =
+  'Site file changed during upload. Rebuild and retry.'
+
+/** One static file of a deployment, by content. */
+export type SiteAssetEntry = { path: string; hash: string; size: number }
+
+export const sha256Hex = (bytes: Uint8Array) =>
+  createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * Asset rules Cloudflare reads as configuration, never as served files. They
+ * always travel inline with the deploy.
+ */
+export const SITE_ASSET_CONFIG_PATHS = ['/_headers', '/_redirects'] as const
+export const isSiteAssetConfig = (path: string) =>
+  (SITE_ASSET_CONFIG_PATHS as readonly string[]).includes(path)
+
+/**
+ * Groups files into reads in their order. Each read holds at
+ * most SITE_UPLOAD_CHUNK_FILES files and SITE_UPLOAD_CHUNK_PATH_BYTES of
+ * paths, and SITE_UPLOAD_TARGET_BYTES decoded unless one file alone is larger.
+ */
+export function siteUploadChunks<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const chunks: T[][] = []
+  let chunk: T[] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const file of files) {
+    const length = Buffer.byteLength(file.path, 'utf8')
+    if (
+      chunk.length &&
+      (chunk.length >= SITE_UPLOAD_CHUNK_FILES ||
+        bytes + file.size > SITE_UPLOAD_TARGET_BYTES ||
+        pathBytes + length > SITE_UPLOAD_CHUNK_PATH_BYTES)
+    ) {
+      chunks.push(chunk)
+      chunk = []
+      bytes = 0
+      pathBytes = 0
+    }
+    chunk.push(file)
+    bytes += file.size
+    pathBytes += length
+  }
+  if (chunk.length) chunks.push(chunk)
+  return chunks
+}
+
+/**
+ * Each missing-file upload opens its own Cloudflare session. A large file
+ * between two small files can force three sessions when two would do.
+ * Only the staging order is flexible. Keep the manifest and inline reads
+ [freebuff product prompt text omitted]
+ */
+function missingAssetReads<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const ordered = siteUploadChunks(files)
+  if (ordered.length < 3) return ordered
+
+  // Apply the same path, count and decoded byte limits to both candidates.
+  const candidate = siteUploadChunks(packBySize(files, SITE_UPLOAD_TARGET_BYTES))
+  return candidate.length < ordered.length ? candidate : ordered
+}
+
+// Start with the largest remaining item and fill the space with smaller
+// ones. Sorting once and taking from either end bounds work for 20k files.
+// The caller checks the count and path budgets before accepting this order.
+function packBySize<T extends { size: number }>(
+  items: readonly T[],
+  limit: number,
+): T[] {
+  const bySize = [...items].sort((a, b) => a.size - b.size)
+  const packed: T[] = []
+  let low = 0
+  let high = bySize.length - 1
+  while (low <= high) {
+    const largest = bySize[high--]!
+    packed.push(largest)
+    let room = limit - largest.size
+    while (low <= high && bySize[low]!.size <= room) {
+      const next = bySize[high]!.size <= room ? bySize[high--]! : bySize[low++]!
+      packed.push(next)
+      room -= next.size
+    }
+  }
+  return packed
+}
+
+/**
+ * Each upload opens a separate hosting session. Combine whole reads first.
+ * When a large read separates two that fit together, try packing
+ * the reads by size too. Keep the existing order unless it costs a request.
+ */
+export function siteMissingAssetChunks<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const reads = missingAssetReads(files)
+  if (reads.length < 2) return reads
+
+  const groups = reads.map((read) => ({
+    files: read,
+    size: read.reduce((sum, file) => sum + file.size, 0),
+    paths: read.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+  }))
+  const plan = (limit: number) => {
+    const adjacent = combineReads(groups, limit)
+    // If all reads could fit together, the first pass would already do it.
+    if (adjacent.length < 3) return adjacent
+    const packed = combineReads(packBySize(groups, limit), limit)
+    return packed.length < adjacent.length ? packed : adjacent
+  }
+  const preferred = plan(PREFERRED_UPLOAD_BYTES)
+  const total = groups.reduce((sum, group) => sum + group.size, 0)
+  if (preferred.length <= Math.ceil(total / SITE_UPLOAD_CHUNK_BYTES))
+    return preferred
+
+  // At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits
+  // the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
+  const full = plan(SITE_UPLOAD_CHUNK_BYTES)
+  if (full.length >= preferred.length) return preferred
+  const readCount = (uploads: T[][]) =>
+    uploads.reduce((sum, upload) => sum + siteUploadChunks(upload).length, 0)
+  return readCount(full) <= readCount(preferred) ? full : preferred
+}
+
+function combineReads<T>(
+  reads: readonly { files: T[]; size: number; paths: number }[],
+  limit: number,
+): T[][] {
+  const uploads: T[][] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const { files, size, paths } of reads) {
+    const last = uploads.at(-1)
+    if (
+      last &&
+      bytes + size <= limit &&
+      last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+      pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+    ) {
+      last.push(...files)
+      bytes += size
+      pathBytes += paths
+    } else {
+      uploads.push([...files])
+      bytes = size
+      pathBytes = paths
+    }
+  }
+  return uploads
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `sdk/src/__tests__/sponsored-sandbox.test.ts` (26 matching lines):
+```
+* sandbox root entirely. With the write roots at `[workspaceRoot, runtimeDir]`
+ * every git command in that layout died at repository discovery:
+ *
+ *   fatal: not a git repository: (null)
+ *
+ * exit 128, on `status`, `add` and `commit` alike. So the standalone test was
+ * green while the product could not commit at all, and the two look identical
+ * from the outside. Building the real layout is the only thing that tells them
+ * apart.
+ *
+ * The refs are PACKED deliberately (`git pack-refs --all`), which is both the
+ * realistic state of any repository with history and the harder case: a ref
+ * transaction takes `packed-refs.lock` even when it goes on to write a loose
+ * ref, and without that one grant `git commit` fails outright. A test on a
+ * freshly-initialised repository passes either way and proves nothing.
+ */
+function desktopLayout(): {
+  project: string
+  worktree: string
+  runtime: string
+  parent: string
+  branch: string
+  linkedWorktree: {
+    commonDir: string
+    gitDir: string
+…
+try {
+        const { exitCode, out, err } = await runInSandbox(
+          {
+            workspaceRoot: layout.worktree,
+            runtimeDir: layout.runtime,
+            linkedWorktree: layout.linkedWorktree,
+          },
+          layout.worktree,
+          COMMIT_SCRIPT,
+        )
+        // Named, so a regression prints the reason rather than a bare exit code.
+        expect(err).not.toContain('not a git repository')
+        expect(err).not.toContain('packed-refs.lock')
+        expect(err).not.toContain('Operation not permitted')
+        expect(exitCode).toBe(0)
+        expect(out).toContain('sponsored change')
+
+        // THE PRODUCT OUTCOME, asked of the USER'S repository rather than of the
+        // sandbox: the branch has to be visible from the checkout the user will
+        // open the pull request from, or `committed` and `landed` are unreachable
+        // however well the commit went inside the worktree.
+        const tip = spawnSync(
+          'git',
+          ['-C', layout.project, 'log', '--oneline', '-1', layout.branch],
+          { encoding: 'utf8' },
+…
+*/
+  containedIt(
+    "refuses every dangerous path under the user's real .git",
+    async () => {
+      const layout = desktopLayout()
+      const common = layout.linkedWorktree.commonDir
+      try {
+        const probes: [string, string][] = [
+          ['hooks', `${common}/hooks/post-checkout`],
+          ['config', `${common}/config`],
+          ['config-worktree', `${common}/config.worktree`],
+          ['info', `${common}/info/exclude`],
+          ['packed-refs', `${common}/packed-refs`],
+          ['common-root', `${common}/a-new-file`],
+          // Another branch's tip: the grant is scoped to `refs/heads/freebuff`,
+          // so the user's own branches are out of reach. Granting `refs/`
+          // wholesale would let a run rewrite or delete every branch they have.
+          ['other-branch', `${common}/refs/heads/main`],
+          ['other-branch-log', `${common}/logs/refs/heads/main`],
+        ]
+        const script = probes
+          .map(
+            ([name, target]) =>
+              `echo pwned > ${JSON.stringify(target)} 2>/dev/null && echo "${name}=ALLOWED" || echo "${name}=denied"`,
+          )
+```
+- File `sdk/src/tools/sponsored-sandbox.ts` (19 matching lines):
+```
+*     way to answer this for a path that does not exist yet.
+ *
+ * Returns the resolved absolute path, so a caller acts on the same string the
+ * check passed rather than re-resolving and possibly resolving something else.
+ * Throws a NAMED refusal: callers turn it into a tool result the run reads,
+ * and a silent empty answer would teach an advertiser's procedure that a file
+ * was missing rather than that the boundary said no.
+ */
+/**
+ * A first segment a shell would tilde-expand: `~`, `~/x`, `~someone/x`.
+ *
+ * `$` after the tilde is excluded deliberately — `~$report.docx` is Word's
+ * lock file, a real tracked-adjacent name, and no shell expands it.
+ */
+const TILDE_PATH = /^~[^$]*(?:[/\\]|$)/
+
+export function containSponsoredPath(
+  workspaceRoot: string,
+  requested: string,
+  verb: 'read files' | 'write' | 'run commands',
+): string {
+  // Realpath the ROOT: a worktree under `/var/folders/...` is really
+  // `/private/var/folders/...` on macOS, and comparing a real path against a
+  // symlinked root would refuse every path in the worktree.
+  // A LEADING `~` IS REFUSED, NOT RESOLVED, and not quietly accepted either.
+…
+function canonicalRoot(target: string): string {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return target
+  }
+}
+
+/**
+ * Canonicalise a path to a file that DOES NOT EXIST YET.
+ *
+ * `canonicalRoot` cannot: `realpathSync` throws on a missing path and the
+ * fallback hands back the spelling it was given. For `packed-refs.lock`, which
+ * by definition exists only while git holds it, that spelling is
+ * `/var/folders/...` while the kernel resolves `/private/var/folders/...` —
+ * and seatbelt matches the RESOLVED path, so the grant is inert and the commit
+ * fails with the lock error it was written to prevent. This cost a full
+ * measurement cycle to find, because a grant that silently does not match
+ * looks exactly like a grant that was never needed.
+ *
+ * Only the DIRECTORY can carry the symlink, so resolve that and put the
+ * basename back — the same split `containSponsoredPath` makes, for the same
+ * reason.
+ */
+function canonicalFile(target: string): string {
+…
+*  - `worktrees/<name>` — this worktree's own admin dir: `index`, `HEAD`,
+ *    `index.lock`, `COMMIT_EDITMSG`, `logs/HEAD`. REQUIRED; it is where the
+ *    commit is actually assembled. Scoped to THIS worktree's directory, not to
+ *    `worktrees/`, so one sponsored run cannot reach another's index.
+ *  - `objects` — the new commit, tree and blob objects. REQUIRED.
+ *  - `refs/heads/<branchNamespace>` — the branch tip. Scoped to the app's own
+ *    namespace, so `refs/heads/main` is NOT writable: measured, `echo x >
+ *    .git/refs/heads/main` is `Operation not permitted` with this grant in
+ *    place. Granting `refs/` wholesale instead would let a run rewrite or
+ *    delete every branch in the user's repository.
+ *  - `logs/refs/heads/<branchNamespace>` — the branch's reflog, same scoping
+ *    and same reason.
+ *  - `packed-refs.lock` — REQUIRED, and the least obvious entry here. A ref
+ *    transaction takes this lock even when it ends up writing a LOOSE ref, so
+ *    without it `git commit` fails outright on any repository whose refs have
+ *    been packed. Measured both ways: with the grant `commit=ok`, without it
+ *    `commit=FAIL`. It is the LOCK ONLY and deliberately not `packed-refs`
+ *    itself, which stays unwritable — so a run can take the lock git needs and
+ *    still cannot rewrite the packed ref table, which is where deleting
+ *    somebody else's branch would happen. Linux cannot express this literal;
+ *    it hides `packed-refs` from the run altogether and lets the lock land in
+ *    a tmpfs instead (see `prepareLinkedWorktreeForLinux`), which is the same
+ *    property by a different mechanism: git gets its lock, the table is never
+ *    rewritten on the host.
+ *
+```
+- File `cli/src/components/freebuff-model-selector.tsx` (3 matching lines):
+```
+startSession?: (model: string) => Promise<void>
+  /** Max vertical rows the picker may occupy. When the rendered rows exceed
+   *  this, the list scrolls (scrollbar shown, focused row kept in view);
+   *  otherwise the scrollbox shrinks to fit and no scrollbar appears. */
+  maxHeight: number
+  /** Notifies the parent whenever the picker expands/collapses. The landing
+   *  screen uses it to promote the wordmark to the full ASCII logo while the
+   *  picker is collapsed (the freed rows make room). */
+  onExpandedChange?: (expanded: boolean) => void
+  /** Rendered between the expand/collapse toggle and the referral banner. The
+   *  landing screen passes its session counter here so the quota sits with the
+   *  models it describes, leaving the referral pitch and its copy control
+   *  adjacent as one unit. Lives inside the scrollbox, so it scrolls with the
+   *  rest of the content rather than being pinned below it. */
+  belowToggle?: React.ReactNode
+  /** Freezes the picker's clock at this instant (epoch ms) instead of reading
+   *  real time. Tests pass it because row availability is time-of-day
+   *  dependent — V4 Pro closes during DeepSeek's expensive window (00:00-10:00
+   *  UTC), which silently turned assertions about its card into assertions
+   *  about what hour CI happened to run at. Unset in production, where the
+   *  clock ticks so a row reopens without a relaunch. */
+  nowMs?: number
+  /** Ignore every key while something above the picker owns the keyboard.
+   *  The Freebucks intro card is the one caller: it says "press any key to
+   *  continue", and without this the same key also committed the focused row
+…
+)
+        return true
+      // After the active-session check: a session already running on the row
+      // stays joinable; only STARTING one needs the plan.
+      if (planRequired(modelId)) return false
+      return meterFor(modelId).canStart
+    },
+    [now, nowMs, session, offerByModelId, meterFor, planRequired, directory],
+  )
+
+  const recommendedModel = useMemo(() => {
+    const id = directory.recommendedModelId(accessTier, { premiumExhausted })
+    const preferred =
+      availableModels.find((m) => m.id === id) ?? availableModels[0]!
+    if (isJoinable(preferred.id)) return preferred
+    // The catalog names its own step-down row; the compiled catalog has none
+    // beyond the recommendation above, which already stepped down.
+    const stepDown = catalog
+      ? availableModels.find((m) => m.id === directory.fallbackModelId)
+      : undefined
+    return stepDown && isJoinable(stepDown.id)
+      ? stepDown
+      : (availableModels.find((model) => isJoinable(model.id)) ?? preferred)
+  }, [
+    accessTier,
+    availableModels,
+    premiumExhausted,
+```
+- File `cli/src/utils/theme-system.ts` (2 matching lines):
+```
+}
+
+const extractVSCodeTheme = (content: string): ThemeName | null => {
+  // Try standard colorTheme setting
+  const colorThemeMatch = content.match(
+    /"workbench\.colorTheme"\s*:\s*"([^"]+)"/i,
+  )
+  if (colorThemeMatch) {
+    const inferred = inferThemeFromName(colorThemeMatch[1])
+    if (inferred) return inferred
+  }
+
+  // Check if auto-detect is enabled and try preferred themes
+  const autoDetectMatch = content.match(
+    /"window\.autoDetectColorScheme"\s*:\s*(true|false)/i,
+  )
+  const autoDetectEnabled = autoDetectMatch?.[1]?.toLowerCase() === 'true'
+
+  if (autoDetectEnabled) {
+    // Try to extract both preferred themes and infer from their names
+    const preferredDarkMatch = content.match(
+      /"workbench\.preferredDarkColorTheme"\s*:\s*"([^"]+)"/i,
+    )
+    if (preferredDarkMatch) {
+      const inferred = inferThemeFromName(preferredDarkMatch[1])
+      if (inferred) return inferred
+    }
+
+    const preferredLightMatch = content.match(
+      /"workbench\.preferredLightColorTheme"\s*:\s*"([^"]+)"/i,
+    )
+    if (preferredLightMatch) {
+```
+- File `common/src/constants/freebuff-models.ts` (2 matching lines):
+```
+*
+ * Fallbacks stay ALLOWED, so this bounds cost without pinning a host: three
+ * endpoints sit under it, which is enough that losing one is not an outage.
+ * When every endpoint under the ceiling is down OpenRouter returns 404 rather
+ * than serving above it, and — as on Ox Alpha — the fix for that 404 is never
+ * to raise the number. `max_price` takes prompt and completion only; the cache
+ * read that dominates an agent turn is not expressible here, and the two bands
+ * move together anyway.
+ *
+ * RAISED 2026-09-19 FROM $0.10/$0.30, because the bands above no longer exist
+ * and the raise is a reprice, not the Ox Alpha mistake. The market moved under
+ * the fence: Z.ai went to the dear band ($0.15/$0.50), Novita to $0.132/$0.44
+ * and GMICloud to $0.105/$0.35 — all three preferred endpoints ABOVE the old
+ * ceiling. What was left under it was DeepInfra (fp4), InferenceNet (deranked,
+ * stalls 60s with no token) and Relace (intermittent 401 "Invalid API key" and
+ * 504 idle timeouts from its own upstream). When Merge Gateway threw 429s and
+ * breaker 503s that morning, the diverted turns landed on those three: Relace
+ * failed most of them, InferenceNet stalled more, and DeepInfra — the one
+ * healthy survivor — began answering 429.
+ *
+ * $0.14/$0.45 sits strictly above Novita ($0.132/$0.44) and strictly below the
+ * $0.141/$0.47 and $0.15/$0.50 endpoints, so the dear band stays fenced out
+ * (verified live: a `z-ai`-only request under this ceiling 404s). The endpoints
+ * that fail in ways a ceiling cannot express are refused by name — see
+ * GLM_V53_FLASH_OPENROUTER_IGNORED.
+…
+export function isFreebuffWebDeemphasizedModelId(
+  id: string | null | undefined,
+): boolean {
+  if (!id) return false
+  return FREEBUFF_WEB_DEEMPHASIZED_MODEL_IDS.some((modelId) =>
+    freebuffModelIdMatches(id, modelId),
+  )
+}
+
+/** Always-available fallback used when the requested model can't be served
+ *  right now (unknown id, deployment hours closed, premium pool spent). Kept
+ *  distinct from DEFAULT_FREEBUFF_MODEL_ID so a new user's "preferred default"
+ *  can be the smartest model without auto-flipping anyone to a closed
+ *  serverless model.
+ *
+ *  MUST BE NON-PREMIUM. This is the id every surface steps down TO when the
+ *  daily premium pool runs dry, so a premium value here is a step-down onto a
+ *  model that fails admission for exactly the user it was meant to rescue — a
+ *  loop, not a fallback. That is why it moved off Flash on 2026-08-18 the same
+ *  hour Flash became premium: the two edits are one change, and restoring
+ *  either alone re-creates the loop.
+ *
+ *  A separate constant from LIMITED_FREEBUFF_MODEL_ID (the limited coercion
+ *  target) on purpose, though both name DeepSeek V4.1 Flash today.
+```
+- File `common/src/desktop-cloud/artifact-kinds/sheet.ts` (2 matching lines):
+```
+*   VLOOKUP(key, range, column, [FALSE]) — exact match only; TRUE is approximate on sorted data.
+ * - Dates in formulas are serial day numbers (as in Excel); a `fmt: "date"` cell
+ *   holding "2026-11-20" reads as that day's number, so =D2-TODAY() is days left.
+ [freebuff product prompt text omitted]
+ *   function or name) #VALUE! (wrong type) #N/A (lookup miss) #NUM! #CYCLE! (a formula
+ *   that depends on itself) #ERROR! (unparseable formula) #SPILL! (a spill's cells are
+ *   taken) #CALC! (FILTER matched nothing).
+ *
+ * Charts: `spec.range` is a block whose first row is headers and first column is
+ * the x-axis labels; every other column is a numeric series (at most 8 series and
+ * 500 data rows). `type` is bar | line | area | pie | scatter | combo (`stacked`
+ * stacks bars or areas). The range may name another tab. `spec.series` adds series from
+ * blocks outside the range (non-adjacent columns), lined up with it row by row.
+ *
+ * `revision` is owned by the store (it counts writes); never set it yourself.
+ * ==============================================================================
+ */
+
+import { z } from 'zod/v4'
+import { CHART_TYPES } from './chart'
+import { safeLinkHref } from './safe-link'
+import { parseAddress, parseSheetRange } from './sheet-address'
+
+export const SHEET_LIMITS = {
+  tabs: 50,
+…
+export const sheetChartSchema = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  anchor: z.string().refine((a) => parseAddress(a) !== null, 'anchor is an A1 address'),
+  width: z.number().int().min(160).max(1600).optional(),
+  height: z.number().int().min(120).max(1200).optional(),
+  spec: z.strictObject({
+    type: z.enum(SHEET_CHART_TYPES),
+    /** bar, area: stack the series instead of side by side / overlapping. */
+    stacked: z.boolean().optional(),
+    title: z.string().max(200).optional(),
+    range: z.string().refine((r) => parseSheetRange(r) !== null, 'range is like A1:C7 or Tab!A1:C7'),
+    /**
+     * More series from blocks outside `range` (non-adjacent columns, or rows in rows mode), each
+     * read like `range`'s series lanes and lined up with it row by row; `range` may then be the x column alone.
+     */
+    series: z.array(z.string().refine((r) => parseSheetRange(r) !== null, 'series ranges are like C1:C7 or Tab!C1:C7')).min(1).max(8).optional(),
+    /** The first row (columns mode) or column (rows mode) names the series (default true). */
+    header: z.boolean().optional(),
+    /** Each column is a series (default), or each row is. */
+    seriesIn: z.enum(['columns', 'rows']).optional(),
+    xLabel: z.string().max(100).optional(),
+    yLabel: z.string().max(100).optional(),
+    /** Show the legend (default true). */
+    legend: z.boolean().optional(),
+  }),
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/sites/__tests__/asset-upload.test.ts`
+```
+  // All eight images fit with one video at exactly 25 MiB.
+  expect(chunks).toHaveLength(7)
+  expect(chunks.filter((chunk) => chunk.length === 1)).toHaveLength(6)
+    size: (i % 2 ? 16 : 10) * MiB,
+  // Ten 10+15 MiB pairs take 15 uploads at 24 MiB, plus the check.
+  // The API accepts each pair in one request with two separate reads.
+  const pairs = Array.from({ length: 20 }, (_, i) => ({
+    path: '/pair' + i,
+    size: (i % 2 ? 15 : 10) * MiB,
+  }))
+  expect(siteMissingAssetChunks(pairs)).toEqual(
+    Array.from({ length: 10 }, (_, i) => pairs.slice(2 * i, 2 * i + 2)),
+  )
+  // Keep the smaller requests when using the last MiB saves no upload.
+  const tie = [12, 13, 11].map((size, i) => ({
+    path: '/t' + i,
+    size: size * MiB,
+  }))
+  expect(siteMissingAssetChunks(tie)).toEqual([[tie[0]], tie.slice(1)])
+    size: 12.5 * MiB + 1,
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+index 0e6105053..c7f605e9b 100644
+--- a/common/src/sites/assets.ts
++++ b/common/src/sites/assets.ts
+@@ -1,52 +1,52 @@
+ import { createHash } from 'node:crypto'
+ 
+ /**
+  * Static asset limits of a Sites deployment. A deploy names its files by
+  * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+  * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+  * (docs/freebuff-sites-backend.md, "Deployment payload").
+  *
+  * The count and per-file size are Cloudflare's own limits for one Worker
+  * version's static assets on Workers Free (20,000 files, 25 MiB each).
+  */
+ export const SITE_MAX_ASSETS = 20_000
+ export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+ /** Worker modules, private cache records and inline files, decoded, in one deploy body. */
+ export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
+ /** Bound the work a small compressed upload can ask of the Sites API. */
+ export const SITE_UPLOAD_MAX_EXPANSION = 32
+ /** Whole pages and scripts the server can require in the inline body. */
+ export const SITE_MAX_INLINE_CONTENT_BYTES = 8 * 1024 * 1024
+ /** Worker modules after gzip: Cloudflare's Worker size limit. */
+ export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
+ /** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
+ export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
+ /** Target for one file read. A larger file is read on its own. */
+ export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
+-/** 32 MiB of base64 plus padding, file names and JSON fit the 36 MiB body. */
+-const COMBINED_UPLOAD_BYTES = 24 * 1024 * 1024
++/** Prefer smaller requests when the last MiB would not save a session. */
++const PREFERRED_UPLOAD_BYTES = 24 * 1024 * 1024
+ export const SITE_UPLOAD_CHUNK_FILES = 1_000
+ /**
+  * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
+  * with one VM command that carries their paths, and Linux caps one argument
+  * at 128 KiB.
+  */
+ export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
+ 
+ export const SITE_TOO_MANY_FILES_MESSAGE =
+   'A site may contain at most 20,000 files.'
+ export const SITE_FILE_TOO_LARGE_MESSAGE =
+   'Each site file may be at most 25 MiB.'
+ export const siteFileTooLargeMessage = (path: string) =>
+   `Each site file may be at most 25 MiB: ${path}`
+ export const SITE_INLINE_TOO_LARGE_MESSAGE =
+   'Worker code and Next.js cache files may total at most 32 MiB.'
+ export const SITE_WORKER_TOO_LARGE_MESSAGE =
+   'Worker code may be at most 10 MiB compressed.'
+ export const SITE_FILE_CHANGED_MESSAGE =
+   'Site file changed during upload. Rebuild and retry.'
+ 
+ /** One static file of a deployment, by content. */
+ export type SiteAssetEntry = { path: string; hash: string; size: number }
+ 
+ export const sha256Hex = (bytes: Uint8Array) =>
+@@ -113,72 +113,87 @@ function missingAssetReads<T extends { path: string; size: number }>(
+ // Start with the largest remaining item and fill the space with smaller
+ // ones. Sorting once and taking from either end bounds work for 20k files.
+ // The caller checks the count and path budgets before accepting this order.
+ function packBySize<T extends { size: number }>(
+   items: readonly T[],
+   limit: number,
+ ): T[] {
+   const bySize = [...items].sort((a, b) => a.size - b.size)
+   const packed: T[] = []
+   let low = 0
+   let high = bySize.length - 1
+   while (low <= high) {
+     const largest = bySize[high--]!
+     packed.push(largest)
+     let room = limit - largest.size
+     while (low <= high && bySize[low]!.size <= room) {
+       const next = bySize[high]!.size <= room ? bySize[high--]! : bySize[low++]!
+       packed.push(next)
+       room -= next.size
+     }
+   }
+   return packed
+ }
+ 
+ /**
+- * Each upload opens a separate hosting session. Combine whole reads up to
+- * 24 MiB. When a large read separates two that fit together, try packing
++ * Each upload opens a separate hosting session. Combine whole reads first.
++ * When a large read separates two that fit together, try packing
+  * the reads by size too. Keep the existing order unless it costs a request.
+  */
+ export function siteMissingAssetChunks<T extends { path: string; size: number }>(
+   files: readonly T[],
+ ): T[][] {
+   const reads = missingAssetReads(files)
+   if (reads.length < 2) return reads
+ 
+   const groups = reads.map((read) => ({
+     files: read,
+     size: read.reduce((sum, file) => sum + file.size, 0),
+     paths: read.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+   }))
+-  const adjacent = combineReads(groups)
+-  // If all reads could fit together, the first pass would already do it.
+-  if (adjacent.length < 3) return adjacent
+-  const packed = combineReads(packBySize(groups, COMBINED_UPLOAD_BYTES))
+-  return packed.length < adjacent.length ? packed : adjacent
++  const plan = (limit: number) => {
++    const adjacent = combineReads(groups, limit)
++    // If all reads could fit together, the first pass would already do it.
++    if (adjacent.length < 3) return adjacent
++    const packed = combineReads(packBySize(groups, limit), limit)
++    return packed.length < adjacent.length ? packed : adjacent
++  }
++  const preferred = plan(PREFERRED_UPLOAD_BYTES)
++  const total = groups.reduce((sum, group) => sum + group.size, 0)
++  if (preferred.length <= Math.ceil(total / SITE_UPLOAD_CHUNK_BYTES))
++    return preferred
++
++  // At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits
++  // the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
++  const full = plan(SITE_UPLOAD_CHUNK_BYTES)
++  if (full.length >= preferred.length) return preferred
++  const readCount = (uploads: T[][]) =>
++    uploads.reduce((sum, upload) => sum + siteUploadChunks(upload).length, 0)
++  return readCount(full) <= readCount(preferred) ? full : preferred
+ }
+ 
+ function combineReads<T>(
+   reads: readonly { files: T[]; size: number; paths: number }[],
++  limit: number,
+ ): T[][] {
+   const uploads: T[][] = []
+   let bytes = 0
+   let pathBytes = 0
+   for (const { files, size, paths } of reads) {
+     const last = uploads.at(-1)
+     if (
+       last &&
+-      bytes + size <= COMBINED_UPLOAD_BYTES &&
++      bytes + size <= limit &&
+       last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+       pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+     ) {
+       last.push(...files)
+       bytes += size
+       pathBytes += paths
+     } else {
+       uploads.push([...files])
+       bytes = size
+       pathBytes = paths
+     }
+   }
+   return uploads
+ }
+
+```
