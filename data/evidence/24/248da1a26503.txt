@@ -1,0 +1,917 @@
+Date: 2026-12-28T23:26:50Z
+Category: Agent Runtime
+Areas: Agent Runtime
+Commit nature: production
+Stats: +158 / -1
+Analysis notes: Agent Runtime changes across 1 file(s) (+158/−1).
+Modified files: packages/agent-runtime/src/process-str-replace.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Only when every line of the old string is off by the same amount is the whole replacement off by it too. A first line quoted without its indentation, or alone, says nothing about the lines after it. - Both ways, so a line too shallow to move does not count as moved. - The old string covered the indentation, and the edit changes it. - Moves a line by the difference between two indentations. - Tabs in one and spaces in the other.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "a whitespace-insensitive match lands at the indentation of the file" ; "still lets an edit change the indentation itself" ; "keeps the indentation when the old string did not cover it"
+Complete Source of Modified Files (for complete module context):
+- File `packages/agent-runtime/src/process-str-replace.ts` (444 lines):
+```
+import { tryToDoStringReplacementWithExtraIndentation } from './generate-diffs-prompt'
+import { createBoundedPatch } from './util/bounded-patch'
+
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+function normalizeLineEndings(params: { str: string }): string {
+  return params.str.replace(/\r\n/g, '\n')
+}
+
+export async function processStrReplace(params: {
+  path: string
+  replacements: {
+    oldString: string
+    newString: string
+    allowMultiple: boolean
+  }[]
+  initialContentPromise: Promise<string | null>
+  logger: Logger
+}): Promise<
+  | {
+      tool: 'str_replace'
+      path: string
+      content: string
+      patch: string
+      messages: string[]
+    }
+  | { tool: 'str_replace'; path: string; error: string }
+> {
+  const { path, replacements, initialContentPromise, logger } = params
+  const initialContent = await initialContentPromise
+  if (initialContent === null) {
+    return {
+      tool: 'str_replace',
+      path,
+      error:
+        'The file does not exist, skipping. Please use the write_file tool to create the file.',
+    }
+  }
+
+  // Process each oldString/newString pair
+  let currentContent = initialContent
+  let messages: string[] = []
+  const lineEnding = currentContent.includes('\r\n') ? '\r\n' : '\n'
+
+  for (const {
+    oldString: oldStr,
+    newString: newStr,
+    allowMultiple,
+  } of replacements) {
+    // Regular case: require oldStr for replacements
+    if (!oldStr) {
+      messages.push(
+        'The old string was empty, which does not match any content, skipping.',
+      )
+      continue
+    }
+
+    const normalizedCurrentContent = normalizeLineEndings({
+      str: currentContent,
+    })
+    const normalizedOldStr = normalizeLineEndings({ str: oldStr })
+    const normalizedNewStr = normalizeLineEndings({ str: newStr })
+
+    // Seen 2026-11-04 from Solar Pro 4: the same replacement with oldString
+    // equal to newString, re-sent until the turn was stopped, because "No
+    // change to the file" alone did not say why.
+    if (normalizedOldStr === normalizedNewStr) {
+      messages.push(
+        'The old string and the new string are identical, so this replacement changes nothing. If the file already has the text you want, this edit is done; otherwise send a new string that differs from the old one.',
+      )
+      continue
+    }
+
+    const match = tryMatchOldStr({
+      initialContent: normalizedCurrentContent,
+      oldStr: normalizedOldStr,
+      newStr: normalizedNewStr,
+      allowMultiple,
+      logger,
+    })
+    let updatedOldStr: string | null
+    let updatedNewStr = normalizedNewStr
+
+    if (match.success) {
+      updatedOldStr = match.oldStr
+      updatedNewStr = match.newStr ?? normalizedNewStr
+    } else {
+      messages.push(match.error)
+      updatedOldStr = null
+    }
+
+    currentContent =
+      updatedOldStr === null
+        ? normalizedCurrentContent
+        : normalizedCurrentContent.replaceAll(
+            updatedOldStr,
+            () => updatedNewStr,
+          )
+  }
+
+  currentContent = currentContent.replaceAll('\n', lineEnding)
+
+  // If no successful replacements occurred, return error
+  if (initialContent === currentContent) {
+    logger.debug(
+      {
+        path,
+        initialContent,
+      },
+      `processStrReplace: No change to ${path}`,
+    )
+    messages.push('No change to the file')
+    return {
+      tool: 'str_replace' as const,
+      path,
+      error: messages.join('\n\n'),
+    }
+  }
+
+  let patch = createBoundedPatch(path, initialContent, currentContent)
+  const lines = patch.split('\n')
+  const hunkStartIndex = lines.findIndex((line) => line.startsWith('@@'))
+  if (hunkStartIndex !== -1) {
+    patch = lines.slice(hunkStartIndex).join('\n')
+  }
+  const finalPatch = patch
+
+  logger.debug(
+    {
+      path,
+      newContent: currentContent,
+      patch: finalPatch,
+      messages,
+    },
+    `processStrReplace: Updated file ${path}`,
+  )
+
+  return {
+    tool: 'str_replace' as const,
+    path,
+    content: currentContent!,
+    patch: finalPatch,
+    messages,
+  }
+}
+
+const tryMatchOldStr = (params: {
+  initialContent: string
+  oldStr: string
+  newStr: string
+  allowMultiple: boolean
+  logger: Logger
+}):
+  | { success: true; oldStr: string; newStr?: string }
+  | { success: false; error: string } => {
+  const { initialContent, oldStr, newStr, allowMultiple, logger } = params
+  // count the number of occurrences of oldStr in initialContent
+  const count = countOccurrences(initialContent, oldStr)
+  if (count === 1) {
+    return { success: true, oldStr }
+  }
+  if (!allowMultiple && count > 1) {
+    return {
+      success: false,
+      error: multipleOccurrencesError(oldStr, count),
+    }
+  }
+  if (allowMultiple && count > 1) {
+    // For allowMultiple=true with multiple occurrences, use the original oldStr
+    return { success: true, oldStr }
+  }
+
+  const fuzzy = tryFuzzyMatch({ initialContent, oldStr, newStr, logger })
+  if (fuzzy) {
+    // The caller replaces every copy of the matched text, so a fuzzy match
+    // must be as unique as an exact one: an edit meant for one place must
+    // never rewrite its look-alikes elsewhere in the file.
+    if (!allowMultiple && fuzzy.count > 1) {
+      return {
+        success: false,
+        error: multipleOccurrencesError(oldStr, fuzzy.count),
+      }
+    }
+    return { success: true, oldStr: fuzzy.oldStr, newStr: fuzzy.newStr }
+  }
+
+  const hint = closestMatchHint({ content: initialContent, oldStr })
+  return {
+    success: false,
+    error:
+      `The old string ${JSON.stringify(oldStr)} was not found in the file, skipping. Please try again with a different old string that matches the file content exactly.` +
+      (hint ? `\n\n${hint}` : ''),
+  }
+}
+
+function countOccurrences(content: string, search: string): number {
+  return content.split(search).length - 1
+}
+
+function multipleOccurrencesError(oldStr: string, count: number): string {
+  return `Found ${count} occurrences of ${JSON.stringify(oldStr)} in the file. Please try again with a longer (more specified) old string or set allowMultiple to true.`
+}
+
+/**
+ * The matches tried after an exact one fails: extra leading indentation, then
+ * all whitespace ignored. `count` is how many places the loose form fits.
+ */
+function tryFuzzyMatch(params: {
+  initialContent: string
+  oldStr: string
+  newStr: string
+  logger: Logger
+}): { oldStr: string; newStr?: string; count: number } | null {
+  const { initialContent, oldStr, newStr, logger } = params
+  const newChange = tryToDoStringReplacementWithExtraIndentation({
+    oldFileContent: initialContent,
+    searchContent: oldStr,
+    replaceContent: newStr,
+  })
+  if (newChange) {
+    logger.debug('Matched with indentation modification')
+    // Indented to match: the replacement takes the same extra indentation.
+    return {
+      oldStr: newChange.searchContent,
+      newStr: newChange.replaceContent,
+      count: countOccurrences(initialContent, newChange.searchContent),
+    }
+  }
+
+  // Try matching without any whitespace as a last resort
+  const noWhitespaceSearch = oldStr.replace(/\s+/g, '')
+  if (!noWhitespaceSearch) return null
+  const noWhitespaceOld = initialContent.replace(/\s+/g, '')
+  const noWhitespaceIndex = noWhitespaceOld.indexOf(noWhitespaceSearch)
+  if (noWhitespaceIndex < 0) return null
+
+  // Count non-whitespace characters to find the real position
+  let realIndex = 0
+  let nonWhitespaceCount = 0
+  while (nonWhitespaceCount < noWhitespaceIndex) {
+    if (initialContent[realIndex].match(/\S/)) {
+      nonWhitespaceCount++
+    }
+    realIndex++
+  }
+  // Skip whitespace before the first matched character
+  while (
+    realIndex < initialContent.length &&
+    !initialContent[realIndex].match(/\S/)
+  ) {
+    realIndex++
+  }
+
+  // Count non-whitespace characters in search content to find length
+  let searchLength = 0
+  let nonWhitespaceSearchCount = 0
+  while (
+    nonWhitespaceSearchCount < noWhitespaceSearch.length &&
+    realIndex + searchLength < initialContent.length
+  ) {
+    if (initialContent[realIndex + searchLength].match(/\S/)) {
+      nonWhitespaceSearchCount++
+    }
+    searchLength++
+  }
+
+  // Find the actual content with original whitespace
+  const actualContent = initialContent.slice(
+    realIndex,
+    realIndex + searchLength,
+  )
+  logger.debug('Matched with whitespace removed')
+  return {
+    ...alignWithFile({
+      content: initialContent,
+      start: realIndex,
+      matched: actualContent,
+      oldStr,
+      newStr,
+    }),
+    count: countOccurrences(noWhitespaceOld, noWhitespaceSearch),
+  }
+}
+
+/**
+ * A whitespace-insensitive match starts and ends on visible characters, so the
+ * file keeps the whitespace around it. The replacement still carries its own:
+ * inserted as it came, its first line is indented twice and its last line break
+ * doubled. This moves it to the file's indentation and drops what the file keeps.
+ */
+function alignWithFile(params: {
+  content: string
+  start: number
+  matched: string
+  oldStr: string
+  newStr: string
+}): { oldStr: string; newStr: string } {
+  const { content, start, matched, oldStr } = params
+  let { newStr } = params
+  let from = start
+  const lineStart = content.lastIndexOf('\n', start - 1) + 1
+  const fileIndent = content.slice(lineStart, start)
+
+  if (!/\S/.test(fileIndent)) {
+    const lead = oldStr.match(/^\s*/)![0]
+    const blankLines = lead.slice(0, lead.lastIndexOf('\n') + 1)
+    const oldIndent = lead.slice(blankLines.length)
+    if (newStr.startsWith(blankLines)) newStr = newStr.slice(blankLines.length)
+
+    const oldLines = oldStr.slice(blankLines.length).trimEnd().split('\n')
+    const fileLines = (fileIndent + matched).split('\n')
+    // Only when every line of the old string is off by the same amount is the
+    // whole replacement off by it too. A first line quoted without its
+    // indentation, or alone, says nothing about the lines after it.
+    const allLines =
+      (oldIndent !== '' || oldLines.length > 1) &&
+      oldLines.length === fileLines.length &&
+      oldLines.every((line, i) => {
+        if (!line.trim()) return true
+        const ours = indentOf(line)
+        const theirs = indentOf(fileLines[i])
+        // Both ways, so a line too shallow to move does not count as moved.
+        return (
+          reindent(ours, oldIndent, fileIndent) === theirs &&
+          reindent(theirs, fileIndent, oldIndent) === ours
+        )
+      })
+    newStr = newStr
+      .split('\n')
+      .map((line, i) =>
+        line.trim() && (i === 0 || allLines)
+          ? reindent(line, oldIndent, fileIndent)
+          : line,
+      )
+      .join('\n')
+
+    if (newStr.startsWith(fileIndent)) newStr = newStr.slice(fileIndent.length)
+    // The old string covered the indentation, and the edit changes it.
+    else if (lead) from = lineStart
+  }
+
+  const end = start + matched.length
+  if (
+    oldStr.slice(oldStr.trimEnd().length).includes('\n') &&
+    newStr.endsWith('\n') &&
+    /^[^\S\n]*\n/.test(content.slice(end, end + 200))
+  ) {
+    newStr = newStr.slice(0, -1)
+  }
+  return { oldStr: content.slice(from, end), newStr }
+}
+
+function indentOf(line: string): string {
+  return line.match(/^\s*/)![0]
+}
+
+/** Moves a line by the difference between two indentations. */
+function reindent(line: string, from: string, to: string): string {
+  if (to.startsWith(from)) return to.slice(from.length) + line
+  if (from.startsWith(to)) {
+    const extra = from.length - to.length
+    return line.slice(Math.min(extra, indentOf(line).length))
+  }
+  // Tabs in one and spaces in the other.
+  return line.startsWith(from) ? to + line.slice(from.length) : line
+}
+
+const HINT_MAX_LINES = 20
+const HINT_MAX_LINE_CHARS = 200
+const HINT_MAX_CHARS = 2_000
+// Shorter lines (`}`, `});`, `</div>`) appear everywhere and say nothing
+// about where the old string was meant to be.
+const HINT_MIN_KEY_CHARS = 4
+
+// Curly quotes a model types as straight ones. `\s` already covers
+// non-breaking spaces.
+const LOOKALIKE = /[\u2018\u2019\u201C\u201D\u00A0]/
+
+function lineKey(line: string): string {
+  return line
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * On a miss, the file's lines that best fit the old string, so the model can
+ * correct it in one retry instead of re-reading the file or guessing again.
+ * Lines compare by content, ignoring whitespace and curly quotes;
+ * the hint is shown only when at least half of the old string's lines fit.
+ */
+function closestMatchHint(params: {
+  content: string
+  oldStr: string
+}): string | null {
+  const oldLines = params.oldStr.split('\n')
+  const oldKeys = new Set(
+    oldLines.map(lineKey).filter((key) => key.length >= HINT_MIN_KEY_CHARS),
+  )
+  if (oldKeys.size === 0) return null
+
+  const fileLines = params.content.split('\n')
+  const hits = fileLines.map((line) => (oldKeys.has(lineKey(line)) ? 1 : 0))
+  const window = Math.min(oldLines.length, fileLines.length)
+
+  let sum = 0
+  let best = 0
+  let bestStart = 0
+  for (let i = 0; i < fileLines.length; i++) {
+    sum += hits[i] - (i >= window ? hits[i - window] : 0)
+    if (sum > best) {
+      best = sum
+      bestStart = Math.max(0, i - window + 1)
+    }
+  }
+  if (best < Math.ceil(oldKeys.size / 2)) return null
+
+  const from = Math.max(0, bestStart - 1)
+  const to = Math.min(
+    fileLines.length,
+    bestStart + window + 1,
+    from + HINT_MAX_LINES,
+  )
+  const width = String(to).length
+  let body = ''
+  for (let i = from; i < to; i++) {
+    let line = fileLines[i]
+    if (line.length > HINT_MAX_LINE_CHARS) {
+      line = `${line.slice(0, HINT_MAX_LINE_CHARS)}…`
+    }
+    const row = `${String(i + 1).padStart(width)} | ${line}\n`
+    if (body.length + row.length > HINT_MAX_CHARS) break
+    body += row
+  }
+
+  const region = fileLines.slice(bestStart, bestStart + window).join('\n')
+  const lookalikeNote =
+    LOOKALIKE.test(region) && !LOOKALIKE.test(params.oldStr)
+      ? ' These lines contain curly quotes or non-breaking spaces where your old string has plain ones; copy them exactly.'
+      : ''
+  return `The closest matching lines in the file are below (the line numbers and " | " are not part of the file). They may not be the place you meant.${lookalikeNote}\n${body.trimEnd()}`
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `packages/agent-runtime/src/__tests__/process-str-replace.test.ts` (36 matching lines):
+```
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+const logger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
+
+describe('processStrReplace', () => {
+  it('should replace exact string matches', async () => {
+    const initialContent = 'const x = 1;\nconst y = 2;\n'
+    const oldStr = 'const y = 2;'
+    const newStr = 'const y = 3;'
+
+    const result = await processStrReplace({
+      path: 'test.ts',
+      replacements: [
+        { oldString: oldStr, newString: newStr, allowMultiple: false },
+      ],
+      initialContentPromise: Promise.resolve(initialContent),
+      logger,
+    })
+
+    expect(result).not.toBeNull()
+    expect('content' in result).toBe(true)
+    if ('content' in result) {
+      expect(result.content).toBe('const x = 1;\nconst y = 3;\n')
+      expect(result.path).toBe('test.ts')
+      expect(result.tool).toBe('str_replace')
+    }
+  })
+
+  it('should handle Windows line endings', async () => {
+    const initialContent = 'const x = 1;\r\nconst y = 2;\r\n'
+    const oldStr = 'const y = 2;\r\n'
+    const newStr = 'const y = 3;\r\n'
+
+    const result = await processStrReplace({
+      path: 'test.ts',
+      replacements: [
+        { oldString: oldStr, newString: newStr, allowMultiple: false },
+      ],
+      initialContentPromise: Promise.resolve(initialContent),
+      logger,
+    })
+
+    expect(result).not.toBeNull()
+```
+- File `sdk/src/tools/code-search.ts` (10 matching lines):
+```
+.join('\n')
+
+    const truncateOutput = (output: string, maxLength: number) =>
+      output.length > maxLength
+        ? output.substring(0, maxLength) + '\n\n[Output truncated]'
+        : output
+
+    const onAbort = () => {
+      if (isResolved) return
+      hardKill()
+
+      const collectedLines: string[] = []
+      for (const fileLines of fileGroups.values()) {
+        collectedLines.push(...fileLines)
+      }
+      const partialOutput = collectedLines.join('\n')
+
+      settle({
+        stdout: truncateOutput(formatCollectedOutput(partialOutput), 1000),
+        message: 'Code search cancelled: the run was aborted by the user.',
+      })
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const timeoutId = setTimeout(() => {
+      if (isResolved) return
+      hardKill()
+
+      // Build output from collected matches
+      const collectedLines: string[] = []
+      for (const fileLines of fileGroups.values()) {
+        collectedLines.push(...fileLines)
+      }
+      const partialOutput = collectedLines.join('\n')
+
+      const truncatedStdout = truncateOutput(
+        formatCollectedOutput(partialOutput),
+        1000,
+      )
+      const truncatedStderr =
+        stderrBuf.length > 1000
+          ? stderrBuf.substring(0, 1000) + '\n\n[Error output truncated]'
+          : stderrBuf
+```
+- File `packages/agent-runtime/src/util/bounded-patch.ts` (5 matching lines):
+```
+* runner (7 runners in a row, ~100 turns cut). A 32k-line mixed file took
+ * ~70 s; with these caps a 100k-line one takes ~0.25 s.
+ */
+export const PATCH_MAX_EDIT_LINES = 2_000
+/** Backstop for a huge file whose edit stays under the line cap. */
+export const PATCH_DIFF_TIMEOUT_MS = 1_000
+/** jsdiff's default context. */
+const CONTEXT_LINES = 4
+
+/**
+ * `createPatch`, but never one that blocks the process for long: past the
+ * caps it returns a single hunk from the first changed line to the last one.
+ * Both apply with `applyPatch` to give exactly `newStr`; the fallback is just
+ * not minimal.
+ */
+export function createBoundedPatch(
+  path: string,
+  oldStr: string,
+  newStr: string,
+): string {
+  return (
+    createPatch(path, oldStr, newStr, undefined, undefined, {
+      maxEditLength: PATCH_MAX_EDIT_LINES,
+      timeout: PATCH_DIFF_TIMEOUT_MS,
+    }) ?? spanPatch(path, oldStr, newStr)
+  )
+}
+
+/** Lines with their `\n` kept, as jsdiff compares them. */
+function linesOf(text: string): string[] {
+  if (!text) return []
+  const parts = text.split('\n')
+  const lines = parts.map((line, i) =>
+    i < parts.length - 1 ? `${line}\n` : line,
+  )
+  if (lines[lines.length - 1] === '') lines.pop()
+  return lines
+```
+- File `packages/agent-runtime/src/__tests__/propose-tools.test.ts` (4 matching lines):
+```
+})
+})
+
+/**
+ * Simple diff generator for testing purposes.
+ * In production, the actual handlers use the 'diff' library.
+ */
+function generateSimpleDiff(
+  path: string,
+  oldContent: string,
+  newContent: string,
+): string {
+  const oldLines = oldContent.split('\n')
+  const newLines = newContent.split('\n')
+
+  const diffLines: string[] = []
+  const maxLen = Math.max(oldLines.length, newLines.length)
+
+  let inChange = false
+  let _changeStart = 0
+
+  for (let i = 0; i < maxLen; i++) {
+    const oldLine = oldLines[i]
+    const newLine = newLines[i]
+
+    if (oldLine !== newLine) {
+      if (!inChange) {
+        inChange = true
+        _changeStart = i
+        diffLines.push(
+          `@@ -${i + 1},${oldLines.length - i} +${i + 1},${newLines.length - i} @@`,
+        )
+      }
+      if (oldLine !== undefined) {
+        diffLines.push(`-${oldLine}`)
+```
+- File `packages/agent-runtime/src/util/truncated-write-guard.ts` (3 matching lines):
+```
+* cut off: much shorter than the file, and ending with brackets left open
+ * where the current file closes all of its own.
+ *
+ * All three conditions must hold, so a legitimate rewrite — a shorter file
+ * that is still a complete program — is never refused. The failure this
+ * catches is the one users reported on 2026-09-29: a 316-line file replaced by
+ * a fragment ending in `ui.horizontal_wrapped(ui`.
+ */
+export function detectTruncatedRewrite(
+  oldContent: string,
+  newContent: string,
+): TruncatedRewrite | null {
+  const oldLines = lineCount(oldContent)
+  if (oldLines < TRUNCATED_REWRITE_MIN_EXISTING_LINES) return null
+  if (
+    newContent.length >=
+    oldContent.length * TRUNCATED_REWRITE_MAX_SIZE_RATIO
+  ) {
+    return null
+  }
+  if (netOpenBrackets(oldContent) !== 0) return null
+  const openBrackets = netOpenBrackets(newContent)
+  if (openBrackets <= 0) return null
+
+  const trimmed = newContent.trimEnd()
+  const lastLine = trimmed.slice(trimmed.lastIndexOf('\n') + 1).trim()
+  return {
+    oldLines,
+    newLines: lineCount(newContent),
+    openBrackets,
+    lastLine: lastLine.length > 120 ? `…${lastLine.slice(-120)}` : lastLine,
+  }
+}
+
+export function truncatedRewriteMessage(
+  path: string,
+  rewrite: TruncatedRewrite,
+): string {
+  return [
+    `Refused to write \`${path}\`: the new content (${rewrite.newLines} lines) is far shorter than the current file (${rewrite.oldLines} lines) and ends with ${rewrite.openBrackets} unclosed bracket${rewrite.openBrackets === 1 ? '' : 's'} (last line: \`${rewrite.lastLine}\`), so it looks like a cut-off copy of the file.`,
+```
+- File `cli/src/utils/implementor-helpers.ts` (2 matching lines):
+```
+}
+
+function constructDiffFromReplacements(
+  replacements: ReplacementInput[],
+): string {
+  const lines: string[] = []
+
+  for (const replacement of replacements) {
+    const oldString = replacement.oldString ?? replacement.old ?? ''
+    const newString = replacement.newString ?? replacement.new ?? ''
+
+    // Add old lines as removals
+    const oldLines = oldString.split('\n')
+    for (const line of oldLines) {
+      lines.push(`- ${line}`)
+    }
+    // Add new lines as additions
+    const newLines = newString.split('\n')
+    for (const line of newLines) {
+      lines.push(`+ ${line}`)
+    }
+    // Add separator between replacements if there are multiple
+    if (replacements.length > 1) {
+      lines.push('')
+    }
+  }
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `packages/agent-runtime/src/__tests__/process-str-replace.test.ts`: "a whitespace-insensitive match lands at the indentation of the file"; "still lets an edit change the indentation itself"; "keeps the indentation when the old string did not cover it"
+```
+  // Each old string misquotes only the file's whitespace. The edit went in with
+  // its indentation added to the file's, and no error: Python that no longer
+  // parses, or parses as something else.
+  describe('a whitespace-insensitive match lands at the indentation of the file', () => {
+    const file =
+      'def f(items):\n    total = 0\n    for i in items:\n        total += i\n    return total\n'
+    const edited = file.replace('total = 0', 'total = 1')
+    const cases: [name: string, oldString: string, newString: string][] = [
+      [
+        'a trailing space',
+        '    total = 0 \n    for i in items:',
+        '    total = 1\n    for i in items:',
+      ],
+      [
+        'every line too deep',
+        '        total = 0\n        for i in items:\n            total += i',
+        '        total = 1\n        for i in items:\n            total += i',
+      ],
+      [
+        'every line too shallow, and a trailing space',
+        'total = 0 \nfor i in items:\n    total += i',
+        'total = 1\nfor i in items:\n    total += i',
+      ],
+      [
+        'only the first line too deep',
+        '        total = 0\n    for i in items:',
+        '        total = 1\n    for i in items:',
+      ],
+      [
+        'only the first line unindented',
+        'total = 0 \n    for i in items:',
+        'total = 1\n    for i in items:',
+      ],
+      [
+        'line breaks around it',
+        '\n    total = 0 \n    for i in items:\n',
+        '\n    total = 1\n    for i in items:\n',
+      ],
+    ]
+    for (const [name, oldString, newString] of cases) {
+      it(name, async () => {
+        expect(await replaceOnce(file, oldString, newString)).toMatchObject({
+          content: edited,
+        })
+      })
+    }
+    it('still lets an edit change the indentation itself', async () => {
+      const result = await replaceOnce(
+        'if a:\n    if b:\n        go()\n',
+        '        go() \n',
+        '    go()\n',
+      )
+      expect(result).toMatchObject({
+        con
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/packages/agent-runtime/src/process-str-replace.ts b/packages/agent-runtime/src/process-str-replace.ts
+index d167a7a64..b5f1d2ce3 100644
+--- a/packages/agent-runtime/src/process-str-replace.ts
++++ b/packages/agent-runtime/src/process-str-replace.ts
+@@ -249,55 +249,144 @@ function tryFuzzyMatch(params: {
+     !initialContent[realIndex].match(/\S/)
+   ) {
+     realIndex++
+   }
+ 
+   // Count non-whitespace characters in search content to find length
+   let searchLength = 0
+   let nonWhitespaceSearchCount = 0
+   while (
+     nonWhitespaceSearchCount < noWhitespaceSearch.length &&
+     realIndex + searchLength < initialContent.length
+   ) {
+     if (initialContent[realIndex + searchLength].match(/\S/)) {
+       nonWhitespaceSearchCount++
+     }
+     searchLength++
+   }
+ 
+   // Find the actual content with original whitespace
+   const actualContent = initialContent.slice(
+     realIndex,
+     realIndex + searchLength,
+   )
+   logger.debug('Matched with whitespace removed')
+   return {
+-    oldStr: actualContent,
++    ...alignWithFile({
++      content: initialContent,
++      start: realIndex,
++      matched: actualContent,
++      oldStr,
++      newStr,
++    }),
+     count: countOccurrences(noWhitespaceOld, noWhitespaceSearch),
+   }
+ }
+ 
++/**
++ * A whitespace-insensitive match starts and ends on visible characters, so the
++ * file keeps the whitespace around it. The replacement still carries its own:
++ * inserted as it came, its first line is indented twice and its last line break
++ * doubled. This moves it to the file's indentation and drops what the file keeps.
++ */
++function alignWithFile(params: {
++  content: string
++  start: number
++  matched: string
++  oldStr: string
++  newStr: string
++}): { oldStr: string; newStr: string } {
++  const { content, start, matched, oldStr } = params
++  let { newStr } = params
++  let from = start
++  const lineStart = content.lastIndexOf('\n', start - 1) + 1
++  const fileIndent = content.slice(lineStart, start)
++
++  if (!/\S/.test(fileIndent)) {
++    const lead = oldStr.match(/^\s*/)![0]
++    const blankLines = lead.slice(0, lead.lastIndexOf('\n') + 1)
++    const oldIndent = lead.slice(blankLines.length)
++    if (newStr.startsWith(blankLines)) newStr = newStr.slice(blankLines.length)
++
++    const oldLines = oldStr.slice(blankLines.length).trimEnd().split('\n')
++    const fileLines = (fileIndent + matched).split('\n')
++    // Only when every line of the old string is off by the same amount is the
++    // whole replacement off by it too. A first line quoted without its
++    // indentation, or alone, says nothing about the lines after it.
++    const allLines =
++      (oldIndent !== '' || oldLines.length > 1) &&
++      oldLines.length === fileLines.length &&
++      oldLines.every((line, i) => {
++        if (!line.trim()) return true
++        const ours = indentOf(line)
++        const theirs = indentOf(fileLines[i])
++        // Both ways, so a line too shallow to move does not count as moved.
++        return (
++          reindent(ours, oldIndent, fileIndent) === theirs &&
++          reindent(theirs, fileIndent, oldIndent) === ours
++        )
++      })
++    newStr = newStr
++      .split('\n')
++      .map((line, i) =>
++        line.trim() && (i === 0 || allLines)
++          ? reindent(line, oldIndent, fileIndent)
++          : line,
++      )
++      .join('\n')
++
++    if (newStr.startsWith(fileIndent)) newStr = newStr.slice(fileIndent.length)
++    // The old string covered the indentation, and the edit changes it.
++    else if (lead) from = lineStart
++  }
++
++  const end = start + matched.length
++  if (
++    oldStr.slice(oldStr.trimEnd().length).includes('\n') &&
++    newStr.endsWith('\n') &&
++    /^[^\S\n]*\n/.test(content.slice(end, end + 200))
++  ) {
++    newStr = newStr.slice(0, -1)
++  }
++  return { oldStr: content.slice(from, end), newStr }
++}
++
++function indentOf(line: string): string {
++  return line.match(/^\s*/)![0]
++}
++
++/** Moves a line by the difference between two indentations. */
++function reindent(line: string, from: string, to: string): string {
++  if (to.startsWith(from)) return to.slice(from.length) + line
++  if (from.startsWith(to)) {
++    const extra = from.length - to.length
++    return line.slice(Math.min(extra, indentOf(line).length))
++  }
++  // Tabs in one and spaces in the other.
++  return line.startsWith(from) ? to + line.slice(from.length) : line
++}
++
+ const HINT_MAX_LINES = 20
+ const HINT_MAX_LINE_CHARS = 200
+ const HINT_MAX_CHARS = 2_000
+ // Shorter lines (`}`, `});`, `</div>`) appear everywhere and say nothing
+ // about where the old string was meant to be.
+ const HINT_MIN_KEY_CHARS = 4
+ 
+ // Curly quotes a model types as straight ones. `\s` already covers
+ // non-breaking spaces.
+ const LOOKALIKE = /[\u2018\u2019\u201C\u201D\u00A0]/
+ 
+ function lineKey(line: string): string {
+   return line
+     .replace(/[\u2018\u2019]/g, "'")
+     .replace(/[\u201C\u201D]/g, '"')
+     .replace(/\s+/g, ' ')
+     .trim()
+ }
+ 
+ /**
+  * On a miss, the file's lines that best fit the old string, so the model can
+  * correct it in one retry instead of re-reading the file or guessing again.
+  * Lines compare by content, ignoring whitespace and curly quotes;
+  * the hint is shown only when at least half of the old string's lines fit.
+  */
+
+```
