@@ -1,0 +1,717 @@
+Date: 2026-12-28T01:55:35Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +46 / -2
+Analysis notes: Shared/Core changes across 1 file(s) (+46/−2).
+Modified files: common/src/sites/assets.ts
+Key facts (ground the WHY and DETAIL sentences in these): - At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
+Structured facts (extracted mechanically from the diff; copy names and values verbatim, never round or rename):
+- Behavior asserted by new tests (test titles, verbatim; the hunks themselves are omitted): "small files do not use up the upload allowance before the larger files fit"
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/sites/assets.ts`:
+```
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/sites/assets.ts` (229 lines):
+```
+import { createHash } from 'node:crypto'
+
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+export const SITE_MAX_ASSETS = 20_000
+export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+/** Worker modules, private cache records and inline files, decoded, in one deploy body. */
+export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
+/** Bound the work a small compressed upload can ask of the Sites API. */
+export const SITE_UPLOAD_MAX_EXPANSION = 32
+/** Whole pages and scripts the server can require in the inline body. */
+export const SITE_MAX_INLINE_CONTENT_BYTES = 8 * 1024 * 1024
+/** Worker modules after gzip: Cloudflare's Worker size limit. */
+export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
+/** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
+export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
+/** Target for one file read. A larger file is read on its own. */
+export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
+/** Prefer smaller requests when the last MiB would not save a session. */
+const PREFERRED_UPLOAD_BYTES = 24 * 1024 * 1024
+export const SITE_UPLOAD_CHUNK_FILES = 1_000
+/**
+ * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
+ * with one VM command that carries their paths, and Linux caps one argument
+ * at 128 KiB.
+ */
+export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
+
+export const SITE_TOO_MANY_FILES_MESSAGE =
+  'A site may contain at most 20,000 files.'
+export const SITE_FILE_TOO_LARGE_MESSAGE =
+  'Each site file may be at most 25 MiB.'
+export const siteFileTooLargeMessage = (path: string) =>
+  `Each site file may be at most 25 MiB: ${path}`
+export const SITE_INLINE_TOO_LARGE_MESSAGE =
+  'Worker code and Next.js cache files may total at most 32 MiB.'
+export const SITE_WORKER_TOO_LARGE_MESSAGE =
+  'Worker code may be at most 10 MiB compressed.'
+export const SITE_FILE_CHANGED_MESSAGE =
+  'Site file changed during upload. Rebuild and retry.'
+
+/** One static file of a deployment, by content. */
+export type SiteAssetEntry = { path: string; hash: string; size: number }
+
+export const sha256Hex = (bytes: Uint8Array) =>
+  createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * Asset rules Cloudflare reads as configuration, never as served files. They
+ * always travel inline with the deploy.
+ */
+export const SITE_ASSET_CONFIG_PATHS = ['/_headers', '/_redirects'] as const
+export const isSiteAssetConfig = (path: string) =>
+  (SITE_ASSET_CONFIG_PATHS as readonly string[]).includes(path)
+
+/**
+ * Groups files into reads in their order. Each read holds at
+ * most SITE_UPLOAD_CHUNK_FILES files and SITE_UPLOAD_CHUNK_PATH_BYTES of
+ * paths, and SITE_UPLOAD_TARGET_BYTES decoded unless one file alone is larger.
+ */
+export function siteUploadChunks<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const chunks: T[][] = []
+  let chunk: T[] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const file of files) {
+    const length = Buffer.byteLength(file.path, 'utf8')
+    if (
+      chunk.length &&
+      (chunk.length >= SITE_UPLOAD_CHUNK_FILES ||
+        bytes + file.size > SITE_UPLOAD_TARGET_BYTES ||
+        pathBytes + length > SITE_UPLOAD_CHUNK_PATH_BYTES)
+    ) {
+      chunks.push(chunk)
+      chunk = []
+      bytes = 0
+      pathBytes = 0
+    }
+    chunk.push(file)
+    bytes += file.size
+    pathBytes += length
+  }
+  if (chunk.length) chunks.push(chunk)
+  return chunks
+}
+
+/**
+ * Each missing-file upload opens its own Cloudflare session. A large file
+ * between two small files can force three sessions when two would do.
+ * Only the staging order is flexible. Keep the manifest and inline reads
+ [freebuff product prompt text omitted]
+ */
+function missingAssetReads<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const ordered = siteUploadChunks(files)
+  if (ordered.length < 3) return ordered
+
+  // Apply the same path, count and decoded byte limits to both candidates.
+  const candidate = siteUploadChunks(packBySize(files, SITE_UPLOAD_TARGET_BYTES))
+  return candidate.length < ordered.length ? candidate : ordered
+}
+
+// Start with the largest remaining item and fill the space with smaller
+// ones. Sorting once and taking from either end bounds work for 20k files.
+// The caller checks the count and path budgets before accepting this order.
+function packBySize<T extends { size: number }>(
+  items: readonly T[],
+  limit: number,
+): T[] {
+  const bySize = [...items].sort((a, b) => a.size - b.size)
+  const packed: T[] = []
+  let low = 0
+  let high = bySize.length - 1
+  while (low <= high) {
+    const largest = bySize[high--]!
+    packed.push(largest)
+    let room = limit - largest.size
+    while (low <= high && bySize[low]!.size <= room) {
+      const next = bySize[high]!.size <= room ? bySize[high--]! : bySize[low++]!
+      packed.push(next)
+      room -= next.size
+    }
+  }
+  return packed
+}
+
+/**
+ * Each upload opens a separate hosting session. Combine whole reads first.
+ * When a large read separates two that fit together, try packing
+ * the reads by size too. Keep the existing order unless it costs a request.
+ */
+export function siteMissingAssetChunks<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const reads = missingAssetReads(files)
+  if (reads.length < 2) return reads
+
+  const groups = reads.map((read) => ({
+    files: read,
+    size: read.reduce((sum, file) => sum + file.size, 0),
+    paths: read.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+  }))
+  const plan = (limit: number) => {
+    const adjacent = combineReads(groups, limit)
+    // If all reads could fit together, the first pass would already do it.
+    if (adjacent.length < 3) return adjacent
+    const packed = combineReads(packBySize(groups, limit), limit)
+    return packed.length < adjacent.length ? packed : adjacent
+  }
+  const preferred = plan(PREFERRED_UPLOAD_BYTES)
+  const total = groups.reduce((sum, group) => sum + group.size, 0)
+  if (preferred.length <= Math.ceil(total / SITE_UPLOAD_CHUNK_BYTES))
+    return preferred
+
+  // At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits
+  // the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
+  const full = plan(SITE_UPLOAD_CHUNK_BYTES)
+  const readCount = (uploads: T[][]) =>
+    uploads.reduce((sum, upload) => sum + siteUploadChunks(upload).length, 0)
+  const best =
+    full.length < preferred.length && readCount(full) <= readCount(preferred)
+      ? full
+      : preferred
+
+  // Thousands of tiny files can fill the count or path budget while
+  // larger files fill separate reads by bytes. Estimate the read count
+  // and distribute large files across those reads, then check all three
+  // limits again. Each resulting read is one upload, so beating the
+  // existing upload count also saves VM commands.
+  const paths = groups.reduce((sum, group) => sum + group.paths, 0)
+  if (
+    files.length <= SITE_UPLOAD_CHUNK_FILES &&
+    paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+  )
+    return best
+  const stride = Math.ceil(
+    Math.max(
+      files.length / SITE_UPLOAD_CHUNK_FILES,
+      paths / SITE_UPLOAD_CHUNK_PATH_BYTES,
+      total / SITE_UPLOAD_TARGET_BYTES,
+    ),
+  )
+  if (stride >= best.length) return best
+  const sorted = [...files].sort((a, b) => b.size - a.size)
+  const spread: T[] = []
+  for (let i = 0; i < stride; i++) {
+    for (let j = i; j < sorted.length; j += stride) spread.push(sorted[j]!)
+  }
+  const balanced = siteUploadChunks(spread)
+  return balanced.length < best.length ? balanced : best
+}
+
+function combineReads<T>(
+  reads: readonly { files: T[]; size: number; paths: number }[],
+  limit: number,
+): T[][] {
+  const uploads: T[][] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const { files, size, paths } of reads) {
+    const last = uploads.at(-1)
+    if (
+      last &&
+      bytes + size <= limit &&
+      last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+      pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+    ) {
+      last.push(...files)
+      bytes += size
+      pathBytes += paths
+    } else {
+      uploads.push([...files])
+      bytes = size
+      pathBytes = paths
+    }
+  }
+  return uploads
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/sites/__tests__/asset-upload.test.ts` (20 matching lines):
+```
+import { afterEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  SITE_INLINE_TOO_LARGE_MESSAGE,
+  SITE_MAX_INLINE_BYTES,
+  SITE_UPLOAD_CHUNK_FILES,
+  SITE_UPLOAD_CHUNK_PATH_BYTES,
+  SITE_UPLOAD_TARGET_BYTES,
+  siteMissingAssetChunks,
+  siteUploadChunks,
+} from '../assets'
+import { siteRequestTimeoutMs, SitesClient } from '../client'
+import { bundleSiteFiles } from '../local-files'
+
+const MiB = 1024 * 1024
+const siteId = 'fb44f955-0d10-4f7c-9415-b378c9a5c67c'
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+```
+- File `common/src/util/freebuff-model-presets.ts` (8 matching lines):
+```
+balance?: number
+  pricing?: Pick<FreebuffFreebucksInfo, 'prices'> | null
+  models?: readonly FreebuffPresetModel[]
+  /** The catalog's recommended row for this viewer (a catalog key). With
+   *  `models`, used only while it is listed and available. */
+  recommendedModelId?: string | null
+  /** The Chat-mode slider's stops (workspace-mode.ts). */
+  chatMode?: boolean
+} = {}): readonly FreebuffModelPreset[] {
+  const presets = tierPresets(params)
+  if (!chatMode || !flashSlowOffered(params.models)) return presets
+  return presets.map((preset) =>
+    preset.id === 'balanced'
+      ? {
+          id: 'balanced',
+          label: preset.label,
+          modelId: FREEBUFF_DEEPSEEK_FLASH_SLOW_CATALOG_KEY,
+          reasoningEffort: null,
+        }
+      : preset,
+  )
+}
+
+/** DeepSeek V4.1 Flash Slow is listed and open in `models`; with no rows to
+ *  check against (the CLI, a caller before its catalog), its key is taken as
+…
+reasoningEffort: freebuffModelIdMatches(resolvedId, modelId)
+        ? reasoningEffort
+        : freebuffModelIdMatches(resolvedId, FREEBUFF_MIMO_V25_MODEL_ID)
+          ? null
+          : 'high',
+    }
+  }
+
+  if (!limited)
+    return [
+      preset('efficient', 'Instant', FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID, 'low'),
+      // Low since 2026-12-17, as Flash's default (DEEPSEEK_V4_FLASH_MODEL).
+      preset('balanced', 'Balanced', FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID, 'low'),
+      preset('powerful', 'Powerful', FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID, 'max'),
+    ]
+
+  // DeepSeek V4.1 Flash Slow where it is listed and open (with no rows to check
+  // against, as in the CLI, its key is taken as is), else Flash at low effort.
+  const flashSlow = (
+    id: FreebuffModelPreset['id'],
+    label: string,
+  ): FreebuffModelPreset =>
+    flashSlowOffered(models)
+      ? {
+          id,
+…
+reasoningEffort: recommended.defaultEffort ?? null,
+        }
+      : flashSlow(id, label)
+  return [
+    free
+      ? {
+          id: 'efficient',
+          label: 'Efficient',
+          modelId: free.id,
+          reasoningEffort: free.defaultEffort ?? free.efforts?.[0] ?? null,
+        }
+      : base('efficient', 'Efficient'),
+    base('balanced', 'Balanced'),
+    premium
+      ? preset(
+          'powerful',
+          'Powerful',
+          FREEBUFF_MUSE_SPARK_13_CONTRIBUTOR_MODEL_ID,
+          FREEBUFF_MUSE_SPARK_REASONING_EFFORT,
+        )
+      : preset('powerful', 'Powerful', FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID, 'high'),
+  ]
+}
+
+/**
+```
+- File `common/src/util/__tests__/freebuff-model-presets.test.ts` (7 matching lines):
+```
+expect(choices().map((preset) => preset.reasoningEffort)).toEqual([
+      'low',
+      'low',
+      'max',
+    ])
+    expect(choices().map((preset) => preset.label)).toEqual([
+      'Instant',
+      'Balanced',
+      'Powerful',
+    ])
+    expect(choices().map((preset) => preset.id)).toEqual([
+      'efficient',
+      'balanced',
+      'powerful',
+    ])
+  })
+
+  test('limited subscribers and limited accounts with at least 100 Freebucks start on DeepSeek Flash Slow, with Muse Spark as Powerful', () => {
+    // Flash Slow is the default at limited access for everyone (2026-11-11),
+    // as the server recommends; it fills Efficient too with no free row.
+    expect(ids({ accessTier: 'limited', isSubscriber: true })).toEqual([
+      dsSlowKey,
+      dsSlowKey,
+      muse,
+    ])
+…
+const glyph = { id: 'm-glyph', displayName: 'Glyph Cluster', price: 0 }
+    // No free promotion: the recommendation fills both lower stops, and a new
+    // chat (Balanced) starts on it.
+    expect(
+      ids({ accessTier: 'limited', models: [slow], recommendedModelId: 'm-slow' }),
+    ).toEqual(['m-slow', 'm-slow', flash])
+    expect(
+      matchingFreebuffModelPreset(
+        choices({ accessTier: 'limited', models: [slow], recommendedModelId: 'm-slow' }),
+        'm-slow',
+        null,
+      )?.id,
+    ).toBe('balanced')
+    // A free promotion keeps Efficient.
+    expect(
+      ids({ accessTier: 'limited', models: [glyph, slow], recommendedModelId: 'm-slow' }),
+    ).toEqual(['m-glyph', 'm-slow', flash])
+    // Unlisted or unavailable: Flash at low effort, never MiMo.
+    expect(
+      ids({ accessTier: 'limited', models: [glyph], recommendedModelId: 'm-slow' }),
+    ).toEqual(['m-glyph', flash, flash])
+    expect(
+      ids({
+        accessTier: 'limited',
+        models: [{ ...slow, available: false }],
+…
+]) {
+      const presets = choices({ ...input, models: [one] })
+      expect(
+        presets.map((preset) => [
+          preset.id,
+          preset.label,
+          preset.modelId,
+          preset.reasoningEffort,
+          preset.thinkingLevel,
+        ]),
+      ).toEqual([
+        ['efficient', 'Instant', 'm-flash', 'low', true],
+        ['balanced', 'Default', 'm-flash', 'high', true],
+        ['powerful', 'Max', 'm-flash', 'max', true],
+      ])
+    }
+    const presets = choices({ models: [one] })
+    expect(matchingFreebuffModelPreset(presets, 'm-flash', 'low')?.id).toBe(
+      'efficient',
+    )
+    expect(matchingFreebuffModelPreset(presets, 'm-flash', null)).toBeUndefined()
+    // Every other ladder: its ends and its default.
+    expect(
+      choices({
+        models: [{ ...one, efforts: ['low', 'high'], defaultEffort: 'high' }],
+```
+- File `cli/src/state/freebuff-model-store.ts` (3 matching lines):
+```
+/** The Desktop and Web slider's Balanced stop, or the catalog's
+ *  recommendation when the meter cannot start it, as on Desktop and Web. */
+export function freebuffDefaultModelForSession(
+  session: FreebuffSessionResponse,
+): string {
+  const directory = getFreebuffModelDirectory()
+  const accessTier = getFreebuffServerAccessTier(session)
+  const freebucks = getFreebucksInfo(session)
+  const isSubscriber = Boolean(
+    getSubscriptionInfo(session)?.tierId ?? freebucks?.planId,
+  )
+  const balanced = getFreebuffModelPresets({
+    accessTier,
+    isSubscriber,
+    balance: freebucks?.balance,
+    // The catalog's rows, so a catalog-only stop (MiMo v2.6 Flash Slow) is offered only
+    // while it is listed and open, and the server's pick for this viewer (MiMo
+    // Slow for a planless limited account). Without a catalog the compiled
+    // ladder stands.
+    ...(directory.catalog
+      ? {
+          models: directory
+            .pickerModels(accessTier, isSubscriber)
+            .map((model) => ({
+              id: model.id,
+              displayName: model.displayName,
+              available: !directory.planRequired(
+                model.id,
+                isSubscriber,
+                freebucks,
+              ),
+            })),
+          recommendedModelId: directory.recommendedModelId(accessTier),
+        }
+      : {}),
+  }).find((preset) => preset.id === 'balanced')!
+  const model = directory.resolveSelection(balanced.modelId)
+  return getFreebuffModelMeter({ model, freebucks }).canStart
+    ? model
+    : directory.recommendedModelId(accessTier)
+}
+
+/**
+ * The user's effort override for a model, or null when they have none.
+ *
+ * Re-checked against the model's CURRENT ladder on every read rather than
+ * trusted from the map. A rung can leave a catalog row between the save and
+ * this read (a client update, a model re-tuned), and sending a rung the model
+ * no longer offers is worse than sending nothing: the server would clamp it
+```
+- File `common/src/sites/client.ts` (3 matching lines):
+```
+throw error
+  }
+}
+/**
+ * Send up to this much static content whole when the complete deploy fits
+ * inline. Otherwise check which files hosting lacks and upload only those.
+ */
+export const SITE_WHOLE_DEPLOY_BYTES = 8 * 1024 * 1024
+
+const LARGE_UPLOAD_BYTES = 1024 * 1024
+
+// Large modules and static files cross the uplink as base64 JSON. Keep the
+// same JSON for hashing and for backends that only accept plain uploads.
+async function compressUpload(json: string) {
+  const bytes = Buffer.byteLength(json)
+  if (bytes < LARGE_UPLOAD_BYTES) return
+  // Bun's level 1 barely shrinks base64 of already compressed media.
+  const wire = await gzipOnePass(Buffer.from(json), { level: 2 })
+  return wire.length < bytes && wire.length * SITE_UPLOAD_MAX_EXPANSION >= bytes
+    ? wire
+    : undefined
+}
+
+// The final deploy can carry more bytes than a separate asset upload.
+// Give large bodies the same time on a slow uplink, without replaying a
+…
+domain_registration_not_ready:
+            'The DNS is right; this domain’s HTTPS registration is still settling. The site keeps serving on it — check again in a few minutes.',
+          domain_registration_replacing:
+            data.message ??
+            'Cloudflare has not released this address from its previous HTTPS registration yet. That can take days; your DNS is not the problem, and the check runs again on its own.',
+          domain_reconciliation_required: 'A provider registration needs reconciliation. Contact support before retrying.',
+          domains_not_configured: 'Custom-domain hosting is not configured for this deployment.',
+          // Names the field that failed, so the deploy can be corrected.
+          invalid_request: data.message ?? 'Sites rejected this request as invalid.',
+          // Our own limit refusals name the limit; they carry no request value.
+          site_too_large: data.message ?? 'This site is over a hosting size limit.',
+          sites_upload_rate_limited:
+            data.message ?? 'Too many site file uploads. Try again shortly.',
+          site_files_not_inline:
+            data.message ?? 'Update Freebuff, then deploy again.',
+          sites_busy: 'Sites is busy. Try again shortly.',
+          opennext_manifest_required:
+            'This environment uses Next.js caching. Run sites_prepare_next and deploy the OpenNext manifest it writes.',
+          opennext_binding_conflict:
+            'An existing resource uses a reserved Next.js binding name. Rename it before deploying Next.js.',
+          opennext_cache_missing:
+            'The Next.js cache bucket must be provisioned before deployment.',
+          opennext_serving_not_configured:
+            'Next.js hosting is not configured for this Sites domain.',
+          realtime_binding_conflict:
+…
+: undefined
+        if (split) [files, remaining] = split
+        else if (![429, 502, 503].includes(error.status)) throw error
+        await waitForRetry(
+          error.retryAfterMs ?? UPLOAD_RETRY_MS[attempt - 1]!,
+          signal,
+        )
+      }
+    }
+  }
+  /**
+   * The deployment body for a bundle. A small site is sent whole. A larger one
+   * asks which files hosting lacks, uploads only those, and is deployed by
+   * hash, carrying inline only the files the server asks for (asset rules,
+   * and the pages and scripts its content check reads).
+   */
+  private async stageAssets(
+    path: string,
+    cwd: string,
+    bundle: SiteBundle,
+    signal?: AbortSignal,
+  ) {
+    const deployment = bundle.deployment
+    const hashed = (deployment.assets ?? []).flatMap((asset) =>
+      asset.hash !== undefined && asset.size !== undefined
+```
+- File `cli/src/components/freebuff-model-selector.tsx` (2 matching lines):
+```
+)
+        return true
+      // After the active-session check: a session already running on the row
+      // stays joinable; only STARTING one needs the plan.
+      if (planRequired(modelId)) return false
+      return meterFor(modelId).canStart
+    },
+    [now, nowMs, session, offerByModelId, meterFor, planRequired, directory],
+  )
+
+  const recommendedModel = useMemo(() => {
+    const id = directory.recommendedModelId(accessTier, { premiumExhausted })
+    const preferred =
+      availableModels.find((m) => m.id === id) ?? availableModels[0]!
+    if (isJoinable(preferred.id)) return preferred
+    // The catalog names its own step-down row; the compiled catalog has none
+    // beyond the recommendation above, which already stepped down.
+    const stepDown = catalog
+      ? availableModels.find((m) => m.id === directory.fallbackModelId)
+      : undefined
+    return stepDown && isJoinable(stepDown.id)
+      ? stepDown
+      : (availableModels.find((model) => isJoinable(model.id)) ?? preferred)
+  }, [
+    accessTier,
+    availableModels,
+    premiumExhausted,
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/sites/__tests__/asset-upload.test.ts`: "small files do not use up the upload allowance before the larger files fit"
+```
+test('[freebuff product prompt text omitted]', () => {
+  // A manifest check and 15 uploads exceed the 15-request minute. The
+  // small files alone fill three requests when packed in manifest order.
+  const files = Array.from({ length: 9_100 }, (_, i) => ({
+    path: '/media/' + String(i).padStart(24, '0'),
+    size: i < 3_000 ? 640 : 32_000,
+  }))
+  const uploads = siteMissingAssetChunks(Object.freeze(files))
+  expect(uploads).toHaveLength(12)
+  expect(uploads.flat().sort((a, b) => a.path.localeCompare(b.path))).toEqual(
+    files,
+  )
+  for (const upload of uploads) expect(siteUploadChunks(upload)).toHaveLength(1)
+})
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+index c7f605e9b..8b8c00dcb 100644
+--- a/common/src/sites/assets.ts
++++ b/common/src/sites/assets.ts
+@@ -143,54 +143,83 @@ export function siteMissingAssetChunks<T extends { path: string; size: number }>
+   files: readonly T[],
+ ): T[][] {
+   const reads = missingAssetReads(files)
+   if (reads.length < 2) return reads
+ 
+   const groups = reads.map((read) => ({
+     files: read,
+     size: read.reduce((sum, file) => sum + file.size, 0),
+     paths: read.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+   }))
+   const plan = (limit: number) => {
+     const adjacent = combineReads(groups, limit)
+     // If all reads could fit together, the first pass would already do it.
+     if (adjacent.length < 3) return adjacent
+     const packed = combineReads(packBySize(groups, limit), limit)
+     return packed.length < adjacent.length ? packed : adjacent
+   }
+   const preferred = plan(PREFERRED_UPLOAD_BYTES)
+   const total = groups.reduce((sum, group) => sum + group.size, 0)
+   if (preferred.length <= Math.ceil(total / SITE_UPLOAD_CHUNK_BYTES))
+     return preferred
+ 
+   // At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits
+   // the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
+   const full = plan(SITE_UPLOAD_CHUNK_BYTES)
+-  if (full.length >= preferred.length) return preferred
+   const readCount = (uploads: T[][]) =>
+     uploads.reduce((sum, upload) => sum + siteUploadChunks(upload).length, 0)
+-  return readCount(full) <= readCount(preferred) ? full : preferred
++  const best =
++    full.length < preferred.length && readCount(full) <= readCount(preferred)
++      ? full
++      : preferred
++
++  // Thousands of tiny files can fill the count or path budget while
++  // larger files fill separate reads by bytes. Estimate the read count
++  // and distribute large files across those reads, then check all three
++  // limits again. Each resulting read is one upload, so beating the
++  // existing upload count also saves VM commands.
++  const paths = groups.reduce((sum, group) => sum + group.paths, 0)
++  if (
++    files.length <= SITE_UPLOAD_CHUNK_FILES &&
++    paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
++  )
++    return best
++  const stride = Math.ceil(
++    Math.max(
++      files.length / SITE_UPLOAD_CHUNK_FILES,
++      paths / SITE_UPLOAD_CHUNK_PATH_BYTES,
++      total / SITE_UPLOAD_TARGET_BYTES,
++    ),
++  )
++  if (stride >= best.length) return best
++  const sorted = [...files].sort((a, b) => b.size - a.size)
++  const spread: T[] = []
++  for (let i = 0; i < stride; i++) {
++    for (let j = i; j < sorted.length; j += stride) spread.push(sorted[j]!)
++  }
++  const balanced = siteUploadChunks(spread)
++  return balanced.length < best.length ? balanced : best
+ }
+ 
+ function combineReads<T>(
+   reads: readonly { files: T[]; size: number; paths: number }[],
+   limit: number,
+ ): T[][] {
+   const uploads: T[][] = []
+   let bytes = 0
+   let pathBytes = 0
+   for (const { files, size, paths } of reads) {
+     const last = uploads.at(-1)
+     if (
+       last &&
+       bytes + size <= limit &&
+       last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+       pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+     ) {
+       last.push(...files)
+       bytes += size
+       pathBytes += paths
+     } else {
+       uploads.push([...files])
+       bytes = size
+       pathBytes = paths
+     }
+
+```
