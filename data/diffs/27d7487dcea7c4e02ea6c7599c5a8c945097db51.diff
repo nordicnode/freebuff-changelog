@@ -1,0 +1,341 @@
+diff --git a/common/src/sites/__tests__/asset-upload.test.ts b/common/src/sites/__tests__/asset-upload.test.ts
+index 0293ebadd..05a72ed8d 100644
+--- a/common/src/sites/__tests__/asset-upload.test.ts
++++ b/common/src/sites/__tests__/asset-upload.test.ts
+@@ -280,108 +280,120 @@ test('a backend without uploads gets the site whole; a briefly rate-limited uplo
+   expect(old.calls[1].body.assets[0].contentBase64).toBeDefined()
+ 
+   let refused = false
+   const limited = hosting((call) => {
+     if (call.path === '/assets')
+       return Response.json({ missing: ['/a.bin'], inline: [] })
+     if (call.path === '/assets/upload' && !refused) {
+       refused = true
+       return Response.json(
+         { error: 'sites_upload_rate_limited', message: 'Too many.' },
+         { status: 429, headers: { 'Retry-After': '1' } },
+       )
+     }
+     if (call.path === '/assets/upload') return Response.json({ uploaded: 1 })
+     return Response.json({ operation: { id: 'receipt', state: 'succeeded' } })
+   })
+   expect(JSON.stringify(await limited.deploy(root))).toContain('receipt')
+   expect(limited.calls.map((call) => call.path)).toEqual([
+     '/assets',
+     '/assets/upload',
+     '/assets/upload',
+     '/deployments',
+   ])
+ })
+ 
+-test('Publish recovers a timed-out staging batch on a slow link without resending accepted files', async () => {
++async function recoverUpload(interruption: 'timeout' | 'disconnect') {
+   const files = {
+     'a.bin': Buffer.alloc(2 * MiB, 'a'),
+     'b.bin': Buffer.alloc(5 * MiB, 'b'),
+     'c.bin': Buffer.alloc(3 * MiB, 'c'),
+   }
+   const root = await site(files)
+   const staged = new Map<string, string>()
+-  let interrupted = false
+-  let busy = true
++  const failures = interruption === 'timeout' ? 1 : 2
++  let interrupted = 0
++  let busy = interruption === 'timeout'
+   const { deploy } = hosting(({ path, body }) => {
+     if (path === '/assets')
+       return Response.json({
+         missing: ['/a.bin', '/b.bin', '/c.bin'],
+         inline: [],
+       })
+     if (path === '/assets/upload') {
+       const batch: { path: string; bytes: Buffer }[] = body.files.map(
+         (file: { path: string; contentBase64: string }) => ({
+           path: file.path,
+           bytes: Buffer.from(file.contentBase64, 'base64'),
+         }),
+       )
+       const size = batch.reduce((sum, file) => sum + file.bytes.length, 0)
+       if (size > 5 * MiB) {
+-        if (interrupted)
++        if (interrupted >= failures)
+           return Response.json({ error: 'body_too_large' }, { status: 413 })
+-        interrupted = true
++        interrupted++
++        if (interruption === 'disconnect')
++          throw new TypeError('connection reset during upload')
+         throw new DOMException('timed out', 'TimeoutError')
+       }
+       if (staged.size && busy) {
+         busy = false
+         return Response.json(
+           { error: 'sites_busy' },
+           { status: 503, headers: { 'Retry-After': '0.01' } },
+         )
+       }
+       for (const file of batch) {
+         if (staged.has(file.path))
+           return Response.json({ error: 'duplicate' }, { status: 409 })
+         staged.set(file.path, sha256(file.bytes))
+       }
+       return Response.json({ uploaded: batch.length })
+     }
+     const complete = body.assets.every(
+       (file: { path: string; hash: string }) =>
+         staged.get(file.path) === file.hash,
+     )
+     return Response.json({
+       operation: { state: complete ? 'succeeded' : 'failed' },
+     })
+   })
+   expect(await deploy(root, 'publish')).toMatchObject({
+     operation: { state: 'succeeded' },
+   })
+-  expect(interrupted).toBe(true)
++  expect(interrupted).toBe(failures)
+   expect(staged.size).toBe(3)
+-})
++}
++
++test('Publish recovers a timed-out staging batch on a slow link without resending accepted files', () =>
++  recoverUpload('timeout'))
++
++test(
++  'Publish can finish staging after two lost connections on a large batch',
++  () => recoverUpload('disconnect'),
++  15_000,
++)
+ 
+ test('a cut-off staging request shares the retry budget across both parts and never deploys a partial site', async () => {
+   const root = await site({
+     'a.bin': Buffer.alloc(5 * MiB, 'a'),
+     'b.bin': Buffer.alloc(5 * MiB, 'b'),
+   })
+   const { deploy, calls } = hosting(({ path, body }) => {
+     if (path === '/assets')
+       return Response.json({ missing: ['/a.bin', '/b.bin'], inline: [] })
+     if (path !== '/assets/upload')
+       return Response.json({ operation: { state: 'succeeded' } })
+     const headers = { 'Retry-After': '0.01' }
+     if (body.files.length > 1)
+       return Response.json(
+         {
+           error: 'invalid_request',
+           message: 'The upload was cut off before it finished. Try again.',
+         },
+         { status: 400, headers },
+       )
+     if (body.files[0].path === '/a.bin') return Response.json({ uploaded: 1 })
+     return Response.json({ error: 'sites_busy' }, { status: 503, headers })
+   })
+   expect(await deploy(root, 'publish')).toMatchObject({
+     serverCode: 'sites_busy',
+diff --git a/common/src/sites/client.ts b/common/src/sites/client.ts
+index 425018e73..cecab5917 100644
+--- a/common/src/sites/client.ts
++++ b/common/src/sites/client.ts
+@@ -113,50 +113,51 @@ async function compressUpload(json: string) {
+   if (bytes < LARGE_UPLOAD_BYTES) return
+   // Bun's level 1 barely shrinks base64 of already compressed media.
+   const wire = await gzipOnePass(Buffer.from(json), { level: 2 })
+   return wire.length < bytes && wire.length * SITE_UPLOAD_MAX_EXPANSION >= bytes
+     ? wire
+     : undefined
+ }
+ 
+ // The final deploy can carry more bytes than a separate asset upload.
+ // Give large bodies the same time on a slow uplink, without replaying a
+ // mutation whose response never arrived.
+ export function siteRequestTimeoutMs(path: string, method: string, body?: string) {
+   const upload =
+     method === 'POST' &&
+     (path.endsWith('/assets/upload') ||
+       (path.endsWith('/deployments') &&
+         body !== undefined &&
+         Buffer.byteLength(body) >= LARGE_UPLOAD_BYTES))
+   return upload ? 5 * 60_000 : 120_000
+ }
+ 
+ /** Upload attempts per request, for a busy, rate-limited or dropped one. */
+ const UPLOAD_ATTEMPTS = 4
+ const UPLOAD_RETRY_MS = [2_000, 5_000, 15_000]
+ class AssetUploadTimeout extends SitesClientError {}
++class AssetUploadDisconnect extends SitesClientError {}
+ type UploadFile = { path: string; contentBase64: string }
+ 
+ // A slow uplink may never finish the original batch within one request's
+ // deadline. Balance by encoded bytes, keeping whole, already verified files.
+ // Skip the extra hosting session if either part is under 1 MiB of base64.
+ function splitStalledUpload(
+   files: UploadFile[],
+ ): [UploadFile[], UploadFile[]] | undefined {
+   if (files.length < 2) return
+   const parts: [UploadFile[], UploadFile[]] = [[], []]
+   const bytes: [number, number] = [0, 0]
+   const largestFirst = [...files].sort(
+     (a, b) => b.contentBase64.length - a.contentBase64.length,
+   )
+   for (const file of largestFirst) {
+     const part = bytes[0] <= bytes[1] ? 0 : 1
+     parts[part].push(file)
+     bytes[part] += file.contentBase64.length
+   }
+   return Math.min(...bytes) >= LARGE_UPLOAD_BYTES ? parts : undefined
+ }
+ 
+ /** A rate-limit wait longer than this fails the deploy instead. */
+ const MAX_UPLOAD_WAIT_MS = 60_000
+ // A second throttle can move an in-flight Publish past its first two-minute
+@@ -308,54 +309,55 @@ export class SitesClient {
+               ...(signal ? [signal] : []),
+             ]),
+             headers: {
+               Authorization: `Bearer ${token}`,
+               'Content-Type': compressed ? 'application/gzip' : 'application/json',
+               'X-Freebuff-Product-Context': JSON.stringify({
+                 originApp: this.options.originApp,
+                 ...this.context.getStore()?.origin,
+               }),
+               ...(requestKey ? { 'Idempotency-Key': requestKey } : {}),
+             },
+             body: compressed ?? encoded,
+           },
+         )
+       } catch (error) {
+         if (signal?.aborted) throw callerAbortError(signal)
+         const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+         if (canRetryGet && attempt === 0 && !isTimeout) {
+           try {
+             await waitForRetry(retryDelayMs, signal)
+             continue
+           } catch {
+             if (signal?.aborted) throw callerAbortError(signal)
+           }
+         }
+-        const Failure =
+-          isTimeout && path.endsWith('/assets/upload')
++        const Failure = path.endsWith('/assets/upload')
++          ? isTimeout
+             ? AssetUploadTimeout
+-            : SitesClientError
++            : AssetUploadDisconnect
++          : SitesClientError
+         throw new Failure(
+           502,
+           'sites_connection_failed',
+           'Couldn’t reach Sites. Check your connection and try again.',
+         )
+       }
+       if (
+         !response.ok &&
+         canRetryGet &&
+         attempt === 0 &&
+         !signal?.aborted &&
+         shouldRetrySitesGet(path, response, retryDelayMs)
+       ) {
+         await response.body?.cancel().catch(() => {})
+         try {
+           await waitForRetry(retryDelayMs, signal)
+           continue
+         } catch {
+           if (signal?.aborted) throw callerAbortError(signal)
+           throw new SitesClientError(
+             502,
+             'sites_connection_failed',
+             'Couldn’t reach Sites. Check your connection and try again.',
+           )
+         }
+@@ -833,83 +835,92 @@ export class SitesClient {
+         (this.options.files?.read ?? readSiteFiles)(
+           cwd,
+           bundle.assetsDirectory!,
+           chunk.map((asset) => asset.path),
+         ),
+       )
+       for (const [i, asset] of chunk.entries()) {
+         const file = read[i]
+         if (
+           file?.path !== asset.path ||
+           sha256Hex(Buffer.from(file.contentBase64, 'base64')) !== asset.hash
+         )
+           throw invalid(SITE_FILE_CHANGED_MESSAGE)
+       }
+       files.push(read)
+     }
+     return files
+   }
+   /** Only the content-addressed staging route can split an interrupted upload. */
+   private async uploadChunk(
+     path: string,
+     files: UploadFile[],
+     signal?: AbortSignal,
+   ) {
+     let remaining: UploadFile[] | undefined
++    let firstDisconnected = false
+     for (let attempt = 1; ; attempt++) {
+       try {
+         await this.request(
+           path + '/assets/upload',
+           'POST',
+           { files },
+           undefined,
+           signal,
+         )
+         if (!remaining) return
+         files = remaining
+         remaining = undefined
+       } catch (error) {
+         signal?.throwIfAborted()
+         // Share the original four attempts. Reserve one for the second
+         // part and never resend a part that has already succeeded.
+         if (
+           !(error instanceof SitesClientError) ||
+           attempt >= UPLOAD_ATTEMPTS - (remaining ? 1 : 0) ||
+           (error.retryAfterMs ?? 0) >
+             maxRetryWaitMs(error.status, error.serverCode, signal)
+         )
+           throw error
+         // readJson distinguishes a truncated request from a complete but
+         // invalid one. The latter still fails immediately.
+         const interrupted =
+           error instanceof AssetUploadTimeout ||
+           (error.status === 400 &&
+             error.serverCode === 'invalid_request' &&
+             error.message ===
+               'The upload was cut off before it finished. Try again.')
++        // A dropped connection can hide the API's cut-off response. Retry
++        // one transient drop whole. After two drops we still have exactly
++        // one attempt for each half. HTTP errors are not disconnects.
++        const disconnected = error instanceof AssetUploadDisconnect
++        const canSplit =
++          (attempt === 1 && interrupted) ||
++          (attempt === 2 && firstDisconnected && (disconnected || interrupted))
++        if (attempt === 1) firstDisconnected = disconnected
+         const split =
+-          interrupted && attempt === 1 && this.context.getStore()?.forPublish
++          canSplit && this.context.getStore()?.forPublish
+             ? splitStalledUpload(files)
+             : undefined
+         if (split) [files, remaining] = split
+         else if (![429, 502, 503].includes(error.status)) throw error
+         await waitForRetry(
+           error.retryAfterMs ?? UPLOAD_RETRY_MS[attempt - 1]!,
+           signal,
+         )
+       }
+     }
+   }
+   /**
+    * The deployment body for a bundle. A small site is sent whole. A larger one
+    * asks which files hosting lacks, uploads only those, and is deployed by
+    * hash, carrying inline only the files the server asks for (asset rules,
+    * and the pages and scripts its content check reads).
+    */
+   private async stageAssets(
+     path: string,
+     cwd: string,
+     bundle: SiteBundle,
+     signal?: AbortSignal,
+   ) {
+     const deployment = bundle.deployment
+     const hashed = (deployment.assets ?? []).flatMap((asset) =>
