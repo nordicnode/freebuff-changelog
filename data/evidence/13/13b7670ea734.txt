@@ -1,0 +1,685 @@
+Date: 2026-12-31T06:33:02Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +19 / -0
+Analysis notes: Shared/Core changes across 1 file(s) (+19/−0).
+Modified files: common/src/sites/assets.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Two full 16 MiB reads cannot share a 25 MiB upload. Try grouping files in pairs of half an upload before applying the usual read limits.
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/sites/assets.ts`:
+```
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/sites/assets.ts` (292 lines):
+```
+import { createHash } from 'node:crypto'
+
+/**
+ * Static asset limits of a Sites deployment. A deploy names its files by
+ * SHA-256 and size; only the files hosting lacks are uploaded, in requests of
+ * at most SITE_UPLOAD_CHUNK_BYTES, before the deploy itself
+ * (docs/freebuff-sites-backend.md, "Deployment payload").
+ *
+ * The count and per-file size are Cloudflare's own limits for one Worker
+ * version's static assets on Workers Free (20,000 files, 25 MiB each).
+ */
+export const SITE_MAX_ASSETS = 20_000
+export const SITE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+/** Worker modules, private cache records and inline files, decoded, in one deploy body. */
+export const SITE_MAX_INLINE_BYTES = 32 * 1024 * 1024
+/** Bound the work a small compressed upload can ask of the Sites API. */
+export const SITE_UPLOAD_MAX_EXPANSION = 32
+/** Whole pages and scripts the server can require in the inline body. */
+export const SITE_MAX_INLINE_CONTENT_BYTES = 8 * 1024 * 1024
+/** Worker modules after gzip: Cloudflare's Worker size limit. */
+export const SITE_MAX_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024
+/** Decoded bytes in one upload request; one file of SITE_MAX_ASSET_BYTES always fits. */
+export const SITE_UPLOAD_CHUNK_BYTES = SITE_MAX_ASSET_BYTES
+/** Target for one file read. A larger file is read on its own. */
+export const SITE_UPLOAD_TARGET_BYTES = 16 * 1024 * 1024
+/** Prefer smaller requests when the last MiB would not save a session. */
+const PREFERRED_UPLOAD_BYTES = 24 * 1024 * 1024
+export const SITE_UPLOAD_CHUNK_FILES = 1_000
+/**
+ * UTF-8 bytes of paths in one upload request. Cloud reads a request's files
+ * with one VM command that carries their paths, and Linux caps one argument
+ * at 128 KiB.
+ */
+export const SITE_UPLOAD_CHUNK_PATH_BYTES = 32 * 1024
+
+export const SITE_TOO_MANY_FILES_MESSAGE =
+  'A site may contain at most 20,000 files.'
+export const SITE_FILE_TOO_LARGE_MESSAGE =
+  'Each site file may be at most 25 MiB.'
+export const siteFileTooLargeMessage = (path: string) =>
+  `Each site file may be at most 25 MiB: ${path}`
+export const SITE_INLINE_TOO_LARGE_MESSAGE =
+  'Worker code and Next.js cache files may total at most 32 MiB.'
+export const SITE_WORKER_TOO_LARGE_MESSAGE =
+  'Worker code may be at most 10 MiB compressed.'
+export const SITE_FILE_CHANGED_MESSAGE =
+  'Site file changed during upload. Rebuild and retry.'
+
+/** One static file of a deployment, by content. */
+export type SiteAssetEntry = { path: string; hash: string; size: number }
+
+export const sha256Hex = (bytes: Uint8Array) =>
+  createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * Asset rules Cloudflare reads as configuration, never as served files. They
+ * always travel inline with the deploy.
+ */
+export const SITE_ASSET_CONFIG_PATHS = ['/_headers', '/_redirects'] as const
+export const isSiteAssetConfig = (path: string) =>
+  (SITE_ASSET_CONFIG_PATHS as readonly string[]).includes(path)
+
+/**
+ * Groups files into reads in their order. Each read holds at
+ * most SITE_UPLOAD_CHUNK_FILES files and SITE_UPLOAD_CHUNK_PATH_BYTES of
+ * paths, and SITE_UPLOAD_TARGET_BYTES decoded unless one file alone is larger.
+ */
+export function siteUploadChunks<T extends { path: string; size: number }>(
+  files: readonly T[],
+): T[][] {
+  const chunks: T[][] = []
+  let chunk: T[] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const file of files) {
+    const length = Buffer.byteLength(file.path, 'utf8')
+    if (
+      chunk.length &&
+      (chunk.length >= SITE_UPLOAD_CHUNK_FILES ||
+        bytes + file.size > SITE_UPLOAD_TARGET_BYTES ||
+        pathBytes + length > SITE_UPLOAD_CHUNK_PATH_BYTES)
+    ) {
+      chunks.push(chunk)
+      chunk = []
+      bytes = 0
+      pathBytes = 0
+    }
+    chunk.push(file)
+    bytes += file.size
+    pathBytes += length
+  }
+  if (chunk.length) chunks.push(chunk)
+  return chunks
+}
+
+function smallestFirst<T extends { size: number }>(items: readonly T[]) {
+  return [...items].sort((a, b) => a.size - b.size)
+}
+
+// Take items from either end of an ascending list, filling the space
+// around the largest remaining item with smaller ones.
+// The caller checks the count and path budgets before accepting this order.
+function packSorted<T extends { size: number }>(
+  bySize: readonly T[],
+  limit: number,
+): T[] {
+  const packed: T[] = []
+  let low = 0
+  let high = bySize.length - 1
+  while (low <= high) {
+    const largest = bySize[high--]!
+    packed.push(largest)
+    let room = limit - largest.size
+    while (low <= high && bySize[low]!.size <= room) {
+      const next = bySize[high]!.size <= room ? bySize[high--]! : bySize[low++]!
+      packed.push(next)
+      room -= next.size
+    }
+  }
+  return packed
+}
+
+// Best fit decreasing: put each file into the fullest read with room.
+// This only proposes an order. siteUploadChunks still applies the count,
+// byte and path limits before we compare the cost of the two plans.
+function bestFitOrder<T extends { size: number }>(ascending: readonly T[]) {
+  const reads: { room: number; files: T[] }[] = []
+  // Keep the worst case of 256 files each needing its own read. Hundreds
+  // of thumbnails can fit within the same budget when reads are shared.
+  let comparisonsLeft = (256 * 255) / 2
+  for (let i = ascending.length - 1; i >= 0; i--) {
+    if (reads.length > comparisonsLeft) return undefined
+    comparisonsLeft -= reads.length
+    const file = ascending[i]!
+    let best: (typeof reads)[number] | undefined
+    for (const read of reads) {
+      if (read.room >= file.size && (!best || read.room < best.room))
+        best = read
+    }
+    if (!best) {
+      best = { room: SITE_UPLOAD_TARGET_BYTES, files: [] }
+      reads.push(best)
+    }
+    best.files.push(file)
+    best.room -= file.size
+  }
+  return reads.flatMap((read) => read.files)
+}
+
+function readCount(uploads: { path: string; size: number }[][]) {
+  return uploads.reduce(
+    (sum, upload) => sum + siteUploadChunks(upload).length,
+    0,
+  )
+}
+
+// Combine whole reads first. When a large read separates two that fit
+// together, try packing the reads by size too.
+function uploadsForReads<T extends { path: string; size: number }>(
+  reads: T[][],
+  minimum: number,
+): T[][] {
+  const groups = reads.map((read) => ({
+    files: read,
+    size: read.reduce((sum, file) => sum + file.size, 0),
+    paths: read.reduce((sum, file) => sum + Buffer.byteLength(file.path), 0),
+  }))
+  const plan = (limit: number) => {
+    const adjacent = combineReads(groups, limit)
+    // If all reads could fit together, the first pass would already do it.
+    if (adjacent.length < 3) return adjacent
+    const packed = combineReads(packSorted(smallestFirst(groups), limit), limit)
+    return packed.length < adjacent.length ? packed : adjacent
+  }
+  const preferred = plan(PREFERRED_UPLOAD_BYTES)
+  if (preferred.length <= minimum) return preferred
+
+  // At 25 MiB, base64 plus 1,000 files and 32 KiB of paths still fits
+  // the 36 MiB JSON cap. Don't trade an upload for extra VM commands.
+  const full = plan(SITE_UPLOAD_CHUNK_BYTES)
+  return full.length < preferred.length &&
+    readCount(full) <= readCount(preferred)
+    ? full
+    : preferred
+}
+
+/**
+ * Each missing-file upload opens a separate hosting session. Only the
+ * staging order is flexible. Keep the manifest and inline reads unchanged.
+ */
+export function siteMissingAssetChunks<
+  T extends { path: string; size: number },
+>(files: readonly T[]): T[][] {
+  const ordered = siteUploadChunks(files)
+  if (ordered.length < 2) return ordered
+  let total = 0
+  let paths = 0
+  let large = 0
+  for (const file of files) {
+    total += file.size
+    paths += Buffer.byteLength(file.path)
+    //[freebuff product prompt text omitted]
+    if (file.size > SITE_UPLOAD_CHUNK_BYTES / 2) large++
+  }
+  const byCountOrPath = Math.max(
+    files.length / SITE_UPLOAD_CHUNK_FILES,
+    paths / SITE_UPLOAD_CHUNK_PATH_BYTES,
+  )
+  const minimum = Math.ceil(
+    Math.max(byCountOrPath, total / SITE_UPLOAD_CHUNK_BYTES, large),
+  )
+  if (ordered.length <= minimum) return ordered
+  const ascending = ordered.length >= 3 ? smallestFirst(files) : undefined
+  const packed =
+    ascending &&
+    siteUploadChunks(packSorted(ascending, SITE_UPLOAD_TARGET_BYTES))
+  const reads = packed && packed.length < ordered.length ? packed : ordered
+  let best = uploadsForReads(reads, minimum)
+  if (best.length <= minimum) return best
+
+  // Thousands of tiny files can fill the count or path budget while
+  // larger files fill separate reads by bytes. Estimate the read count
+  // and distribute large files across those reads, then check all three
+  // limits again. Each resulting read is one upload, so beating the
+  // existing upload count also saves VM commands.
+  const stride = Math.ceil(
+    Math.max(byCountOrPath, total / SITE_UPLOAD_TARGET_BYTES),
+  )
+  if (byCountOrPath > 1 && stride < best.length) {
+    const sorted = [...files].sort((a, b) => b.size - a.size)
+    const spread: T[] = []
+    for (let i = 0; i < stride; i++) {
+      for (let j = i; j < sorted.length; j += stride) spread.push(sorted[j]!)
+    }
+    const balanced = siteUploadChunks(spread)
+    if (balanced.length < best.length) best = balanced
+  }
+
+  // Filling reads around the largest files can leave many reads too
+  // large to pair. Reuse the sorted files to try the smallest first.
+  // Compare the actual VM commands after combining reads in each order.
+  const consider = (candidate: T[][]) => {
+    const alternative = uploadsForReads(candidate, minimum)
+    if (
+      alternative.length < best.length &&
+      readCount(alternative) <= readCount(best)
+    )
+      best = alternative
+  }
+  if (best.length > minimum && packed?.length === ordered.length)
+    consider(packed)
+  if (best.length > minimum && ascending) consider(siteUploadChunks(ascending))
+  if (best.length > minimum && ascending) {
+    const order = bestFitOrder(ascending)
+    if (order) consider(siteUploadChunks(order))
+  }
+  // Two full 16 MiB reads cannot share a 25 MiB upload. Try grouping
+  // files in pairs of half an upload before applying the usual read limits.
+  if (best.length > minimum && ascending) {
+    const paired = packSorted(ascending, SITE_UPLOAD_CHUNK_BYTES / 2)
+    consider(siteUploadChunks(paired))
+  }
+  return best
+}
+
+function combineReads<T>(
+  reads: readonly { files: T[]; size: number; paths: number }[],
+  limit: number,
+): T[][] {
+  const uploads: T[][] = []
+  let bytes = 0
+  let pathBytes = 0
+  for (const { files, size, paths } of reads) {
+    const last = uploads.at(-1)
+    if (
+      last &&
+      bytes + size <= limit &&
+      last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+      pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+    ) {
+      last.push(...files)
+      bytes += size
+      pathBytes += paths
+    } else {
+      uploads.push([...files])
+      bytes = size
+      pathBytes = paths
+    }
+  }
+  return uploads
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/sites/__tests__/asset-upload.test.ts` (20 matching lines):
+```
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  SITE_INLINE_TOO_LARGE_MESSAGE,
+  SITE_MAX_INLINE_BYTES,
+  SITE_UPLOAD_CHUNK_FILES,
+  SITE_UPLOAD_CHUNK_PATH_BYTES,
+  SITE_UPLOAD_TARGET_BYTES,
+  siteMissingAssetChunks,
+  siteUploadChunks,
+} from '../assets'
+import { siteRequestTimeoutMs, SitesClient } from '../client'
+import { bundleSiteFiles } from '../local-files'
+
+const MiB = 1024 * 1024
+const siteId = 'fb44f955-0d10-4f7c-9415-b378c9a5c67c'
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+  )
+})
+…
+test('missing files fit around large assets without spending an upload per file', () => {
+  // In manifest order, eight images alternating with seven videos need
+  // 15 uploads plus a check, enough to hit the per-minute limit.
+  const files = Array.from({ length: 15 }, (_, i) => ({
+    path: '/media/' + i,
+    size: (i % 2 ? 17 : 1) * MiB,
+  }))
+  const chunks = siteMissingAssetChunks(Object.freeze(files))
+  // All eight images fit with one video at exactly 25 MiB.
+  expect(chunks).toHaveLength(7)
+  expect(chunks.filter((chunk) => chunk.length === 1)).toHaveLength(6)
+  expect(chunks.flat().sort((a, b) => a.path.localeCompare(b.path))).toEqual(
+    [...files].sort((a, b) => a.path.localeCompare(b.path)),
+  )
+  const mixed = [10, 10, 6, 6].map((size, i) => ({
+    path: '/f' + i,
+    size: size * MiB,
+  }))
+  expect(siteMissingAssetChunks(mixed)).toHaveLength(2)
+  // Fourteen 12 MiB files plus the check used to spend all 15 requests.
+  const paired = Array.from({ length: 14 }, (_, i) => ({
+    path: '/video' + i,
+    size: 12 * MiB,
+  }))
+  expect(siteMissingAssetChunks(paired)).toEqual(
+```
+- File `common/src/desktop-cloud/artifact-kinds/data-compute.ts` (3 matching lines):
+```
+if ('ratio' in value) {
+    const numerator = measure(rows, value.ratio.numerator)
+    const denominator = measure(rows, value.ratio.denominator)
+    if (numerator === null || denominator === null || denominator === 0) return null
+    return numerator / denominator
+  }
+  return measure(rows, value)
+}
+
+export type Group = { key: string | number; rows: DataRow[] }
+
+/**
+ * Rows grouped by one column. `sorted` orders groups ascending (numbers numerically, strings
+ * and ISO dates lexically); otherwise groups keep the order their key first appears in.
+ * Rows with no value in the column are left out.
+ */
+export function groupRows(rows: DataRow[], column: string, sorted: boolean): Group[] {
+  const groups = new Map<string | number, DataRow[]>()
+  for (const row of rows) {
+    const key = row[column]
+    if (key === null || key === undefined) continue
+    const bucket = groups.get(key)
+    if (bucket) bucket.push(row)
+    else groups.set(key, [row])
+  }
+  const out = [...groups].map(([key, groupRowsList]) => ({ key, rows: groupRowsList }))
+  if (sorted) out.sort((a, b) => compareCells(a.key, b.key))
+  return out
+}
+
+function compareCells(a: Cell, b: Cell): number {
+  if (typeof a === 'number' && typeof b === 'number') return a - b
+  return String(a).localeCompare(String(b), LOCALE)
+}
+
+// ---- KPIs
+
+export type DeltaResult = {
+  /** Relative change (0.062 = +6.2%) for `percent`, the difference for `absolute`. */
+  change: number
+  direction: 'up' | 'down' | 'flat'
+  sentiment: 'good' | 'bad' | 'neutral'
+  /** "+6.2%", "−1,204", "+1.2 pp". */
+  text: string
+  /** "vs Nov 2", "vs goal". */
+…
+let den = 0
+  for (const [x, y] of points) {
+    num += (x - mx) * (y - my)
+    den += (x - mx) * (x - mx)
+  }
+  if (den === 0) return null
+  const slope = num / den
+  return { slope, intercept: my - slope * mx }
+}
+
+/**
+ * Small multiples: the chart drawn once per value of its `facet` column (at most MAX_FACETS,
+ * in the order values first appear; dates and numbers ascending), each from that value's rows.
+ */
+export function chartFacets(
+  dashboard: Dashboard,
+  block: ChartBlock,
+  state: FilterState,
+): Array<{ key: string | number; label: string; data: ChartData }> {
+  if (!block.facet) return []
+  const dataset = findDataset(dashboard, block.datasetId)
+  const rows = datasetRows(dashboard, block.datasetId, stateForBlock(state, block.id))
+  const type = findColumn(dataset, block.facet)?.type ?? 'string'
+  const monthly = monthlyDateKeys(dataset).has(block.facet)
+  return groupRows(rows, block.facet, type !== 'string')
+```
+- File `sdk/src/tools/sponsored-toolchain.ts` (3 matching lines):
+```
+if (real === null) {
+      if (isInside(entry, lexicalHome) || isInside(entry, realHome)) {
+        const skip = { path: entry, reason: 'missing' as const }
+        if (!seen.has(`missing\0${entry}`)) {
+          seen.add(`missing\0${entry}`)
+          skipped.push(skip)
+          log?.(skip)
+        }
+      }
+      return
+    }
+    const folders = installFolders(real)
+    for (const folder of folders) consider(folder, realHome)
+    // The spelling too, when it differs: a symlinked PATH entry has to exist
+    // at that spelling inside the Linux mount namespace for a lookup through
+    // it to work, and so does its `../lib` -- `bin/npx` is a RELATIVE link
+    // the kernel resolves from the spelling. The REAL path is what gets
+    // checked, so a spelling only ever adds a mount point for content already
+    // found safe.
+    if (real !== entry && isInside(entry, lexicalHome)) {
+      for (const folder of folders) {
+        if (refusal(folder, realHome) !== null) continue
+        const spelling = path.join(entry, path.relative(real, folder))
+        consider(spelling, lexicalHome)
+        // And with everything above its last symlink resolved: seatbelt
+        // matches the path the kernel has reached when it meets that link
+        // (`/private/var/...`, not `/var/...`), so a traverse grant on the
+        // lexical spelling never matches the link it has to follow.
+        const linked = throughLastLink(spelling)
+        if (linked !== spelling && isInside(linked, realHome)) {
+          consider(linked, realHome)
+        }
+      }
+    }
+  }
+
+  const entries = (env.PATH ?? '')
+    .split(path.delimiter)
+    .filter((entry) => entry !== '' && path.isAbsolute(entry))
+    .map((entry) => path.resolve(entry))
+
+  for (const entry of entries) {
+    if (isInside(entry, lexicalHome) || isInside(entry, realHome)) {
+```
+- File `cli/src/components/blocks/agent-list-branch.tsx` (2 matching lines):
+```
+onToggleCollapsed: (id: string) => void
+}
+
+export const AgentListBranch = memo(
+  ({ agentListBlock, keyPrefix, onToggleCollapsed }: AgentListBranchProps) => {
+    const theme = useTheme()
+    const isCollapsed = agentListBlock.isCollapsed ?? true
+    const { agents } = agentListBlock
+
+    const sortedAgents = [...agents].sort((a, b) => {
+      const displayNameComparison = (a.displayName || '')
+        .toLowerCase()
+        .localeCompare((b.displayName || '').toLowerCase())
+
+      return (
+        displayNameComparison ||
+        a.id.toLowerCase().localeCompare(b.id.toLowerCase())
+      )
+    })
+
+    const agentCount = sortedAgents.length
+
+    const formatIdentifier = useCallback(
+      (agent: { id: string; displayName: string }) =>
+        agent.displayName && agent.displayName !== agent.id
+          ? `${agent.displayName} (${agent.id})`
+          : agent.displayName || agent.id,
+      [],
+    )
+```
+- File `cli/src/hooks/__tests__/use-terminal-layout.test.ts` (2 matching lines):
+```
+computeTerminalLayout,
+  WIDTH_XS_BREAKPOINT,
+  WIDTH_MD_BREAKPOINT,
+  WIDTH_LG_BREAKPOINT,
+  HEIGHT_XS_BREAKPOINT,
+  HEIGHT_MD_BREAKPOINT,
+} from '../use-terminal-layout'
+
+describe('computeTerminalLayout', () => {
+  const DEFAULT_HEIGHT = 24
+
+  describe('width breakpoint constants', () => {
+    test('breakpoints are in ascending order', () => {
+      expect(WIDTH_XS_BREAKPOINT).toBeLessThan(WIDTH_MD_BREAKPOINT)
+      expect(WIDTH_MD_BREAKPOINT).toBeLessThan(WIDTH_LG_BREAKPOINT)
+    })
+  })
+
+  describe('xs width layout', () => {
+    test('width 1 is xs', () => {
+      const { width } = computeTerminalLayout(1, DEFAULT_HEIGHT)
+      expect(width.size).toBe('xs')
+      expect(width.is('xs')).toBe(true)
+      expect(width.is('sm')).toBe(false)
+      expect(width.is('md')).toBe(false)
+…
+describe('height layout helpers', () => {
+  const DEFAULT_WIDTH = 100
+
+  describe('height breakpoint constants', () => {
+    test('HEIGHT_XS_BREAKPOINT is 20', () => {
+      expect(HEIGHT_XS_BREAKPOINT).toBe(20)
+    })
+
+    test('HEIGHT_MD_BREAKPOINT is 40', () => {
+      expect(HEIGHT_MD_BREAKPOINT).toBe(40)
+    })
+
+    test('breakpoints are in ascending order', () => {
+      expect(HEIGHT_XS_BREAKPOINT).toBeLessThan(HEIGHT_MD_BREAKPOINT)
+    })
+  })
+
+  describe('xs height layout (< 20 rows)', () => {
+    test('height 1 is xs', () => {
+      const { height } = computeTerminalLayout(DEFAULT_WIDTH, 1)
+      expect(height.size).toBe('xs')
+      expect(height.is('xs')).toBe(true)
+      expect(height.is('sm')).toBe(false)
+      expect(height.is('md')).toBe(false)
+    })
+```
+- File `common/src/constants/reasoning-effort.ts` (2 matching lines):
+```
+/**
+ * The one reasoning-effort vocabulary, shared by every surface.
+ *
+ * This list started in `freebuff-desktop/src/shared/types.ts`, where it drives
+ * the Claude Code and Codex effort pickers. It lives here now so the Freebuff
+ * model catalog and Desktop speak the same words: Desktop re-exports these,
+ * so a value persisted on a Desktop thread and a value on a Freebuff catalog
+ * row are the same strings, comparable without a translation table.
+ *
+ * ORDERED, ascending, and that order is load-bearing — `clampReasoningEffort`
+ * does index arithmetic on it to answer "the most effort this model allows,
+ * but no more than was asked for". Keep it strictly ascending.
+ *
+ * Not every rung reaches every provider. `ultra` exists only for local CLI
+ * harnesses; Meta tops out at `xhigh`, while both DeepSeek V4 models expose
+ * `low`/`high`/`max` and nothing between. What a given model actually offers is
+ * its own `efforts` array, and the clamp stops one model's rung reaching
+ * another's API.
+ */
+export const REASONING_EFFORTS = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/sites/__tests__/asset-upload.test.ts`
+```
+  // Filling each 10 MiB read to 16 MiB took 16 uploads. Pairing two
+  // 10 + 2 MiB reads leaves room for the check in the same minute.
+  const clips = Array.from({ length: 42 }, (_, i) => ({
+    path: '/clip/' + i,
+    size: [2, 8, 10][i % 3]! * MiB,
+  }))
+  const paired = siteMissingAssetChunks(Object.freeze(clips))
+  expect(paired.length + 1).toBeLessThanOrEqual(15)
+  expect(paired.flatMap(siteUploadChunks).length).toBeLessThanOrEqual(21)
+  expect(paired.flat().sort((a, b) => a.path.localeCompare(b.path))).toEqual(
+    [...clips].sort((a, b) => a.path.localeCompare(b.path)),
+  )
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/sites/assets.ts b/common/src/sites/assets.ts
+index e01b149c5..adee5fe1a 100644
+--- a/common/src/sites/assets.ts
++++ b/common/src/sites/assets.ts
+@@ -232,50 +232,56 @@ export function siteMissingAssetChunks<
+     for (let i = 0; i < stride; i++) {
+       for (let j = i; j < sorted.length; j += stride) spread.push(sorted[j]!)
+     }
+     const balanced = siteUploadChunks(spread)
+     if (balanced.length < best.length) best = balanced
+   }
+ 
+   // Filling reads around the largest files can leave many reads too
+   // large to pair. Reuse the sorted files to try the smallest first.
+   // Compare the actual VM commands after combining reads in each order.
+   const consider = (candidate: T[][]) => {
+     const alternative = uploadsForReads(candidate, minimum)
+     if (
+       alternative.length < best.length &&
+       readCount(alternative) <= readCount(best)
+     )
+       best = alternative
+   }
+   if (best.length > minimum && packed?.length === ordered.length)
+     consider(packed)
+   if (best.length > minimum && ascending) consider(siteUploadChunks(ascending))
+   if (best.length > minimum && ascending) {
+     const order = bestFitOrder(ascending)
+     if (order) consider(siteUploadChunks(order))
+   }
++  // Two full 16 MiB reads cannot share a 25 MiB upload. Try grouping
++  // files in pairs of half an upload before applying the usual read limits.
++  if (best.length > minimum && ascending) {
++    const paired = packSorted(ascending, SITE_UPLOAD_CHUNK_BYTES / 2)
++    consider(siteUploadChunks(paired))
++  }
+   return best
+ }
+ 
+ function combineReads<T>(
+   reads: readonly { files: T[]; size: number; paths: number }[],
+   limit: number,
+ ): T[][] {
+   const uploads: T[][] = []
+   let bytes = 0
+   let pathBytes = 0
+   for (const { files, size, paths } of reads) {
+     const last = uploads.at(-1)
+     if (
+       last &&
+       bytes + size <= limit &&
+       last.length + files.length <= SITE_UPLOAD_CHUNK_FILES &&
+       pathBytes + paths <= SITE_UPLOAD_CHUNK_PATH_BYTES
+     ) {
+       last.push(...files)
+       bytes += size
+       pathBytes += paths
+     } else {
+       uploads.push([...files])
+       bytes = size
+       pathBytes = paths
+
+```
