@@ -1,0 +1,954 @@
+Date: 2027-01-01T03:58:08Z
+Category: Core
+Areas: Shared/Core
+Commit nature: production
+Stats: +6 / -0
+Analysis notes: Shared/Core changes across 1 file(s) (+6/−0).
+Modified files: common/src/sites/publish-events.ts
+Key facts (ground the WHY and DETAIL sentences in these): - Desktop can forward runtime_failed without the orchestrator's reason.
+Module & File Purpose (ground-truth documentation from touched files):
+- File `common/src/sites/publish-events.ts`:
+```
+/**
+ * The Publish button's progress stream, shared by Desktop, Cloud and Web. Kept
+ * apart from `publish.ts` (Node only) so renderers can import it.
+ */
+```
+Complete Source of Modified Files (for complete module context):
+- File `common/src/sites/publish-events.ts` (563 lines):
+```
+/**
+ * The Publish button's progress stream, shared by Desktop, Cloud and Web. Kept
+ * apart from `publish.ts` (Node only) so renderers can import it.
+ */
+export type SitePublishStage = 'building' | 'deploying' | 'publishing'
+/**
+ * Why a publish failed, for analytics only (`failure_code` on `publish:failed`):
+ * stable and closed, never the message. Older servers send none (`unknown`).
+ */
+export const SITE_PUBLISH_FAILURE_CODES = [
+  /** The project is not one Publish supports, or its configuration is refused before deploying. */
+  'precheck_failed',
+  /** Installing dependencies or the build script failed, or produced no deployment. */
+  'build_failed',
+  /** The build hit its 15-minute limit, or the deployment did not settle in time. */
+  'timeout',
+  /** A Sites request was refused (create, inspect, storage, publication). */
+  'deploy_rejected',
+  /** Cloudflare rejected the uploaded deployment. */
+  'cloudflare_rejected',
+  /** Cloudflare could not start the built Worker (startup validation, 10021). */
+  'cloudflare_startup_failed',
+  /** Deployment committed, but the public page repeatedly failed to serve. */
+  'runtime_failed',
+  /** Cloudflare rate limited the deployment (429). */
+  'cloudflare_rate_limited',
+  /** Cloudflare itself failed while taking the deployment (5xx); nothing was judged. */
+  'cloudflare_unavailable',
+  /** Cloudflare's outcome was not confirmed, or the request was interrupted. */
+  'cloudflare_unconfirmed',
+  /** Another chat of the project deployed there: the user is asked to replace it. */
+  'other_chat_deploy',
+  /** The Cloud chat's workspace could not be opened or used. */
+  'workspace_unavailable',
+  /** The browser could not reach Freebuff. */
+  'network',
+  /** The publish request was refused before it started (already publishing, invalid). */
+  'refused',
+  /** The stream ended without a result. */
+  'stopped',
+  /** The chat has no workspace yet (no first message). */
+  'not_started',
+  /** A Desktop too old to publish chats running on this computer. */
+  'desktop_outdated',
+  'unknown',
+] as const
+export type SitePublishFailureCode = (typeof SITE_PUBLISH_FAILURE_CODES)[number]
+const FAILURE_CODES = new Set<string>(SITE_PUBLISH_FAILURE_CODES)
+const REASON_TOKEN = /^[a-z0-9_]{1,64}$/
+
+/** `prefix_part`, lower-cased to [a-z0-9_] and cut to 64: a `reason` token. */
+export function sitePublishReasonToken(
+  prefix: string,
+  part: string | number,
+): string | undefined {
+  const token = `${prefix}_${part}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .slice(0, 64)
+  return REASON_TOKEN.test(token) ? token : undefined
+}
+export type SitePublishResult =
+  | {
+      type: 'done'
+      siteId: string
+      environment: 'preview' | 'production'
+      url: string
+      /**
+       * The deploy landed, but its own address answers 404: the upload has no
+       * `/index.html` and no `_redirects`, and its entrypoint is the stock
+       * assets passthrough, so nothing else can answer `/`
+       * (`deployWithoutRootDocument` in web `contracts.ts`). Absent from older
+       * servers, and never set for the larger "might not answer" half of that
+       * signal, where most sites do answer.
+       */
+      rootDocumentMissing?: true
+    }
+  | {
+      type: 'error'
+      message: string
+      /** Analytics only; absent from older servers and Desktops. */
+      code?: SitePublishFailureCode
+      /**
+       * Analytics only: what refused it, when the server knows (a Sites error
+       * code, Cloudflare's stage and code). A token, never the message.
+       */
+      reason?: string
+      /**
+       * The environment was last deployed from another chat of the project:
+       * publishing again with `replaceChatId: chatId` replaces it.
+       */
+      replace?: SitePublishReplace
+    }
+export type SitePublishReplace = { chatId: string; chatTitle: string; url: string }
+export type SitePublishEvent =
+  | { type: 'stage'; stage: SitePublishStage }
+  | SitePublishResult
+  /** Keeps proxies from closing an idle stream during a long build. */
+  | { type: 'heartbeat' }
+
+export const SITE_PUBLISH_STAGE_LABELS: Record<SitePublishStage, string> = {
+  building: 'Building…',
+  deploying: 'Deploying…',
+  publishing: 'Publishing…',
+}
+
+export const SITE_PUBLISH_HEARTBEAT_MS = 15_000
+
+// The steps the preparation programs name in "… failed while <step>."
+// (publish.ts, next-prepare.ts); Next.js's are reported with a `next_` prefix.
+const PREPARATION_STEPS: Record<string, string> = {
+  'checking the project': 'check_project',
+  'installing dependencies': 'install',
+  'running the build script': 'build_script',
+  'collecting the website files': 'collect_files',
+  'reading the Wrangler configuration': 'wrangler_config',
+  'installing Wrangler': 'install_wrangler',
+  'bundling the Worker with Wrangler': 'bundle_worker',
+  'collecting the static assets': 'collect_assets',
+  'installing the OpenNext adapter': 'install_adapter',
+  'building Next.js for Workers': 'build',
+  'preparing the Worker and public assets': 'prepare_assets',
+  'validating and bundling the Worker with Wrangler': 'bundle_worker',
+  'seeding the local preview cache': 'seed_cache',
+}
+// Publish's own fixed messages, by how each starts: its preparation hosts and
+// programs, `publishSite`, the Desktop route and Electron's bridge.
+const FAILURE_MESSAGES: [start: string, reason: string][] = [
+  ['Publishing needs Node.js', 'no_node'],
+  ['Next.js preparation needs Node.js', 'next_no_node'],
+  ['OpenNext needs Node.js', 'next_node_too_old'],
+  ['This project installs with Bun, but Bun was not found', 'no_bun'],
+  ['Publishing was cancelled or the build exceeded', 'build_time_limit'],
+  ['Next.js preparation was cancelled or exceeded', 'next_time_limit'],
+  ['Could not send the site preparation program', 'program_not_sent'],
+  ['Could not send the Next.js preparation program', 'next_program_not_sent'],
+  ['The site build failed.', 'no_result'],
+  ['The site build did not finish.', 'no_result'],
+  ['Next.js preparation failed.', 'next_no_result'],
+  ['Freebuff could not find a supported website', 'unsupported_project'],
+  ['This OpenNext adapter supports Next.js', 'next_version_unsupported'],
+  ['Use npm, Bun, pnpm or Yarn', 'unsupported_package_manager'],
+  ['The build cleanup could delete files in another folder.', 'postbuild_path'],
+  ['freebuff-sites-build already contains files', 'build_folder_taken'],
+  ['The project .gitignore must be a regular file.', 'gitignore_symlink'],
+  ['The site files are nested too deeply.', 'files_too_deep'],
+  ['The build did not produce dist/index.html', 'no_dist_index'],
+  ['The published files need a regular file named ', 'no_static_index'],
+  ['The build produced no website files', 'no_site_files'],
+  ['A site may contain at most 20,000 files', 'too_many_files'],
+  // Preparation can stop before Sites receives a request. Match only the
+  // fixed part of each refusal, never the appended log path or project text.
+  ['Add a package.json to this Workers project', 'worker_missing_package'],
+  ['Freebuff Sites supports one database and one file bucket', 'worker_storage_count'],
+  ['Name Wrangler database and bucket bindings', 'worker_storage_name'],
+  ['The Worker static assets directory must be inside', 'worker_assets_outside'],
+  ['Name the Worker assets binding ASSETS', 'worker_assets_binding'],
+  ['The Wrangler configuration has neither a main script nor static assets', 'worker_missing_entry'],
+  ['Wrangler produced an unsupported Worker module.', 'worker_module_type'],
+  ['Wrangler did not produce the Worker entrypoint.', 'worker_missing_output'],
+  ['The Worker bundle has more than 100 modules.', 'worker_module_count'],
+  ['This Worker uses ', 'worker_unsupported_bindings'],
+  ['This Worker sets Wrangler vars', 'worker_vars'],
+  ['Freebuff Sites does not support the compatibility flags', 'worker_compat_flags'],
+  // The next_ prefix selects a different repair prompt in SiteChatControls.
+  // Keep these previously unclassified checks on the existing repair path.
+  ['Choose a Next.js project directory inside this workspace.', 'opennext_outside_workspace'],
+  ['The selected directory is not a Next.js project.', 'opennext_missing_package'],
+  ['freebuff.open-next.config.ts already exists and is not generated', 'opennext_config_taken'],
+  ['freebuff.wrangler.jsonc already exists and is not generated', 'opennext_wrangler_config_taken'],
+  ['freebuff-sites-build/webpack.config.mjs already exists and is not generated', 'opennext_webpack_config_taken'],
+  ['freebuff-publish/freebuff-sites-build/webpack.config.mjs already exists and is not generated', 'opennext_webpack_config_taken'],
+  ['freebuff-realtime must be a regular directory', 'opennext_realtime_directory'],
+  ['Existing realtime files must be regular files', 'opennext_realtime_files'],
+  ['Freebuff Sites supports one application database and one file bucket', 'opennext_storage_count'],
+  ['The Next.js build output is nested too deeply.', 'opennext_output_depth'],
+  ['Next.js build output cannot contain symlinks.', 'opennext_output_symlink'],
+  ['Next.js build output must contain regular files.', 'opennext_output_file_type'],
+  ['Next.js static output contains a private or hidden file.', 'opennext_output_private'],
+  ['Next.js did not produce valid revalidation metadata.', 'opennext_revalidation_metadata'],
+  ['Wrangler did not produce the expected Worker entrypoint.', 'opennext_worker_missing_output'],
+  ['OpenNext produced an unsupported cache entry.', 'opennext_cache_entry'],
+  ['The build did not produce a deployment.', 'no_manifest'],
+  ['The deployment is still running.', 'deploy_time_limit'],
+  // The three `deploy_rejected` failures `publishSite` decides on its own: a
+  // Sites refusal carries its own `sites_*` token, but these come from reading
+  // the operation or the environment back, so the message is all there is.
+  // Without them every one reads as `other`, which was the largest named
+  // `deploy_rejected` bucket in the publish funnel.
+  ['Could not create the database ', 'storage_not_created'],
+  ['Could not create the storage bucket ', 'storage_not_created'],
+  ['Publication was not confirmed.', 'publication_unconfirmed'],
+  ['The deployment succeeded, but this environment is unpublished.', 'unpublished_after_deploy'],
+  // Desktop can forward runtime_failed without the orchestrator's reason.
+  ['The site deployed, but the home page repeatedly returned HTTP 500.', 'next_root_500'],
+  ['The site deployed, but the home page repeatedly returned HTTP 502.', 'next_root_502'],
+  ['Publishing failed. Try again, or ask the agent to publish.', 'exception'],
+  ['Publishing stopped before it finished.', 'stream_ended'],
+  ['This chat is already publishing.', 'already_publishing'],
+  ['This chat’s workspace is unavailable.', 'workspace_unavailable'],
+  ['Sites is unavailable.', 'sites_unavailable'],
+  ['Publishing is unavailable', 'publishing_unavailable'],
+  ['Invalid publish request', 'invalid_request'],
+  ['Workspace closed during the request', 'workspace_closed'],
+  ['The workspace sign-in could not be verified', 'workspace_sign_in'],
+  ['The workspace account changed', 'workspace_account_changed'],
+  // A Sites refusal (client.ts, web/src/server/sites) names its own code, but
+  // an installed Desktop's Electron passes on only the sentence, so every local
+  // chat's refused deploy read as `other`. Same tokens as `publishSite` sends.
+  ['Sites rejected these arguments', 'sites_invalid_site_request'],
+  ['Could not prepare the Sites request', 'sites_invalid_site_request'],
+  ['Could not read the site files', 'sites_invalid_site_request'],
+  ['Invalid Sites request', 'sites_invalid_request'],
+  ['Couldn’t reach Sites', 'sites_connection_failed'],
+  ['Sign in to Freebuff to', 'sites_sign_in_required'],
+  ['Sites paused: ', 'sites_usage_limit'],
+  ['Your sites have reached a hosting allowance', 'sites_usage_limit'],
+  ['Hosting usage is being checked', 'sites_usage_unavailable'],
+  ['This site was not published because it appears to break', 'sites_site_content_refused'],
+  ['This site was taken down', 'sites_site_taken_down'],
+  ['This site is over a hosting size limit', 'sites_site_too_large'],
+  ['An operation is still running', 'sites_environment_busy'],
+  ['An earlier ', 'sites_environment_busy'],
+  // Both sentences for the mutation cap: an installed Desktop still ships the
+  // old `knownErrors` text, while a current client passes on the server's,
+  // which names when the rolling window frees.
+  ['This environment reached the daily Sites', 'sites_operation_limit'],
+  ['This environment has used all 100 Sites changes', 'sites_operation_limit'],
+  ['This environment uses Next.js caching', 'sites_opennext_manifest_required'],
+  ['This project id or request id was already used', 'sites_idempotency_conflict'],
+  // Both sentences for a taken site id: an installed Desktop still ships the
+  // old `knownErrors` text, while a current client passes on the server's,
+  // which names a free id to use instead.
+  ['Choose a different site id', 'sites_project_id_unavailable'],
+  ['That site id is already held by another account', 'sites_project_id_unavailable'],
+  ['Sites is busy', 'sites_busy'],
+  ['Sites is not enabled on this backend', 'sites_request_failed'],
+  ['Sites is temporarily unavailable', 'sites_request_failed'],
+  ['Sites is not configured or is temporarily busy', 'sites_request_failed'],
+  ['Sites timed out', 'sites_request_failed'],
+  ['The Sites request failed', 'sites_request_failed'],
+  ['Your account cannot access Sites', 'sites_request_failed'],
+  ['The environment is busy or the request conflicts', 'sites_request_failed'],
+  ['Sites usage limit reached', 'sites_request_failed'],
+  // The rest of the client's fixed refusals (client.ts `knownErrors`), and the
+  // server sentences it passes on for `invalid_request` and `site_too_large`.
+  ['Sites rejected this request as invalid', 'sites_invalid_request'],
+  ['Invalid JSON body', 'sites_invalid_request'],
+  ['A JSON body is required', 'sites_invalid_request'],
+  ['Worker code may be at most', 'sites_site_too_large'],
+  // File readers can reject a build before the Sites API sees it. The asset
+  // reader appends a path after the colon. Match only its fixed prefix, ahead
+  // of the server's more general sentence. Inline size has no path.
+  ['Worker code and Next.js cache files may total', 'files_inline_bytes'],
+  ['Each site file may be at most 25 MiB:', 'files_asset_bytes'],
+  ['Each site file may be at most', 'sites_site_too_large'],
+  ['Each site environment includes one database', 'sites_binding_limit'],
+  ['This project has reached its limit of 25 environment variables', 'sites_variable_limit'],
+  // Every sentence for a missing deploy: the client's own fixed one, which an
+  // installed Desktop still ships, and the four the server writes, which name
+  // what needed it. Without them a current client's refusal reads as `other`.
+  ['Deploy this environment first', 'sites_deploy_required'],
+  ['Deploy this environment before', 'sites_deploy_required'],
+  ['Deploy Production before connecting a domain', 'sites_deploy_required'],
+  ['Deploy Production first', 'sites_deploy_required'],
+  // The client's own fixed sentence, which an installed Desktop still ships,
+  // and the server's, which names the binding and what holds it.
+  ['That name is already used by a database', 'sites_binding_exists'],
+  ['This environment already uses the name ', 'sites_binding_exists'],
+  ['This site is being deleted', 'sites_site_deleting'],
+  ['Too many site file uploads', 'sites_upload_rate_limited'],
+  ['Update Freebuff, then deploy again', 'sites_site_files_not_inline'],
+  ['An existing resource uses a reserved Next.js binding', 'sites_opennext_binding_conflict'],
+  ['The Next.js cache bucket must be provisioned', 'sites_opennext_cache_missing'],
+  ['Next.js hosting is not configured', 'sites_opennext_serving_not_configured'],
+  ['An existing resource uses the reserved realtime binding', 'sites_realtime_binding_conflict'],
+  ['Realtime hosting is not configured', 'sites_realtime_serving_not_configured'],
+  ['Realtime routing is being set up', 'sites_realtime_dispatcher_not_ready'],
+  ['A reserved auth variable is already used', 'sites_auth_binding_conflict'],
+  ['The auth client is disabled', 'sites_auth_client_disabled'],
+  ['The saved auth issuer differs', 'sites_auth_issuer_changed'],
+  ['Auth registration was removed', 'sites_auth_registration_changed'],
+  ['Sites auth is not configured', 'sites_auth_not_configured'],
+  ['Send asset headers and redirects inline', 'sites_asset_config_not_inline'],
+  ['Asset headers and redirects must each be at most', 'sites_asset_config_too_large'],
+  ['Asset headers and redirects must be valid UTF-8', 'sites_invalid_asset_config'],
+  ['Request body exceeds the Sites limit', 'sites_body_too_large'],
+  ['Your account is suspended', 'sites_account_suspended'],
+  ['Account deletion is in progress', 'sites_account_deleting'],
+  ['The Sites operation was cancelled', 'sites_cancelled'],
+  // Reading the build's own files for the upload, on this computer
+  // (local-files.ts) or in a Cloud chat's VM (sites-files.ts). A Sites client
+  // error with no server code, so `publishSite` sends only
+  // `sites_invalid_site_request` for all of them, and an installed Desktop's
+  // Electron drops even that: the largest local `deploy_rejected` bucket read
+  // as `other` (108 presses in the 7 days to 2026-12-16, none reaching Sites).
+  ['Site files must be inside this', 'files_outside_workspace'],
+  ['Site file not found in this chat', 'files_not_found'],
+  ['Site files may not be symlinks', 'files_symlink'],
+  ['Site file exceeds the upload limit or is not a regular file', 'files_too_large'],
+  ['Site file changed during upload', 'files_changed'],
+  ['Assets must contain only public build output', 'files_private'],
+  ['Use a dedicated public build directory', 'files_private'],
+  ['Static assets are nested too deeply', 'files_too_deep'],
+  ['Asset paths may be at most', 'files_path_too_long'],
+  ['Site files are invalid, oversized, or outside', 'files_unreadable'],
+  ['Invalid deploy manifest', 'manifest_invalid'],
+  ['Only built JS, text, JSON and WASM modules', 'manifest_invalid'],
+  ['OpenNext cache entries must be dedicated', 'manifest_invalid'],
+  ['Only OpenNext deployments contain private build cache', 'manifest_invalid'],
+  // A failed deployment's receipt (publish.ts `operationFailureMessage`), by
+  // the token `operationFailureReason` sends where the sentence fixes it.
+  ['Cloudflare did not confirm the deployment. Publish again in 10 minutes', 'op_unknown'],
+  ['Cloudflare did not confirm the deployment.', 'op_cloudflare_outcome_unknown'],
+  ['Freebuff was interrupted before it recorded the deployment', 'op_request_interrupted'],
+  ['The deployment ran out of time and was stopped', 'op_operation_deadline'],
+  ['Cloudflare could not start the built Worker', 'cf_worker_upload_10021'],
+  ['Cloudflare rejected the site\'s `_redirects` file', 'cf_worker_upload_100324'],
+  ['Cloudflare rejected the built Worker: its entry module exports no', 'cf_worker_upload_10068'],
+  ['Cloudflare is rate limiting deployments', 'cf_status_429'],
+  ['Cloudflare failed while taking the deployment', 'cf_unavailable'],
+  ['Cloudflare usage data was temporarily unavailable', 'op_sites_data_unavailable'],
+  ['This environment is set up for a Next.js app', 'sites_opennext_manifest_required'],
+  ['Cloudflare rejected the deployment.', 'cf_rejected'],
+  ['Sponsored chats cannot publish sites', 'sponsored_chat'],
+]
+// The plan caps share their openings and differ only in what they count.
+const PLAN_CAPS: [pattern: RegExp, reason: string][] = [
+  [/^(?:Free plan: up to|Your plan includes|Your free hosting allowance includes) \d+ published sites/, 'sites_published_site_limit'],
+  [/^(?:(?:Free plan: up to|Your plan includes) \d+ sites|Your saved Sites limit)/, 'sites_project_limit'],
+]
+
+/**
+ * Which step or check a failed publish names, for analytics only
+ * (`failure_reason` on `publish:failed`), never the message itself: one of
+ * Publish's own or a Sites refusal's fixed messages above, else `other`
+ * (Cloudflare's text, or a message this list does not know yet). Unlike
+ * `code`, it also reaches the page from Desktops whose Electron drops the code.
+ */
+export function sitePublishFailureReason(message: string): string {
+  // ipcRenderer.invoke's wrapper around an error Electron's handler threw.
+  const text = message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '')
+  const step = /^(Publishing|Next\.js preparation) failed while (.+?)\. Inspect /.exec(text)
+  if (step)
+    return `${step[1] === 'Publishing' ? '' : 'next_'}failed_${PREPARATION_STEPS[step[2]!] ?? 'other_step'}`
+  return (
+    FAILURE_MESSAGES.find(([start]) => text.startsWith(start))?.[1] ??
+    PLAN_CAPS.find(([pattern]) => pattern.test(text))?.[1] ??
+    'other'
+  )
+}
+
+/** Failures the project's own code causes, which the agent can change. */
+const AUTO_FIXABLE_CODES = new Set<SitePublishFailureCode>([
+  'build_failed',
+  'precheck_failed',
+  'cloudflare_startup_failed',
+])
+/** Of those, the ones the project cannot fix: the computer or workspace lacks a runtime, or a limit. */
+const NOT_THE_PROJECT = new Set([
+  'no_node',
+  'next_no_node',
+  'next_node_too_old',
+  'no_bun',
+  'build_time_limit',
+  'next_time_limit',
+  'program_not_sent',
+  'next_program_not_sent',
+])
+
+/**
+ * Whether a failed Publish press is the project's own build or startup failing
+ * in a way the agent can fix in the code, so the button asks the agent once
+ * and publishes again (useSitePublish `autoFix`). Never a refusal, a limit, a
+ * missing runtime or another chat's deploy.
+ */
+export function sitePublishAutoFixable(result: SitePublishResult): boolean {
+  if (result.type !== 'error' || result.replace || !result.code) return false
+  if (!AUTO_FIXABLE_CODES.has(result.code)) return false
+  return !NOT_THE_PROJECT.has(
+    result.reason ?? sitePublishFailureReason(result.message),
+  )
+}
+
+/**
+ * A project's name as Publish's site name: trimmed and cut to the 80 UTF-16
+ * units `sites_create` and every Publish route accept (installed Desktops'
+ * Electron included), never inside a character. Projects allow 100.
+ */
+export function sitePublishName(
+  name: string | null | undefined,
+): string | undefined {
+  let cut = name?.trim().slice(0, 80) ?? ''
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
+  return cut.trim() || undefined
+}
+const STOPPED: SitePublishResult = {
+  type: 'error',
+  code: 'stopped',
+  message:
+    'Publishing stopped before it finished. Check deployment activity in Manage site, then try again.',
+}
+
+/** One NDJSON line per event; the stream ends after `done` or `error`. */
+export function sitePublishResponse(
+  run: (
+    onEvent: (event: SitePublishEvent) => void,
+    signal: AbortSignal,
+  ) => Promise<unknown>,
+  signal: AbortSignal,
+): Response {
+  const encoder = new TextEncoder()
+  const cancelled = new AbortController()
+  const stop = AbortSignal.any([signal, cancelled.signal])
+  const stream = new ReadableStream<Uint8Array>({
+    start(sink) {
+      let open = true
+      const write = (event: SitePublishEvent) => {
+        if (!open) return
+        try {
+          sink.enqueue(encoder.encode(JSON.stringify(event) + '\n'))
+        } catch {
+          open = false
+        }
+      }
+      const beat = setInterval(
+        () => write({ type: 'heartbeat' }),
+        SITE_PUBLISH_HEARTBEAT_MS,
+      )
+      void run(write, stop)
+        .catch(() =>
+          write({
+            type: 'error',
+            code: 'unknown',
+            message: 'Publishing failed. Try again.',
+          }),
+        )
+        .finally(() => {
+          clearInterval(beat)
+          if (!open) return
+          open = false
+          try {
+            sink.close()
+          } catch {
+            /* Already cancelled. */
+          }
+        })
+    },
+    cancel() {
+      cancelled.abort()
+    },
+  })
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'application/x-ndjson',
+      'Cache-Control': 'private, no-store',
+      'X-Accel-Buffering': 'no',
+    },
+  })
+}
+
+function parseEvent(line: string): SitePublishEvent | null {
+  try {
+    const value = JSON.parse(line) as SitePublishEvent
+    if (value.type === 'stage' && value.stage in SITE_PUBLISH_STAGE_LABELS)
+      return value
+    if (
+      value.type === 'done' &&
+      typeof value.siteId === 'string' &&
+      typeof value.url === 'string' &&
+      ['preview', 'production'].includes(value.environment)
+    )
+      return {
+        type: 'done',
+        siteId: value.siteId,
+        environment: value.environment,
+        url: value.url,
+        ...(value.rootDocumentMissing === true
+          ? { rootDocumentMissing: true as const }
+          : {}),
+      }
+    if (value.type === 'error' && typeof value.message === 'string') {
+      const replace = value.replace
+      return {
+        type: 'error',
+        message: value.message.slice(0, 4096),
+        ...(typeof value.code === 'string' && FAILURE_CODES.has(value.code)
+          ? { code: value.code }
+          : {}),
+        ...(typeof value.reason === 'string' && REASON_TOKEN.test(value.reason)
+          ? { reason: value.reason }
+          : {}),
+        ...(replace &&
+        typeof replace.chatId === 'string' &&
+        typeof replace.chatTitle === 'string' &&
+        typeof replace.url === 'string'
+          ? {
+              replace: {
+                chatId: replace.chatId.slice(0, 160),
+                chatTitle: replace.chatTitle.slice(0, 200),
+                url: replace.url.slice(0, 2048),
+              },
+            }
+          : {}),
+      }
+    }
+    if (value.type === 'heartbeat') return value
+  } catch {
+    /* A partial or foreign line is not an event. */
+  }
+  return null
+}
+
+/** Reads a publish stream to its result; a refused request is an error result. */
+export async function readSitePublishStream(
+  response: Response,
+  onEvent: (event: SitePublishEvent) => void = () => {},
+): Promise<SitePublishResult> {
+  if (
+    !response.ok ||
+    !response.body ||
+    !response.headers.get('content-type')?.includes('application/x-ndjson')
+  ) {
+    const body = (await response.json().catch(() => null)) as {
+      error?: unknown
+      message?: unknown
+    } | null
+    const message =
+      typeof body?.message === 'string'
+        ? body.message
+        : typeof body?.error === 'string'
+          ? body.error
+          : 'Could not start publishing.'
+    return { type: 'error', code: 'refused', message }
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  let result: SitePublishResult | null = null
+  try {
+    while (!result) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += value
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        const event = line.trim() ? parseEvent(line) : null
+        if (!event) continue
+        onEvent(event)
+        if (event.type === 'done' || event.type === 'error') {
+          result = event
+          break
+        }
+      }
+    }
+  } catch {
+    return STOPPED
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+  return result ?? STOPPED
+}
+```
+Where the symbols this change introduces are used elsewhere, at this same revision (the code that reads them; this is evidence for the WHAT and the WHY, and it is the only source for who consumes this change):
+- File `common/src/sites/__tests__/publish.test.ts` (26 matching lines):
+```
+operationFailureReason,
+  packageInvocation,
+  parseSitePreparationOutput,
+  parseSiteProjectIssue,
+  prepareSiteLocally,
+  publishSite,
+  sitePreparationScript,
+  type SitePreparationResult,
+} from '../publish'
+import { SitesClient } from '../client'
+import {
+  readSitePublishStream,
+  sitePublishFailureReason,
+  sitePublishAutoFixable,
+  sitePublishName,
+  sitePublishReasonToken,
+  sitePublishResponse,
+  type SitePublishEvent,
+  type SitePublishFailureCode,
+} from '../publish-events'
+
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+…
+})
+    }, new AbortController().signal))
+  }
+  for (const environment of ['production', 'preview'] as const) {
+    for (const status of [500, 502] as const) {
+      const failure = await run('next', environment, status)
+      expect(failure).toMatchObject({
+        type: 'error',
+        code: 'runtime_failed',
+        reason: `next_root_${status}`,
+      })
+      // Shipped Desktop bridges forward the message without the reason.
+      expect(failure.type === 'error' && sitePublishFailureReason(failure.message))
+        .toBe(`next_root_${status}`)
+      // The upload already committed. An automatic second deployment could
+      // create another site on a first publish.
+      expect(sitePublishAutoFixable(failure)).toBe(false)
+    }
+    expect((await run('next', environment, undefined)).type).toBe('done')
+    expect((await run('static', environment, 500)).type).toBe('done')
+  }
+})
+
+test('publishing a new project creates its site, then deploys it with no agent', async () => {
+  const sites = fakeSites()
+  const events: SitePublishEvent[] = []
+```
+- File `common/src/sites/publish.ts` (5 matching lines):
+```
+runLocalPreparation,
+  stopPreparation,
+} from './next-prepare'
+import {
+  SITE_DEPLOY_MANIFEST_FILES,
+  SITE_SERVER_PACKAGES,
+  SITE_VITE_BUILD_ALIAS,
+  SITE_VITE_BUILD_SCRIPT,
+  SITE_VITE_BUILD_TARGET,
+  SITE_VUE_BUILD_SCRIPTS,
+} from './project-context'
+import {
+  sitePublishFailureReason,
+  sitePublishName,
+  sitePublishReasonToken,
+  type SitePublishEvent,
+  type SitePublishFailureCode,
+  type SitePublishReplace,
+  type SitePublishResult,
+} from './publish-events'
+
+/**
+ * Deterministic publishing for the chat Publish button: no agent turn. The
+ * preparation program builds the project and writes a deploy manifest, then
+ * `publishSite` drives the same Sites tools an agent would (create, auth,
+…
+)
+      current = await inspect()
+    }
+    if (!isPublished(current))
+      return fail(
+        'The deployment succeeded, but this environment is unpublished. Check Publication in Manage site.',
+        'deploy_rejected',
+      )
+    if (prepared.kind === 'next' && options.nextRootFailure) {
+      const status = await options.nextRootFailure(current.url)
+      if (status)
+        return fail(
+          `The site deployed, but the home page repeatedly returned HTTP ${status}. Check the Next.js server code and ${environment} bindings.`,
+          'runtime_failed',
+          `next_root_${status}`,
+        )
+    }
+    const event = {
+      type: 'done' as const,
+      siteId,
+      environment,
+      url: operation.result?.url ?? details.url,
+      // The deploy succeeded, so this is not a failure; but the address just
+      // handed over answers 404, and nothing else says so.
+      ...(operation.result?.rootDocumentMissing
+        ? { rootDocumentMissing: true as const }
+        : {}),
+```
+- File `common/src/constants/trace-report-themes.ts` (4 matching lines):
+```
+/** Problems seen in sessions; the id's letter is its group in THEME_GROUPS. */
+// prettier-ignore
+export const PROBLEM_THEMES = themes([
+  ['A1', 'Turn ends without a visible answer or report', 'The agent ends a turn (or is cut off) without telling the user the result: only follow-up chips (suggest_followups/suggest_prompts), only a render_ui widget, a teaser line, no final summary, or the answer never arrives; includes no progress updates during very long turns'],
+  ['A2', 'Claims success without verification', 'Declares work done/fixed/working without actually checking, reports untested results or numbers that were never measured, or the claimed fix does not actually work'],
+  ['A3', 'Misunderstood the request / built the wrong thing', 'Misread intent, answered a different question, built a different solution or design than asked, did less than asked'],
+  ['A4', 'Risky or unrequested actions without permission', 'Commits/pushes/opens PRs, installs runtimes, edits production/live systems, changes global settings, kills apps, or adds unrequested features/scope without asking'],
+  ['A5', 'Broke working code or lost user work', 'Introduced regressions, syntax errors or runtime crashes, destructive git operations (reset/checkout) that lost changes, half-applied edits'],
+  ['A6', 'Ignored or forgot user instructions/constraints', 'Did not follow explicit instructions, standing preferences or constraints stated earlier in the session (including after compaction)'],
+  ['A7', 'Wrong or mixed reply language', 'Replied in a different language than the user, mixed languages, or used the wrong locale/script'],
+  ['A8', 'Stuck or gave up without escalating', 'Kept trying without progress, gave up too early, or did not ask the user when blocked or when the request was ambiguous'],
+  ['A9', 'Over-planning or unnecessary questions', 'Asked questions it could answer itself, re-planned repeatedly, deferred implementation until told to start, excessive confirmation'],
+  ['A10', 'Weak debugging / speculative diagnosis', 'Did not reproduce the bug, guessed hypotheses, confident diagnosis without investigation, fixed symptoms not causes'],
+  ['A11', 'Poor visual/UI or content quality', 'Design or UI output that does not match the request or looks bad, changes too subtle, low-quality generated content or copy'],
+  ['A12', 'Hallucinated or unverified facts', 'Invented APIs, files, endpoints, model names or environment facts; asserted things it had not checked'],
+  ['A13', 'Refusal problems', 'Over-refusal of legitimate work, inconsistent refusals (refuses then does it anyway), long repeated refusal text'],
+  ['B1', 'Re-reading the same files repeatedly', 'Reads the same (often large) files many times in a session or turn, or duplicate reads'],
+  ['B2', 'Repeating failing actions unchanged', 'Retries the same failing command, edit or tool call without changing approach; identical repeated calls'],
+  ['B3', 'Excessive exploration before acting', 'Long reconnaissance, broad greps or searches, or web searches before doing simple work or answering a simple question'],
+  ['B4', 'Over-verification loops', 'Rebuilds, re-runs full typecheck/test suites, or screenshot/preview cycles repeatedly for small changes'],
+  ['B5', 'Sleep/poll loops', 'Blind sleep-and-poll waiting on servers, builds, deploys, CI or background jobs, burning calls'],
+  ['B6', 'Rewriting whole files for small edits', 'Rewrites or regenerates entire large files instead of targeted edits; writes identical content again'],
+  ['B7', 'Long commands hit tool timeouts repeatedly', 'Builds, emulators, test suites or servers exceed the command timeout and are retried the same way'],
+  ['B8', 'Re-orientation after compaction or restart', 'After compaction, history rewrite or restart the agent re-reads files and re-discovers facts it already knew'],
+  ['C1', 'Invalid tool parameters', 'Tool calls rejected by schema validation: missing completed in write_todos, missing instructions in write_file, wrong str_replace shape, wrong types, stringified arrays'],
+  ['C2', 'Calls to non-existent tools', 'Hallucinated tool names such as run_command, bash, write_files, freebuff-preview, run_terminal_code_search, or unavailable subagents'],
+  ['C3', 'Truncated tool calls or leaked tool-call tokens', 'Tool-call arguments cut off by output limits or connection drops, raw tool-call markup/special tokens leaked into text or code, empty responses'],
+  ['C4', 'str_replace old-string mismatch', "Edits fail because the old string does not match (stale, whitespace, non-ASCII, ambiguous/multiple matches) or 'No change to the file'"],
+  ['C5', 'Shell syntax / OS mismatch', 'Bash-only syntax in sh/PowerShell, Linux commands on Windows, quoting/heredoc breakage, path translation errors in commands'],
+  ['D1', 'code_search failures', 'code_search timeouts, bad search directory (file passed as cwd, missing dir), ripgrep binary errors, 0 matches for existing text, non-ASCII paths'],
+  ['D2', 'Writes outside the workspace / opaque edit errors', "write_file/str_replace refused or failing for paths outside the project (attached files, /tmp, other drives) with unclear errors like 'Failed to apply patch' or 'Invalid project path'"],
+  ['D3', 'Preview screenshot capture failures', 'preview_screenshot fails: page not drawn, window minimized/covered, no frames/not composited, empty image'],
+```
+- File `common/src/sites/__tests__/client-args.test.ts` (4 matching lines):
+```
+},
+      files: {
+        bundle: async () => z.object({}).parse(undefined) as never,
+        read: async () => [],
+        secret: async () => z.string().max(1).parse('too long'),
+      },
+    })
+    const target = {
+      siteId: 'e77a6cb3-0814-431c-83fe-60f8371253e2',
+      environment: 'preview',
+      requestId: '0f1d3c52-8a4b-4a3e-9d0e-6a8f1f0b7c21',
+    }
+    const deployed = (await client.runToolWithContext(
+      'sites_deploy',
+      { ...target, manifestPath: 'deploy/sites-manifest.json' },
+      '/workspace',
+      'build',
+    )) as { error?: string; message?: string }
+    expect(deployed.error).toBe('invalid_site_request')
+    expect(deployed.message).not.toContain('rejected these arguments')
+    expect(deployed.message).toContain('Could not read the site files')
+    const secret = (await client.runToolWithContext(
+      'sites_set_secret',
+      { ...target, name: 'API_KEY', valueFile: '.secret' },
+      '/workspace',
+      'build',
+    )) as { error?: string; message?: string }
+    expect(secret.message).toContain('Could not read the secret file')
+    expect(secret.message).not.toContain('too long')
+    expect(requests).toEqual([])
+  })
+```
+- File `common/src/sites/__tests__/next-prepare.test.ts` (4 matching lines):
+```
+readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { SITE_MAX_INLINE_BYTES } from '../assets'
+import { SitesClient } from '../client'
+import { bundleSite } from '../local-files'
+import { sitePublishFailureReason } from '../publish-events'
+import { withNodeStdinProbe } from './node-transport-fixture'
+import {
+  NEXT_ADAPTER_VERSION,
+  NEXT_WRANGLER_VERSION,
+  nextInstallInvocation,
+  nextPreparationEnvironment,
+  nextPreparationScript,
+  parseNextBuildIssue,
+  parseNextPreparationError,
+  prepareNextSite,
+  stopPreparation,
+} from '../next-prepare'
+…
+[server + '\nprivate-detail cannot use the edge runtime.\nOpenNext requires edge runtime function to be defined in a separate function.', 'edge_runtime'],
+    [app + "\nENOENT: no such file or directory, open 'C:\\private-detail\\.next\\server\\middleware-manifest.json'\n    at loadMiddlewareManifest", 'middleware_manifest'],
+    [server + '\nBundling the OpenNext server...\nprivate-detail', 'bundle_worker'],
+    [bundle + "\nENOENT: no such file or directory, open '/private-detail/.next/standalone/.next/server/pages-manifest.json'", 'standalone_manifest'],
+    [server + '\nModule not found: private-detail', 'module_missing'],
+    [app + "\nerror: unknown option '--private-detail'", 'cli_option'],
+    ['private-detail', 'other'],
+  ] as const) {
+    const root = await fixture({ buildError: log })
+    const result = failedBuild(root, true)
+    expect(result.stdout + result.stderr).not.toContain('private-detail')
+    expect(parseNextBuildIssue(result.stdout)).toBe(issue)
+    expect(sitePublishFailureReason(parseNextPreparationError(result.stdout)!)).toBe('next_failed_build')
+  }
+})
+
+test.skipIf(process.platform === 'win32' || !node)(
+  'a Bun project installs and builds with a Bun that is in ~/.bun/bin but not on PATH',
+  async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'bun.lock'), '{}\n')
+    const adapter = join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js')
+    await writeFile(
+      adapter,
+      `import {execSync} from 'node:child_process'; execSync('bun run build');\n` +
+…
+const reason = async (next: string, prefix = '') => {
+    const pkg = prefix + JSON.stringify({ dependencies: { next } })
+    await writeFile(join(root, 'package.json'), pkg)
+    // Without npm on PATH, anything left to the resolver fails at installation.
+    const result = spawnSync(node!, ['--input-type=module', '-'], {
+      cwd: root,
+      input: nextPreparationScript({ forPublish: true }),
+      encoding: 'utf8',
+      env: { ...nextPreparationEnvironment(process.env), PATH: root },
+    })
+    expect(result.status).toBe(1)
+    expect(await readFile(join(root, 'package.json'), 'utf8')).toBe(pkg)
+    return sitePublishFailureReason(parseNextPreparationError(result.stdout)!)
+  }
+  expect(await reason('16.3.8')).toBe('next_version_unsupported')
+  expect(await reason('16.3.8', '\uFEFF')).toBe('next_version_unsupported')
+  expect(await reason('^16.3.8')).toBe('next_failed_install_adapter')
+  expect(await reason('16.4.1')).toBe('next_failed_install_adapter')
+})
+
+test('unsupported installed Next versions produce an upgrade error before installing or building', async () => {
+  const root = await fixture()
+  for (const version of ['14.2.0', '15.5.28', '15.6.0', '16.4.0', '17.0.0']) {
+    await writeFile(
+      join(root, 'node_modules/next/package.json'),
+```
+- File `common/src/constants/freebuff-house-growth-ads.ts` (2 matching lines):
+```
+import { FREEBUFF_IOS_APP_STORE_URL } from './freebuff-mobile-apps'
+import { FREEBUFF_WEB_URL_PROD } from './hosts'
+import { houseCampaignSourceId } from './house-campaign-clone'
+
+import type { HouseAdCreative } from './freebuff-house-ad'
+
+/**
+ * GROWTH house campaigns: feature discovery for the house-only inventory a
+ * Gravity 204 leaves (docs/freebuff-house-subscription-promo.md, "Growth
+ * campaigns"). Seeded PAUSED by `scripts/seed-house-growth-campaigns.ts`.
+ *
+ * Each campaign may name a GATE: a fact about the account that, once true,
+ * retires the campaign for that user (they deployed, they use Desktop, they
+ * connected Slack). Gates are read server-side
+ * (`first-party-pipeline/features/user/house-campaign-gates.ts`), so they
+ * work on the CLI, which sends no `houseAdContext` hints. An unknown answer
+ * withholds the campaign.
+ *
+ * Stable ids bind the seeded rows to this policy; copy may change without
+ * creating another campaign. Changed copy on a seeded campaign bumps its
+ * `copyRevision`, so the seed adds the new creatives under new ids and retires
+ * the old ones, keeping each creative's history its own.
+ */
+
+/** A fact that, when true for the viewer, withholds a gated campaign. */
+export type HouseCampaignGate =
+  | 'deployed'
+  | 'desktop_user'
+  | 'chatgpt_connected'
+  | 'byok_connected'
+  | 'profile_survey_done'
+  | `integration:${string}`
+
+/**
+ * Which inline slots a campaign targets. `all` is every inline catalog slot
+ * the house leg may fill; the others subtract the surface the campaign
+ * advertises, so nobody is pitched the app they are already in. `not_mobile`
+ * leaves out both phone apps' slots: a phone user is never pitched the other
+ * platform's app either.
+```
+Tests this commit changed (added lines only; the assertions are what the change is expected to do, not a description of the feature):
+- File `common/src/sites/__tests__/publish.test.ts`
+```
+      // Shipped Desktop bridges forward the message without the reason.
+      expect(failure.type === 'error' && sitePublishFailureReason(failure.message))
+        .toBe(`next_root_${status}`)
+```
+Diff (source hunks; lockfiles and pure test hunks omitted, except in a lockfile-only commit):
+```diff
+diff --git a/common/src/sites/publish-events.ts b/common/src/sites/publish-events.ts
+index 0a2eaaf77..e6a3c00ea 100644
+--- a/common/src/sites/publish-events.ts
++++ b/common/src/sites/publish-events.ts
+@@ -169,50 +169,53 @@ const FAILURE_MESSAGES: [start: string, reason: string][] = [
+   ['freebuff.open-next.config.ts already exists and is not generated', 'opennext_config_taken'],
+   ['freebuff.wrangler.jsonc already exists and is not generated', 'opennext_wrangler_config_taken'],
+   ['freebuff-sites-build/webpack.config.mjs already exists and is not generated', 'opennext_webpack_config_taken'],
+   ['freebuff-publish/freebuff-sites-build/webpack.config.mjs already exists and is not generated', 'opennext_webpack_config_taken'],
+   ['freebuff-realtime must be a regular directory', 'opennext_realtime_directory'],
+   ['Existing realtime files must be regular files', 'opennext_realtime_files'],
+   ['Freebuff Sites supports one application database and one file bucket', 'opennext_storage_count'],
+   ['The Next.js build output is nested too deeply.', 'opennext_output_depth'],
+   ['Next.js build output cannot contain symlinks.', 'opennext_output_symlink'],
+   ['Next.js build output must contain regular files.', 'opennext_output_file_type'],
+   ['Next.js static output contains a private or hidden file.', 'opennext_output_private'],
+   ['Next.js did not produce valid revalidation metadata.', 'opennext_revalidation_metadata'],
+   ['Wrangler did not produce the expected Worker entrypoint.', 'opennext_worker_missing_output'],
+   ['OpenNext produced an unsupported cache entry.', 'opennext_cache_entry'],
+   ['The build did not produce a deployment.', 'no_manifest'],
+   ['The deployment is still running.', 'deploy_time_limit'],
+   // The three `deploy_rejected` failures `publishSite` decides on its own: a
+   // Sites refusal carries its own `sites_*` token, but these come from reading
+   // the operation or the environment back, so the message is all there is.
+   // Without them every one reads as `other`, which was the largest named
+   // `deploy_rejected` bucket in the publish funnel.
+   ['Could not create the database ', 'storage_not_created'],
+   ['Could not create the storage bucket ', 'storage_not_created'],
+   ['Publication was not confirmed.', 'publication_unconfirmed'],
+   ['The deployment succeeded, but this environment is unpublished.', 'unpublished_after_deploy'],
++  // Desktop can forward runtime_failed without the orchestrator's reason.
++  ['The site deployed, but the home page repeatedly returned HTTP 500.', 'next_root_500'],
++  ['The site deployed, but the home page repeatedly returned HTTP 502.', 'next_root_502'],
+   ['Publishing failed. Try again, or ask the agent to publish.', 'exception'],
+   ['Publishing stopped before it finished.', 'stream_ended'],
+   ['This chat is already publishing.', 'already_publishing'],
+   ['This chat’s workspace is unavailable.', 'workspace_unavailable'],
+   ['Sites is unavailable.', 'sites_unavailable'],
+   ['Publishing is unavailable', 'publishing_unavailable'],
+   ['Invalid publish request', 'invalid_request'],
+   ['Workspace closed during the request', 'workspace_closed'],
+   ['The workspace sign-in could not be verified', 'workspace_sign_in'],
+   ['The workspace account changed', 'workspace_account_changed'],
+   // A Sites refusal (client.ts, web/src/server/sites) names its own code, but
+   // an installed Desktop's Electron passes on only the sentence, so every local
+   // chat's refused deploy read as `other`. Same tokens as `publishSite` sends.
+   ['Sites rejected these arguments', 'sites_invalid_site_request'],
+   ['Could not prepare the Sites request', 'sites_invalid_site_request'],
+   ['Could not read the site files', 'sites_invalid_site_request'],
+   ['Invalid Sites request', 'sites_invalid_request'],
+   ['Couldn’t reach Sites', 'sites_connection_failed'],
+   ['Sign in to Freebuff to', 'sites_sign_in_required'],
+   ['Sites paused: ', 'sites_usage_limit'],
+   ['Your sites have reached a hosting allowance', 'sites_usage_limit'],
+   ['Hosting usage is being checked', 'sites_usage_unavailable'],
+   ['This site was not published because it appears to break', 'sites_site_content_refused'],
+   ['This site was taken down', 'sites_site_taken_down'],
+   ['This site is over a hosting size limit', 'sites_site_too_large'],
+
+```
