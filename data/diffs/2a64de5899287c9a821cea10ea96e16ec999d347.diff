@@ -1,0 +1,417 @@
+diff --git a/cli/src/hooks/__tests__/freebuff-multi-session.test.tsx b/cli/src/hooks/__tests__/freebuff-multi-session.test.tsx
+index bc0d842ef..642bc06dc 100644
+--- a/cli/src/hooks/__tests__/freebuff-multi-session.test.tsx
++++ b/cli/src/hooks/__tests__/freebuff-multi-session.test.tsx
+@@ -8,51 +8,54 @@ import {
+ import {
+   beginFreebuffChatAdmission,
+   useFreebuffChatAdmission,
+ } from '../use-freebuff-chat-admission'
+ import { registerActiveRunStopHandler } from '../../utils/active-run'
+ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+ import {
+   existsSync,
+   mkdtempSync,
+   readFileSync,
+   rmSync,
+   writeFileSync,
+ } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { createTestRenderer } from '@opentui/core/testing'
+ import { createRoot, flushSync } from '@opentui/react'
+ import React from 'react'
+ import {
+   FREEBUFF_MIMO_V25_MODEL_ID,
+   FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID,
+ } from '@codebuff/common/constants/freebuff-models'
+ import * as auth from '../../utils/auth'
+ import { useFreebuffSessionStore } from '../../state/freebuff-session-store'
+ import { useFreebuffModelStore } from '../../state/freebuff-model-store'
++import { useFreebuffCatalogStore } from '../../state/freebuff-catalog-store'
++import { useChatStore } from '../../state/chat-store'
+ import { freebuffSessionMetadata } from '../../utils/freebuff-session-identity'
++import { catalogFixture } from '../../utils/__tests__/freebuff-catalog-fixtures'
+ import { consumeFreebuffSessionRelaunch } from '../../utils/freebuff-session-relaunch'
+ import * as cli from '../use-freebuff-session'
+ 
+ // Run the controller in its own process, so its module state is fresh.
+ if (process.env.CLI_MULTI_SESSION_TEST !== '1') {
+   test('multi-instance CLI lifecycle (isolated Freebuff build)', async () => {
+     const child = Bun.spawn([process.execPath, 'test', import.meta.path], {
+       env: {
+         ...process.env,
+         CLI_MULTI_SESSION_TEST: '1',
+       },
+       stdout: 'pipe',
+       stderr: 'pipe',
+     })
+     const [code, stdout, stderr] = await Promise.all([
+       child.exited,
+       new Response(child.stdout).text(),
+       new Response(child.stderr).text(),
+     ])
+     expect({ code, output: code ? stdout + stderr : '' }).toEqual({
+       code: 0,
+       output: '',
+     })
+   }, 20_000)
+ } else {
+@@ -600,26 +603,61 @@ if (process.env.CLI_MULTI_SESSION_TEST !== '1') {
+       return admission === null || admission.phase === 'failed'
+     })
+     expect(useFreebuffChatStore.getState().admission).toBeNull()
+     expect(useFreebuffSessionStore.getState().session?.status).toBe('active')
+     expect(freebuffChatNeedsAdmission()).toBe(false)
+     expect(rows.size).toBe(1)
+     expect(purchases).toBe(2)
+     expect(cli.getFreebuffInstanceId()).not.toBe(first)
+   })
+ 
+   test('the send after an hour runs out is admitted on the first try, hour after hour', async () => {
+     await mount()
+     for (let hour = 1; hour <= 3; hour++) {
+       requestFreebuffChatAdmission()
+       await until(() => {
+         const admission = useFreebuffChatStore.getState().admission
+         return admission === null || admission.phase === 'failed'
+       })
+       expect(useFreebuffChatStore.getState().admission).toBeNull()
+       expect(purchases).toBe(hour)
+       rows.delete(cli.getFreebuffInstanceId()!)
+       cli.markFreebuffSessionEnded()
+     }
+     expect(requests.filter((r) => r.method === 'POST')).toHaveLength(3)
+   })
++
++  // The server's `expiresAt` was compared with the computer's clock: 6 hours
++  // ahead, every hour was due at once and renewed without end (2027-01-01).
++  test("a running turn's hour is renewed when it ends, whatever the computer's clock says", async () => {
++    const HOUR = 3_600_000
++    const catalog = useFreebuffCatalogStore.getState().catalog
++    const renewals = () =>
++      requests.filter((r) => r.headers.get('x-freebuff-session-renewal-id'))
++    await mount()
++    await cli.startFreebuffSession(FREEBUFF_MIMO_V25_MODEL_ID)
++    const id = cli.getFreebuffInstanceId()!
++    const hour = (remainingMs: number): Active => ({
++      ...active(id),
++      expiresAt: new Date(Date.now() - 6 * HOUR + remainingMs).toISOString(),
++      remainingMs,
++    })
++    try {
++      useFreebuffCatalogStore.setState({
++        catalog: { ...catalogFixture([]), costLadder: {} } as never,
++      })
++      useChatStore.setState({ isChainInProgress: true })
++      useFreebuffSessionStore.getState().setSession(hour(HOUR))
++      await Bun.sleep(50)
++      expect(renewals()).toHaveLength(0)
++
++      rows.set(id, hour(HOUR))
++      useFreebuffSessionStore.getState().setSession(hour(60_020))
++      await until(() => renewals().length > 0)
++      await Bun.sleep(50)
++      expect(renewals()).toHaveLength(1)
++    } finally {
++      useChatStore.setState({ isChainInProgress: false })
++      useFreebuffCatalogStore.setState({ catalog })
++    }
++  })
+ }
+diff --git a/cli/src/hooks/use-freebuff-session.ts b/cli/src/hooks/use-freebuff-session.ts
+index 3639a86e4..125d0f46d 100644
+--- a/cli/src/hooks/use-freebuff-session.ts
++++ b/cli/src/hooks/use-freebuff-session.ts
+@@ -1,35 +1,35 @@
+ import { nextFreebucksPriceChange } from '@codebuff/common/util/freebuff-price-changes'
+ import {
+   getLimitedModelOffers,
+   getRateLimitsByModel,
+   getReferralInfo,
+   getFreebucksInfo,
+   getSubscriptionInfo,
+ } from '@codebuff/common/types/freebuff-session'
+ import { randomUUID } from 'node:crypto'
+-import { useEffect } from 'react'
++import { useEffect, useMemo } from 'react'
+ 
+ import { startNewChat } from '../project-files'
+ import {
+   getFreebuffModelDirectory,
+   useFreebuffCatalogStore,
+ } from '../state/freebuff-catalog-store'
+ import {
+   freebuffDefaultModelForSession,
+   getSelectedFreebuffModel,
+   persistFreebuffModelPick,
+   useFreebuffModelStore,
+ } from '../state/freebuff-model-store'
+ import { useChatStore } from '../state/chat-store'
+ import { useFreebuffSessionStore } from '../state/freebuff-session-store'
+ import { getAuthTokenDetails } from '../utils/auth'
+ import { stopActiveRun } from '../utils/active-run'
+ import {
+   deadLegacyFreebuffOwner,
+   forgetFreebuffInstanceOwner,
+   isFreebuffInstanceOwnedByDeadLocalProcess,
+   recordFreebuffInstanceOwner,
+ } from '../utils/freebuff-instance-owner'
+ import { logger } from '../utils/logger'
+ import {
+   consumeCrashedFreebuffSession,
+@@ -520,55 +520,62 @@ async function renewRunningTurnHour(
+  * Manages the freebuff session lifecycle:
+  *   - GET on mount to probe state; chat admits only when the user sends
+  *   - ordinary sessions use a private multi-session claim, sharing Desktop's
+  *     account capacity; limited-offer campaigns retain their single-session path
+  *   - polls GET while active to keep state fresh
+  *   - re-POSTs on explicit refresh (chat gate rejected us, user switched
+  *     models, user rejoined after ending)
+  *   - DELETE on unmount so the slot frees up for the next user
+  *   - plays a bell on admission to an active session
+  */
+ export function useFreebuffSession({
+   enabled = true,
+ }: { enabled?: boolean } = {}): UseFreebuffSessionResult {
+   const session = useFreebuffSessionStore((s) => s.session)
+   const failure = useFreebuffSessionStore((s) => s.failure)
+   const lastRefund = useFreebuffSessionStore((s) => s.lastRefund)
+   const pendingRefund = useFreebuffSessionStore((s) => s.pendingRefund)
+   const onCostLadder = useFreebuffCatalogStore((s) =>
+     Boolean(s.catalog?.costLadder),
+   )
+   const turnRunning = useChatStore((s) => s.isChainInProgress)
+   const liveClaim =
+     session?.status === 'active' && freebuffCliAttemptId(session.instanceId)
+       ? { instanceId: session.instanceId, expiresAt: session.expiresAt }
+       : null
++  // The hour's end on this computer's clock, counted from when the server said
++  // how much is left. `expiresAt` is the server's time: on a clock hours ahead
++  // every renewed hour looked due at once, and the renewals never stopped.
++  const endsAt = useMemo(
++    () =>
++      session?.status === 'active' ? Date.now() + session.remainingMs : NaN,
++    [session],
++  )
+   useEffect(() => {
+     if (!enabled || !onCostLadder || !turnRunning || !liveClaim) return
+     const { instanceId, expiresAt } = liveClaim
+-    const due =
+-      Date.parse(expiresAt) - RUNNING_TURN_RENEWAL_LEAD_MS - Date.now()
++    const due = endsAt - RUNNING_TURN_RENEWAL_LEAD_MS - Date.now()
+     if (!Number.isFinite(due)) return
+     const timer = setTimeout(
+       () => void renewRunningTurnHour(instanceId, expiresAt),
+       Math.max(0, due),
+     )
+     return () => clearTimeout(timer)
+   }, [
+     enabled,
+     onCostLadder,
+     turnRunning,
+     liveClaim?.instanceId,
+     liveClaim?.expiresAt,
+   ])
+ 
+   useEffect(() => {
+     if (!enabled || !pendingRefund) return
+     let cancelled = false
+     let timer: ReturnType<typeof setTimeout>
+     const poll = async () => {
+       try {
+         await useFreebuffSessionStore.getState().refreshRefund()
+       } catch {
+         /* Keep the pending receipt for a later retry. */
+       }
+       if (!cancelled) timer = setTimeout(poll, 3000)
+diff --git a/common/src/constants/__tests__/freebuff-immediate-cancel.test.ts b/common/src/constants/__tests__/freebuff-immediate-cancel.test.ts
+index 790b95e90..f64544b6b 100644
+--- a/common/src/constants/__tests__/freebuff-immediate-cancel.test.ts
++++ b/common/src/constants/__tests__/freebuff-immediate-cancel.test.ts
+@@ -18,53 +18,66 @@ describe('freebuffImmediateCancelPhraseMatches', () => {
+     ).toBe(true)
+     expect(
+       freebuffImmediateCancelPhraseMatches(
+         'I understand  my plan\tends immediately',
+       ),
+     ).toBe(true)
+   })
+ 
+   test('accepts a trailing full stop and surrounding quotation marks', () => {
+     for (const typed of [
+       'I understand my plan ends immediately.',
+       // A phone keyboard's double space.
+       'I understand my plan ends immediately. ',
+       'I understand my plan ends immediately!',
+       'I understand my plan ends immediately…',
+       '"I understand my plan ends immediately"',
+       "'I understand my plan ends immediately'",
+       '“I understand my plan ends immediately.”',
+       '“I understand my plan ends immediately”.',
+       '‘I understand my plan ends immediately’',
+       '« I understand my plan ends immediately »',
+     ])
+       expect(freebuffImmediateCancelPhraseMatches(typed)).toBe(true)
+   })
+ 
++  // A subscriber typed the label's "to confirm" too and could not cancel.
++  test("accepts the label's own words around the phrase", () => {
++    for (const typed of [
++      'I understand my plan ends immediately to confirm',
++      'I understand my plan ends immediately to confirm.',
++      'Type I understand my plan ends immediately to confirm',
++      '"I understand my plan ends immediately" to confirm',
++    ])
++      expect(freebuffImmediateCancelPhraseMatches(typed)).toBe(true)
++  })
++
+   test('rejects anything short of the full phrase', () => {
+     for (const typed of [
+       '',
++      'to confirm',
++      'I understand my plan ends to confirm',
+       '".”',
+       'I understand',
+       '"I understand my plan ends"',
+       'my plan ends immediately.',
+       'I understand my plan ends at period end',
+       '“I understand my plan ends at period end.”',
+       'I understand, my plan ends immediately',
+     ])
+       expect(freebuffImmediateCancelPhraseMatches(typed)).toBe(false)
+   })
+ })
+ 
+ describe('freebuffCancelEndsImmediately', () => {
+   test('monthly plans, and legacy payloads with no interval, end now', () => {
+     expect(
+       freebuffCancelEndsImmediately({
+         source: 'stripe',
+         billingInterval: 'monthly',
+       }),
+     ).toBe(true)
+     expect(freebuffCancelEndsImmediately({ source: 'stripe' })).toBe(true)
+   })
+ 
+   test('a yearly plan in good standing only stops renewing', () => {
+     expect(
+diff --git a/common/src/constants/freebuff-desktop-sessions.ts b/common/src/constants/freebuff-desktop-sessions.ts
+index e7759a27c..7132eaaff 100644
+--- a/common/src/constants/freebuff-desktop-sessions.ts
++++ b/common/src/constants/freebuff-desktop-sessions.ts
+@@ -159,39 +159,43 @@ export const FREEBUFF_INSTALL_ID_HEADER = 'x-freebuff-install-id'
+  * Whether Freebuff Desktop's window was in front of the user when a
+  * completions request left: `watching` (focused, recent input), `visible`
+  * (on screen, another app focused) or `away` (hidden, minimized, locked or
+  * idle). Omitted when the app cannot tell.
+  */
+ export const FREEBUFF_ATTENTION_HEADER = 'x-freebuff-attention'
+ export const FREEBUFF_ATTENTION_STATES = ['watching', 'visible', 'away'] as const
+ export type FreebuffAttention = (typeof FREEBUFF_ATTENTION_STATES)[number]
+ 
+ export function parseFreebuffAttention(
+   value: unknown,
+ ): FreebuffAttention | undefined {
+   return (FREEBUFF_ATTENTION_STATES as readonly unknown[]).includes(value)
+     ? (value as FreebuffAttention)
+     : undefined
+ }
+ 
+ /** Client-persisted identity for a possibly unacknowledged Desktop POST. */
+ export const FREEBUFF_DESKTOP_ATTEMPT_HEADER = 'x-freebuff-desktop-attempt-id'
+ 
+ /** Renew this tab's live paid hour in place: charge its price again and
+  *  restart its hour. The value is a client UUID that makes retries
+  *  charge once. */
+ export const FREEBUFF_SESSION_RENEWAL_HEADER = 'x-freebuff-session-renewal-id'
+ 
++/** The CLI renews a running turn's hour in its last minute. With more left than
++ *  this, the computer's clock is wrong: the server answers with the running hour. */
++export const FREEBUFF_CLI_RENEWAL_WINDOW_MS = 5 * 60_000
++
+ /** Versioned opt-in: instance ids become single-use execution claims. */
+ export const FREEBUFF_PURCHASE_CONTINUITY_HEADER =
+   'x-freebuff-purchase-continuity'
+ 
+ /** Every claim a 0.0.197+ CLI mints on the purchase protocol starts with this.
+  *  The server reads it to tell the CLI's claims from Desktop tabs: only a CLI
+  *  claim can be the successor of a legacy single-session CLI hour. */
+ export const FREEBUFF_CLI_CLAIM_PREFIX = 'cli:'
+ 
+ export function isFreebuffCliClaim(
+   instanceId: string | null | undefined,
+ ): boolean {
+   return !!instanceId?.startsWith(FREEBUFF_CLI_CLAIM_PREFIX)
+ }
+diff --git a/common/src/constants/freebuff-subscriptions.ts b/common/src/constants/freebuff-subscriptions.ts
+index 62cfd7492..80fe78f26 100644
+--- a/common/src/constants/freebuff-subscriptions.ts
++++ b/common/src/constants/freebuff-subscriptions.ts
+@@ -1002,59 +1002,64 @@ export function isFreebuffCancellationReason(
+  */
+ export function freebuffCancelEndsImmediately(subscription: {
+   source?: string
+   billingInterval?: string
+   paymentFailedTierId?: string
+ }): boolean {
+   if (subscription.source === 'grant') return true
+   return (
+     subscription.billingInterval !== 'yearly' ||
+     Boolean(subscription.paymentFailedTierId)
+   )
+ }
+ 
+ /**
+  * The phrase typed at the final step of a cancel that ends the plan
+  * immediately. Users kept cancelling and then asking for the rest of the
+  * period back; typing it makes "ends now, no refund" impossible to skim past.
+  * Client-side only: the server already requires the typed account email.
+  */
+ export const FREEBUFF_IMMEDIATE_CANCEL_PHRASE =
+   'I understand my plan ends immediately'
+ 
+ /**
+  * Case-insensitive, ignoring surrounding and repeated whitespace, quotation
+  * marks around the sentence, and a trailing `.`, `!` or `…` (phone keyboards
+- * add a full stop on a double space). The words must still match in order.
++ * add a full stop on a double space). The label reads "Type <sentence> to
++ * confirm", so its own words around the sentence are ignored too. The words of
++ * the sentence must still match in order.
+  */
+ export function freebuffImmediateCancelPhraseMatches(typed: string): boolean {
+   const normalize = (value: string) =>
+     value
+       .replace(/^[\s"'“”‘’«»]+|[\s"'“”‘’«».!…]+$/g, '')
+       .replace(/\s+/g, ' ')
+       .toLowerCase()
+-  return normalize(typed) === normalize(FREEBUFF_IMMEDIATE_CANCEL_PHRASE)
++  const sentence = normalize(typed)
++    .replace(/^type /, '')
++    .replace(/ to confirm$/, '')
++  return normalize(sentence) === normalize(FREEBUFF_IMMEDIATE_CANCEL_PHRASE)
+ }
+ 
+ /**
+  * What a subscriber gives up by cancelling, in the one term that matters:
+  * today's beta pricing is not the standing price, and it is not held for an
+  * account that leaves.
+  *
+  * Stated as a multiple rather than a future dollar figure because no future
+  * price has been set — promising "$24" would be inventing one. Keep this the
+  * single source for the wording so the settings page, the cancel dialog and
+  * any email cannot drift into three different promises.
+  */
+ export const FREEBUFF_BETA_RATE_LOCK_MULTIPLIER = 3
+ 
+ /**
+  * Plan allowances, in HOURS.
+  *
+  * "3/day" left people guessing at the unit — 3 what? Every allowance here is
+  * counted in one-hour sessions, so the copy says hours and the ambiguity goes
+  * away. One helper rather than a string per surface, because the settings
+  * list, the plans page, the welcome page and the dropdown were each spelling
+  * it their own way.
+  */
+ export function freebuffPlanHours(count: number): string {
+   return `${count} ${count === 1 ? 'hour' : 'hours'}`
